@@ -1,0 +1,421 @@
+//! NVENC with D3D11 texture input — port (by behaviour) of plugins/obs-nvenc
+//! (nvenc-d3d11.c / nvenc.c, the "texture" encoder).
+//!
+//! MEMORY: frames never leave the GPU. The compositor renders straight into an
+//! NV12 texture that NVENC reads; only the compressed bitstream (a few KB per
+//! frame) reaches the CPU. This removes the raw-frame cache, the staging
+//! surfaces and the raw pipe used by the generic ffmpeg path.
+
+use crate::nvenc_sys as sys;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use windows::core::{Interface, PCSTR};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    /// ffmpeg demuxer for the elementary stream we produce.
+    pub fn ffmpeg_format(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+            Codec::Av1 => "obu",
+        }
+    }
+    fn guid(self) -> sys::GUID {
+        match self {
+            Codec::H264 => guid(
+                0x6bc82762,
+                0x4e63,
+                0x4ca4,
+                [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf],
+            ),
+            Codec::Hevc => guid(
+                0x790cdc88,
+                0x4522,
+                0x4d7b,
+                [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03],
+            ),
+            Codec::Av1 => guid(
+                0x0a352289,
+                0x0aa7,
+                0x4759,
+                [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54],
+            ),
+        }
+    }
+    fn profile(self) -> sys::GUID {
+        match self {
+            Codec::H264 => guid(
+                0xe7cbc309,
+                0x4f7a,
+                0x4b89,
+                [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10],
+            ),
+            Codec::Hevc => guid(
+                0xb514c39a,
+                0xb55b,
+                0x40fa,
+                [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
+            ),
+            Codec::Av1 => guid(
+                0x5f2a39f5,
+                0xf14e,
+                0x4f95,
+                [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97],
+            ),
+        }
+    }
+}
+
+fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> sys::GUID {
+    sys::GUID {
+        Data1: d1,
+        Data2: d2,
+        Data3: d3,
+        Data4: d4,
+    }
+}
+
+/// NV_ENC_PRESET_P5_GUID (OBS' default "P5: Slow (Good Quality)")
+fn preset_p5() -> sys::GUID {
+    guid(
+        0x21c6e6b4,
+        0x297a,
+        0x4cba,
+        [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3],
+    )
+}
+
+const API_VERSION: u32 = sys::NVENCAPI_MAJOR_VERSION | (sys::NVENCAPI_MINOR_VERSION << 24);
+const fn struct_ver(v: u32) -> u32 {
+    API_VERSION | (v << 16) | (0x7 << 28)
+}
+
+type MaxVersionFn = unsafe extern "system" fn(*mut u32) -> sys::NVENCSTATUS;
+type CreateInstanceFn =
+    unsafe extern "system" fn(*mut sys::NV_ENCODE_API_FUNCTION_LIST) -> sys::NVENCSTATUS;
+
+struct Api {
+    fns: sys::NV_ENCODE_API_FUNCTION_LIST,
+}
+
+fn load_api() -> Result<Api, String> {
+    unsafe {
+        let lib: HMODULE = LoadLibraryA(PCSTR(b"nvEncodeAPI64.dll\0".as_ptr())).map_err(|_| {
+            "nvEncodeAPI64.dll が見つかりません（NVIDIA GPU とドライバが必要です）".to_string()
+        })?;
+        let maxv = GetProcAddress(lib, PCSTR(b"NvEncodeAPIGetMaxSupportedVersion\0".as_ptr()))
+            .ok_or("NvEncodeAPIGetMaxSupportedVersion がありません")?;
+        let create = GetProcAddress(lib, PCSTR(b"NvEncodeAPICreateInstance\0".as_ptr()))
+            .ok_or("NvEncodeAPICreateInstance がありません")?;
+        let maxv: MaxVersionFn = std::mem::transmute(maxv);
+        let create: CreateInstanceFn = std::mem::transmute(create);
+        let mut v = 0u32;
+        if maxv(&mut v) != sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+            return Err("NVENC のバージョンを取得できません".into());
+        }
+        // v = (major << 4) | minor
+        let need = (sys::NVENCAPI_MAJOR_VERSION << 4) | sys::NVENCAPI_MINOR_VERSION;
+        if v < need {
+            return Err(format!(
+                "NVIDIA ドライバが古いため NVENC API {}.{} が使えません（対応: {}.{}）。ドライバを更新してください",
+                sys::NVENCAPI_MAJOR_VERSION,
+                sys::NVENCAPI_MINOR_VERSION,
+                v >> 4,
+                v & 0xf
+            ));
+        }
+        let mut fns: sys::NV_ENCODE_API_FUNCTION_LIST = std::mem::zeroed();
+        fns.version = struct_ver(2);
+        let st = create(&mut fns);
+        if st != sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+            return Err(format!("NvEncodeAPICreateInstance 失敗 ({st})"));
+        }
+        Ok(Api { fns })
+    }
+}
+
+/// True when the NVIDIA encoder library is present and new enough.
+pub fn available() -> Result<(), String> {
+    load_api().map(|_| ())
+}
+
+pub struct EncoderSettings {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub bitrate_kbps: u32,
+    /// keyframe interval in frames
+    pub gop: u32,
+}
+
+pub struct NvencEncoder {
+    api: Api,
+    enc: *mut c_void,
+    bitstream: sys::NV_ENC_OUTPUT_PTR,
+    registered: HashMap<usize, (sys::NV_ENC_REGISTERED_PTR, ID3D11Texture2D)>,
+    width: u32,
+    height: u32,
+    frame: u64,
+    pub codec: Codec,
+}
+
+// The encoder is only used from the graphics thread; the raw pointers are NVENC handles.
+unsafe impl Send for NvencEncoder {}
+
+macro_rules! call {
+    ($api:expr, $f:ident, $enc:expr $(, $arg:expr)*) => {{
+        let f = $api.fns.$f.ok_or(concat!(stringify!($f), " がありません"))?;
+        let st = f($enc $(, $arg)*);
+        if st != sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+            return Err(format!("{} 失敗: {}", stringify!($f), last_error(&$api, $enc, st)));
+        }
+    }};
+}
+
+unsafe fn last_error(api: &Api, enc: *mut c_void, st: sys::NVENCSTATUS) -> String {
+    let msg = api
+        .fns
+        .nvEncGetLastErrorString
+        .map(|f| f(enc))
+        .filter(|p| !p.is_null())
+        .map(|p| std::ffi::CStr::from_ptr(p).to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!("NVENCSTATUS {st} {msg}")
+}
+
+impl NvencEncoder {
+    pub fn new(device: &ID3D11Device, s: &EncoderSettings) -> Result<Self, String> {
+        let api = load_api()?;
+        unsafe {
+            // open session
+            let mut open: sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = std::mem::zeroed();
+            open.version = struct_ver(1);
+            open.deviceType = sys::_NV_ENC_DEVICE_TYPE_NV_ENC_DEVICE_TYPE_DIRECTX;
+            open.device = device.as_raw();
+            open.apiVersion = API_VERSION;
+            let mut enc: *mut c_void = std::ptr::null_mut();
+            let f = api
+                .fns
+                .nvEncOpenEncodeSessionEx
+                .ok_or("nvEncOpenEncodeSessionEx がありません")?;
+            let st = f(&mut open, &mut enc);
+            if st != sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+                return Err(format!(
+                    "NVENC セッションを開けません ({st})。他のアプリが NVENC を使い切っている可能性があります"
+                ));
+            }
+            let mut me = Self {
+                api,
+                enc,
+                bitstream: std::ptr::null_mut(),
+                registered: HashMap::new(),
+                width: s.width,
+                height: s.height,
+                frame: 0,
+                codec: s.codec,
+            };
+            me.init(s)?;
+            Ok(me)
+        }
+    }
+
+    unsafe fn init(&mut self, s: &EncoderSettings) -> Result<(), String> {
+        let enc = self.enc;
+        let codec = s.codec.guid();
+        let preset = preset_p5();
+        let mut pc: sys::NV_ENC_PRESET_CONFIG = std::mem::zeroed();
+        pc.version = struct_ver(4) | (1 << 31);
+        pc.presetCfg.version = struct_ver(8) | (1 << 31);
+        call!(
+            self.api,
+            nvEncGetEncodePresetConfigEx,
+            enc,
+            codec,
+            preset,
+            sys::NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY,
+            &mut pc
+        );
+        let mut cfg = pc.presetCfg;
+        cfg.version = struct_ver(8) | (1 << 31);
+        cfg.profileGUID = s.codec.profile();
+        cfg.gopLength = s.gop.max(1);
+        // No B-frames: the elementary stream is muxed by ffmpeg without timestamps.
+        cfg.frameIntervalP = 1;
+        let rc = &mut cfg.rcParams;
+        rc.version = struct_ver(1);
+        rc.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
+        rc.averageBitRate = s.bitrate_kbps * 1000;
+        rc.maxBitRate = s.bitrate_kbps * 1000;
+        rc.vbvBufferSize = s.bitrate_kbps * 1000; // 1 s, like OBS' CBR
+        rc.vbvInitialDelay = rc.vbvBufferSize;
+        match s.codec {
+            Codec::H264 => {
+                let h = &mut cfg.encodeCodecConfig.h264Config;
+                h.idrPeriod = cfg.gopLength;
+                h.set_repeatSPSPPS(1);
+            }
+            Codec::Hevc => {
+                let h = &mut cfg.encodeCodecConfig.hevcConfig;
+                h.idrPeriod = cfg.gopLength;
+                h.set_repeatSPSPPS(1);
+            }
+            Codec::Av1 => {
+                let a = &mut cfg.encodeCodecConfig.av1Config;
+                a.idrPeriod = cfg.gopLength;
+                a.set_repeatSeqHdr(1);
+            }
+        }
+        let mut init: sys::NV_ENC_INITIALIZE_PARAMS = std::mem::zeroed();
+        init.version = struct_ver(5) | (1 << 31);
+        init.encodeGUID = codec;
+        init.presetGUID = preset;
+        init.encodeWidth = s.width;
+        init.encodeHeight = s.height;
+        init.darWidth = s.width;
+        init.darHeight = s.height;
+        init.frameRateNum = s.fps_num;
+        init.frameRateDen = s.fps_den.max(1);
+        init.enableEncodeAsync = 0;
+        init.enablePTD = 1;
+        init.encodeConfig = &mut cfg;
+        init.maxEncodeWidth = s.width;
+        init.maxEncodeHeight = s.height;
+        init.tuningInfo = sys::NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        init.bufferFormat = sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
+        call!(self.api, nvEncInitializeEncoder, enc, &mut init);
+
+        let mut bs: sys::NV_ENC_CREATE_BITSTREAM_BUFFER = std::mem::zeroed();
+        bs.version = struct_ver(1);
+        call!(self.api, nvEncCreateBitstreamBuffer, enc, &mut bs);
+        self.bitstream = bs.bitstreamBuffer;
+        Ok(())
+    }
+
+    /// Encode one NV12 texture (same size as the encoder). Returns the
+    /// compressed access unit (Annex B / OBU), possibly empty.
+    pub fn encode(&mut self, tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        let enc = self.enc;
+        unsafe {
+            let key = tex.as_raw() as usize;
+            if !self.registered.contains_key(&key) {
+                let mut r: sys::NV_ENC_REGISTER_RESOURCE = std::mem::zeroed();
+                r.version = struct_ver(4);
+                r.resourceType =
+                    sys::_NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+                r.width = self.width;
+                r.height = self.height;
+                r.resourceToRegister = tex.as_raw();
+                r.bufferFormat = sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
+                r.bufferUsage = sys::_NV_ENC_BUFFER_USAGE_NV_ENC_INPUT_IMAGE;
+                call!(self.api, nvEncRegisterResource, enc, &mut r);
+                self.registered
+                    .insert(key, (r.registeredResource, tex.clone()));
+            }
+            let reg = self.registered[&key].0;
+            let mut map: sys::NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
+            map.version = struct_ver(4);
+            map.registeredResource = reg;
+            call!(self.api, nvEncMapInputResource, enc, &mut map);
+
+            let mut pic: sys::NV_ENC_PIC_PARAMS = std::mem::zeroed();
+            pic.version = struct_ver(6) | (1 << 31);
+            pic.inputWidth = self.width;
+            pic.inputHeight = self.height;
+            pic.inputBuffer = map.mappedResource;
+            pic.outputBitstream = self.bitstream;
+            pic.bufferFmt = map.mappedBufferFmt;
+            pic.pictureStruct = sys::_NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
+            pic.inputTimeStamp = self.frame;
+            if self.frame == 0 {
+                pic.encodePicFlags = (sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR
+                    | sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_OUTPUT_SPSPPS)
+                    as u32;
+            }
+            self.frame += 1;
+            let f = self
+                .api
+                .fns
+                .nvEncEncodePicture
+                .ok_or("nvEncEncodePicture がありません")?;
+            let st = f(enc, &mut pic);
+            let result = if st == sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+                let mut lock: sys::NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
+                lock.version = struct_ver(2);
+                lock.outputBitstream = self.bitstream;
+                let lf = self
+                    .api
+                    .fns
+                    .nvEncLockBitstream
+                    .ok_or("nvEncLockBitstream がありません")?;
+                let ls = lf(enc, &mut lock);
+                if ls == sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+                    let data = std::slice::from_raw_parts(
+                        lock.bitstreamBufferPtr as *const u8,
+                        lock.bitstreamSizeInBytes as usize,
+                    );
+                    out.extend_from_slice(data);
+                    if let Some(uf) = self.api.fns.nvEncUnlockBitstream {
+                        uf(enc, self.bitstream);
+                    }
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "nvEncLockBitstream 失敗: {}",
+                        last_error(&self.api, enc, ls)
+                    ))
+                }
+            } else if st == sys::_NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
+                Ok(())
+            } else {
+                Err(format!(
+                    "nvEncEncodePicture 失敗: {}",
+                    last_error(&self.api, enc, st)
+                ))
+            };
+            if let Some(um) = self.api.fns.nvEncUnmapInputResource {
+                um(enc, map.mappedResource);
+            }
+            result
+        }
+    }
+}
+
+impl Drop for NvencEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            // flush (EOS) so the session ends cleanly
+            if let Some(f) = self.api.fns.nvEncEncodePicture {
+                let mut pic: sys::NV_ENC_PIC_PARAMS = std::mem::zeroed();
+                pic.version = struct_ver(6) | (1 << 31);
+                pic.encodePicFlags = sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_EOS as u32;
+                f(self.enc, &mut pic);
+            }
+            if let Some(f) = self.api.fns.nvEncUnregisterResource {
+                for (_, (r, _)) in self.registered.drain() {
+                    f(self.enc, r);
+                }
+            }
+            if !self.bitstream.is_null() {
+                if let Some(f) = self.api.fns.nvEncDestroyBitstreamBuffer {
+                    f(self.enc, self.bitstream);
+                }
+            }
+            if let Some(f) = self.api.fns.nvEncDestroyEncoder {
+                f(self.enc);
+            }
+        }
+    }
+}

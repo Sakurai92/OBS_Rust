@@ -19,7 +19,7 @@
 | obs-source-deinterlace.c | — | ⬜ | |
 | obs-source-transition.c | `engine.rs`, `compositor.rs` | ✅ | **省メモリ**: 遷移用キャンバス2枚は遷移中だけ確保 |
 | obs-video.c（描画ループ・NV12変換・ダウンロード） | `obsr-win/compositor.rs`, `engine.rs` | ✅ | **省メモリ**: ステージング面は録画/配信中のみ |
-| obs-video-gpu-encode.c（テクスチャエンコード） | — | ⬜ | フェーズ2でNVENC直結にする |
+| obs-video-gpu-encode.c（テクスチャエンコード） | `obsr-win/nvenc.rs`, `compositor.rs` | ✅ | **省メモリ**: NV12テクスチャに直接描画してNVENCへ。CPUへの読み戻し無し |
 | obs-data.c / シーンコレクションJSON | `obsr-core/collection.rs` | ✅ | OBSのJSONをそのまま読み書き。未知のキーも保持 |
 | util/config-file.c（basic.ini） | `obsr-core/profile.rs` | 🟡 | 出力/映像/音声の主要キー |
 | obs-hotkey.c | `obsr-win/hotkeys.rs` | 🟡 | グローバルホットキー（録画/配信/リプレイ/保存/トランジション/シーン切替）。ソースごとのミュート等は未対応 |
@@ -51,7 +51,7 @@
 | obs-ffmpeg: メディアソース | ⬜ | |
 | obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe で代替 |
 | obs-ffmpeg: リプレイバッファ | ✅ | **省メモリ**: RAMではなく一時フォルダにセグメント保存 |
-| obs-nvenc | 🟡 | ffmpeg の h264/hevc/av1_nvenc で代替 |
+| obs-nvenc | ✅ | NVENC API 12 を直接使用（H.264/HEVC/AV1、テクスチャ入力、CBR、P5）。Bフレームは未対応。ffmpeg は多重化のみ |
 | obs-qsv11 | 🟡 | ffmpeg の h264_qsv で代替 |
 | AMF（obs-ffmpeg内） | 🟡 | ffmpeg の h264_amf で代替 |
 | obs-x264 | 🟡 | ffmpeg の libx264 で代替 |

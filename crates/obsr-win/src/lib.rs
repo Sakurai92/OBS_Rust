@@ -20,6 +20,10 @@ pub mod engine;
 #[cfg(windows)]
 pub mod hotkeys;
 #[cfg(windows)]
+pub mod nvenc;
+#[cfg(windows)]
+mod nvenc_sys;
+#[cfg(windows)]
 pub mod sources;
 #[cfg(windows)]
 pub mod wasapi;

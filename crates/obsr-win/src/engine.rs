@@ -60,8 +60,29 @@ pub enum OutputKind {
 
 struct ActiveOutput {
     out: Arc<FfmpegOutput>,
-    video_input: u64,
+    /// Raw path: connection to the raw video output.
+    video_input: Option<u64>,
+    /// Texture path: NVENC codec used by the graphics thread.
+    nvenc: Option<crate::nvenc::Codec>,
     path: Option<PathBuf>,
+}
+
+/// NVENC codec for the selected encoder, if the texture path can be used.
+fn nvenc_codec(e: VideoEncoder) -> Option<crate::nvenc::Codec> {
+    use crate::nvenc::Codec;
+    let c = match e {
+        VideoEncoder::NvencH264 => Codec::H264,
+        VideoEncoder::NvencHevc => Codec::Hevc,
+        VideoEncoder::NvencAv1 => Codec::Av1,
+        _ => return None,
+    };
+    match crate::nvenc::available() {
+        Ok(()) => Some(c),
+        Err(e) => {
+            log::warn!("NVENC texture path unavailable, using ffmpeg: {e}");
+            None
+        }
+    }
 }
 
 struct Transition {
@@ -205,7 +226,10 @@ impl Engine {
                 )
             }
         };
+        let encoder = *self.shared.encoder.lock();
+        let nvenc = nvenc_codec(encoder);
         let cfg = OutputConfig {
+            encoded: nvenc.map(|c| c.ffmpeg_format().to_string()),
             ffmpeg: find_ffmpeg(),
             target,
             width: p.output_width,
@@ -214,7 +238,7 @@ impl Engine {
             fps_den: p.fps_den,
             sample_rate: p.sample_rate,
             channels: p.channels,
-            encoder: *self.shared.encoder.lock(),
+            encoder,
             video_bitrate_kbps: p.video_bitrate_kbps,
             audio_bitrate_kbps: p.audio_bitrate_kbps,
         };
@@ -222,13 +246,28 @@ impl Engine {
         if let Some(m) = self.shared.mixer.lock().as_mut() {
             m.set_track_active(0, true);
         }
-        let o2 = out.clone();
-        let video_input = video.connect(1, Box::new(move |f| o2.write_video(&f.data)));
+        // MEMORY: the NVENC path never connects to the raw video output, so the
+        // raw frame cache and GPU readback stay unallocated.
+        let video_input = if nvenc.is_none() {
+            let o2 = out.clone();
+            Some(video.connect(1, Box::new(move |f| o2.write_video(&f.data))))
+        } else {
+            None
+        };
+        log::info!(
+            "{kind:?} started ({})",
+            if nvenc.is_some() {
+                "NVENC texture"
+            } else {
+                "ffmpeg encoder"
+            }
+        );
         self.shared.outputs.lock().insert(
             kind,
             ActiveOutput {
                 out,
                 video_input,
+                nvenc,
                 path,
             },
         );
@@ -332,8 +371,8 @@ fn rec_dir(p: &Profile) -> PathBuf {
 
 fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     let o = shared.outputs.lock().remove(&kind)?;
-    if let Some(v) = shared.video.lock().as_ref() {
-        v.disconnect(o.video_input);
+    if let (Some(v), Some(id)) = (shared.video.lock().as_ref(), o.video_input) {
+        v.disconnect(id);
     }
     if shared.outputs.lock().is_empty() {
         if let Some(m) = shared.mixer.lock().as_mut() {
@@ -602,6 +641,8 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     *shared.video.lock() = Some(video.clone());
     let interval = video.info().frame_time_ns();
     let mut inputs: HashMap<String, (String, Option<Box<dyn VideoInput>>)> = HashMap::new();
+    let mut encoders: HashMap<OutputKind, crate::nvenc::NvencEncoder> = HashMap::new();
+    let mut packet: Vec<u8> = Vec::new();
     let start_time = now_ns();
     let mut next = now_ns();
     let mut frame_count = 0u64;
@@ -761,6 +802,58 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         drop(frames);
         comp.trim_cache(&live);
         comp.convert_output();
+        // ---- NVENC texture encoding (one session per output)
+        let enc_outs: Vec<(OutputKind, crate::nvenc::Codec, Arc<FfmpegOutput>)> = shared
+            .outputs
+            .lock()
+            .iter()
+            .filter_map(|(k, o)| o.nvenc.map(|c| (*k, c, o.out.clone())))
+            .collect();
+        encoders.retain(|k, _| enc_outs.iter().any(|(ek, _, _)| ek == k));
+        if let Some(tex) = comp.convert_nv12(!enc_outs.is_empty())? {
+            for (kind, codec, out) in &enc_outs {
+                if !encoders.contains_key(kind) {
+                    let p = shared.profile.lock().clone();
+                    let settings = crate::nvenc::EncoderSettings {
+                        codec: *codec,
+                        width: output.0,
+                        height: output.1,
+                        fps_num: p.fps_num,
+                        fps_den: p.fps_den,
+                        bitrate_kbps: p.video_bitrate_kbps,
+                        gop: 2 * p.fps_num / p.fps_den.max(1),
+                    };
+                    match crate::nvenc::NvencEncoder::new(&dev.device, &settings) {
+                        Ok(e) => {
+                            log::info!(
+                                "NVENC {codec:?} {}x{} {} kbps",
+                                output.0,
+                                output.1,
+                                p.video_bitrate_kbps
+                            );
+                            encoders.insert(*kind, e);
+                        }
+                        Err(e) => {
+                            out.fail(&e);
+                            continue;
+                        }
+                    }
+                }
+                let enc = encoders.get_mut(kind).unwrap();
+                // duplicate frames we fell behind on, like video-io does
+                for _ in 0..count {
+                    match enc.encode(&tex, &mut packet) {
+                        Ok(()) if !packet.is_empty() => out.write_encoded(&packet),
+                        Ok(()) => {}
+                        Err(e) => {
+                            out.fail(&e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let rawactive = video.raw_active();
         comp.download(rawactive, |y, uv| {
             if let Some(l) = video.lock_frame(count, frame_ts) {

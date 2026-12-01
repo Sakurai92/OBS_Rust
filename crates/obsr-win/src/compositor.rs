@@ -447,6 +447,12 @@ pub struct Compositor {
     out_y: Target,
     out_uv: Target,
     readback: Option<Readback>,
+    /// NV12 texture for texture encoders (NVENC), created on demand.
+    nv12: Option<(
+        ID3D11Texture2D,
+        ID3D11RenderTargetView,
+        ID3D11RenderTargetView,
+    )>,
     previews: HashMap<Canvas, (Target, ID3D11Texture2D)>,
     filters: HashMap<String, FilterTargets>,
     images: HashMap<String, Option<StaticTex>>,
@@ -562,6 +568,7 @@ impl Compositor {
                 DXGI_FORMAT_R8G8_UNORM,
             )?,
             readback: None,
+            nv12: None,
             previews: HashMap::new(),
             filters: HashMap::new(),
             images: HashMap::new(),
@@ -1027,6 +1034,67 @@ impl Compositor {
         );
     }
 
+    /// Render the program canvas straight into an NV12 texture (Y plane via an
+    /// R8 view, UV plane via an R8G8 view — same as libobs' gs_texture_create_nv12)
+    /// and return it, for NVENC texture encoding. `None` frees it (MEMORY).
+    pub fn convert_nv12(&mut self, active: bool) -> Result<Option<ID3D11Texture2D>> {
+        if !active {
+            self.nv12 = None;
+            return Ok(None);
+        }
+        if self.nv12.is_none() {
+            let (w, h) = self.output;
+            let tex = self.dev.texture(
+                w,
+                h,
+                DXGI_FORMAT_NV12,
+                D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
+            )?;
+            let view = |fmt: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
+                let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                    },
+                };
+                let mut v = None;
+                unsafe {
+                    self.dev
+                        .device
+                        .CreateRenderTargetView(&tex, Some(&desc), Some(&mut v))?
+                };
+                Ok(v.unwrap())
+            };
+            let y = view(DXGI_FORMAT_R8_UNORM)?;
+            let uv = view(DXGI_FORMAT_R8G8_UNORM)?;
+            self.nv12 = Some((tex, y, uv));
+        }
+        let (tex, y, uv) = self.nv12.clone().unwrap();
+        let src = self.program.srv.clone();
+        let vs = self.sh.vs_full.clone();
+        let (w, h) = self.output;
+        self.pass(
+            &vs,
+            &self.sh.ps_y.clone(),
+            &[Some(src.clone())],
+            &y,
+            w,
+            h,
+            None,
+        );
+        self.pass(
+            &vs,
+            &self.sh.ps_uv.clone(),
+            &[Some(src)],
+            &uv,
+            w.div_ceil(2),
+            h.div_ceil(2),
+            None,
+        );
+        Ok(Some(tex))
+    }
+
     /// NV12 planes as GPU textures (for texture-based encoders).
     pub fn output_textures(&self) -> (&ID3D11Texture2D, &ID3D11Texture2D) {
         (&self.out_y.tex, &self.out_uv.tex)
@@ -1304,6 +1372,68 @@ mod tests {
             "preview {:?}",
             &rgba[..4]
         );
+    }
+
+    #[test]
+    fn renders_into_nv12_texture() {
+        let Some(dev) = device() else { return };
+        let mut comp = Compositor::new(&dev, (64, 32), (64, 32)).unwrap();
+        comp.render_scene(Canvas::Program, &[color_item([1.0, 0.0, 0.0, 1.0], 32, 32)])
+            .unwrap();
+        let tex = comp.convert_nv12(true).unwrap().unwrap();
+        let stage = {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            unsafe {
+                dev.device
+                    .CreateTexture2D(&desc, None, Some(&mut t))
+                    .unwrap()
+            };
+            t.unwrap()
+        };
+        unsafe { dev.context.CopyResource(&stage, &tex) };
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            dev.context
+                .Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                .unwrap()
+        };
+        let pitch = m.RowPitch as usize;
+        let (y_red, y_black, u, v) = unsafe {
+            let p = m.pData as *const u8;
+            let uvp = p.add(pitch * 32); // UV plane follows the Y plane
+            (
+                *p.add(5 * pitch + 4),
+                *p.add(5 * pitch + 60),
+                *uvp.add(2 * pitch + 4),
+                *uvp.add(2 * pitch + 5),
+            )
+        };
+        unsafe { dev.context.Unmap(&stage, 0) };
+        assert!(
+            (y_red as i32 - 63).abs() <= 2 && (y_black as i32 - 16).abs() <= 2,
+            "Y {y_red} {y_black}"
+        );
+        assert!(
+            (u as i32 - 102).abs() <= 3 && (v as i32 - 240).abs() <= 3,
+            "UV {u} {v}"
+        );
+        comp.convert_nv12(false).unwrap();
+        assert!(comp.nv12.is_none());
     }
 
     fn pixel(comp: &mut Compositor, canvas: Canvas, x: usize, y: usize) -> [u8; 4] {

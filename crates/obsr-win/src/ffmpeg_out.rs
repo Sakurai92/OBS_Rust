@@ -106,6 +106,9 @@ pub struct OutputConfig {
     pub encoder: VideoEncoder,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
+    /// `Some("h264" | "hevc" | "obu")`: video arrives already encoded (NVENC
+    /// texture encoder) and ffmpeg only muxes it (`-c:v copy`).
+    pub encoded: Option<String>,
 }
 
 impl OutputConfig {
@@ -133,24 +136,68 @@ impl OutputConfig {
                 &self.channels.to_string(),
                 "-i",
                 &format!("tcp://127.0.0.1:{audio_port}"),
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "nv12",
-                "-video_size",
-                &format!("{}x{}", self.width, self.height),
-                "-framerate",
-                &fps,
-                "-i",
-                "pipe:0",
             ]
             .iter()
             .map(|s| s.to_string()),
         );
+        if let Some(fmt) = &self.encoded {
+            // pre-encoded elementary stream from NVENC: ffmpeg only muxes
+            a.extend(
+                [
+                    "-probesize",
+                    "1000000",
+                    "-analyzeduration",
+                    "0",
+                    "-f",
+                    fmt,
+                    "-framerate",
+                    &fps,
+                    "-i",
+                    "pipe:0",
+                    "-c:v",
+                    "copy",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        } else {
+            a.extend(
+                [
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
+                    "-video_size",
+                    &format!("{}x{}", self.width, self.height),
+                    "-framerate",
+                    &fps,
+                    "-i",
+                    "pipe:0",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+            self.encoder_args(&mut a, &vb, &gop);
+        }
+        a.extend(
+            [
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", self.audio_bitrate_kbps),
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        self.target_args(&mut a);
+        a
+    }
+
+    fn encoder_args(&self, a: &mut Vec<String>, vb: &str, gop: &str) {
         let enc: Vec<&str> = match self.encoder {
             VideoEncoder::NvencH264 => vec![
                 "-c:v",
@@ -205,16 +252,9 @@ impl OutputConfig {
             .iter()
             .map(|s| s.to_string()),
         );
-        a.extend(
-            [
-                "-c:a",
-                "aac",
-                "-b:a",
-                &format!("{}k", self.audio_bitrate_kbps),
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
+    }
+
+    fn target_args(&self, a: &mut Vec<String>) {
         match &self.target {
             Target::File { path, format } => {
                 let (fmt, extra): (&str, &[&str]) = match format.as_str() {
@@ -267,7 +307,6 @@ impl OutputConfig {
                 a.extend(["-f".to_string(), fmt.to_string(), url.clone()]);
             }
         }
-        a
     }
 
     pub fn file_extension(format: &str) -> &'static str {
@@ -375,6 +414,13 @@ impl FfmpegOutput {
         }))
     }
 
+    /// Mark the output as failed with a message (e.g. NVENC errors).
+    pub fn fail(&self, msg: &str) {
+        log::error!("output failed: {msg}");
+        self.log_lines.lock().push(msg.to_string());
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
     /// Last lines ffmpeg printed (its error message when it failed).
     pub fn error_text(&self) -> String {
         let l = self.log_lines.lock();
@@ -403,6 +449,20 @@ impl FfmpegOutput {
             self.bytes_written
                 .fetch_add(p.len() as u64, Ordering::Relaxed);
         }
+        self.frames_written.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Write one encoded access unit (NVENC texture path).
+    pub fn write_encoded(&self, data: &[u8]) {
+        let mut g = self.stdin.lock();
+        let Some(w) = g.as_mut() else { return };
+        if w.write_all(data).is_err() {
+            self.failed.store(true, Ordering::Relaxed);
+            *g = None;
+            return;
+        }
+        self.bytes_written
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         self.frames_written.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -559,6 +619,7 @@ mod tests {
             encoder: VideoEncoder::NvencH264,
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
+            encoded: None,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -568,6 +629,91 @@ mod tests {
             VideoEncoder::from_obs_id("obs_nvenc_hevc_tex"),
             VideoEncoder::NvencHevc
         );
+    }
+
+    /// Pre-encoded H.264 elementary stream (as NVENC produces) muxed with copy.
+    #[test]
+    fn muxes_encoded_h264() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("obsr-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let es = dir.join("in.h264");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=30",
+                "-frames:v",
+                "60",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-g",
+                "60",
+                "-f",
+                "h264",
+            ])
+            .arg(&es)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return; // ffmpeg without libx264
+        }
+        let bytes = std::fs::read(&es).unwrap();
+        let path = dir.join("out.mkv");
+        let cfg = OutputConfig {
+            ffmpeg: "ffmpeg".into(),
+            target: Target::File {
+                path: path.clone(),
+                format: "mkv".into(),
+            },
+            width: 320,
+            height: 240,
+            fps_num: 30,
+            fps_den: 1,
+            sample_rate: 48000,
+            channels: 2,
+            encoder: VideoEncoder::NvencH264,
+            video_bitrate_kbps: 1000,
+            audio_bitrate_kbps: 128,
+            encoded: Some("h264".into()),
+        };
+        let out = FfmpegOutput::start(&cfg).unwrap();
+        let o2 = out.clone();
+        let a = std::thread::spawn(move || {
+            for _ in 0..94 {
+                o2.write_audio(&vec![0.0f32; 2 * AUDIO_OUTPUT_FRAMES]);
+            }
+        });
+        for chunk in bytes.chunks(4096) {
+            out.write_encoded(chunk);
+        }
+        a.join().unwrap();
+        assert!(!out.failed(), "{}", out.error_text());
+        out.stop();
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let txt = String::from_utf8_lossy(&probe.stdout).to_string();
+        assert!(txt.contains("h264") && txt.contains("aac"), "{txt}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -594,6 +740,7 @@ mod tests {
             encoder: VideoEncoder::X264,
             video_bitrate_kbps: 300,
             audio_bitrate_kbps: 96,
+            encoded: None,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![100u8; 160 * 120];
@@ -668,6 +815,7 @@ mod tests {
             encoder: VideoEncoder::X264,
             video_bitrate_kbps: 500,
             audio_bitrate_kbps: 128,
+            encoded: None,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
