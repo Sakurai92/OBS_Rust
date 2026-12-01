@@ -113,8 +113,6 @@ impl OutputConfig {
             [
                 // audio first: ffmpeg probes inputs in order, and the audio
                 // socket must be connected before video is fed through stdin.
-                "-thread_queue_size",
-                "64",
                 "-probesize",
                 "32",
                 "-analyzeduration",
@@ -127,8 +125,6 @@ impl OutputConfig {
                 &self.channels.to_string(),
                 "-i",
                 &format!("tcp://127.0.0.1:{audio_port}"),
-                "-thread_queue_size",
-                "64",
                 "-probesize",
                 "32",
                 "-analyzeduration",
