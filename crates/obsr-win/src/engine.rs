@@ -1,0 +1,798 @@
+//! The running "obs" instance: graphics thread, audio thread and outputs.
+//! Port (by behaviour) of libobs/obs-video.c obs_graphics_thread,
+//! obs-audio.c audio thread wiring, and the frontend's output handling
+//! (frontend/utility/BasicOutputHandler.cpp, simplified).
+
+use crate::capture::{self, CaptureTarget, WgcCapture};
+use crate::clock::{now_ns, sleep_until_ns};
+use crate::compositor::{Compositor, DrawItem, DrawSource};
+use crate::d3d::Device;
+use crate::ffmpeg_out::{find_ffmpeg, FfmpegOutput, OutputConfig, Target, VideoEncoder};
+use crate::wasapi::{Resampler, WasapiCapture};
+use obsr_core::audio::{mul_to_db, AudioMixer, SourceAudio};
+use obsr_core::math::Affine2;
+use obsr_core::profile::Profile;
+use obsr_core::scene::{BlendType, Crop, ScaleFilter};
+use obsr_core::source::SourceKind;
+use obsr_core::video_io::{VideoFormat, VideoOutput, VideoOutputInfo};
+use obsr_core::SceneCollection;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+#[derive(Clone, Default)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub serial: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EngineStats {
+    pub fps: f64,
+    pub render_ms: f64,
+    pub skipped_frames: u64,
+    pub total_frames: u64,
+    pub recording_since: Option<u64>,
+    pub streaming_since: Option<u64>,
+    pub last_error: Option<String>,
+    /// Bytes allocated by the core for frames/audio (for the memory display).
+    pub core_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OutputKind {
+    Recording,
+    Streaming,
+}
+
+struct ActiveOutput {
+    out: Arc<FfmpegOutput>,
+    video_input: u64,
+    path: Option<PathBuf>,
+}
+
+struct Transition {
+    from: String,
+    to: String,
+    start: u64,
+    duration: u64,
+    fade: bool,
+}
+
+pub struct Shared {
+    pub collection: Mutex<SceneCollection>,
+    pub profile: Mutex<Profile>,
+    pub preview: Mutex<PreviewFrame>,
+    /// Per audio source: peak dB per channel.
+    pub levels: Mutex<HashMap<String, Vec<f32>>>,
+    pub stats: Mutex<EngineStats>,
+    pub encoder: Mutex<VideoEncoder>,
+    stop: AtomicBool,
+    video: Mutex<Option<Arc<VideoOutput>>>,
+    outputs: Mutex<HashMap<OutputKind, ActiveOutput>>,
+    mixer: Mutex<Option<AudioMixer>>,
+    transition: Mutex<Option<Transition>>,
+}
+
+pub struct Engine {
+    pub shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start(collection: SceneCollection, profile: Profile) -> Self {
+        let encoder = VideoEncoder::from_obs_id(&profile.stream_encoder);
+        let shared = Arc::new(Shared {
+            collection: Mutex::new(collection),
+            profile: Mutex::new(profile),
+            preview: Mutex::new(PreviewFrame::default()),
+            levels: Mutex::new(HashMap::new()),
+            stats: Mutex::new(EngineStats::default()),
+            encoder: Mutex::new(encoder),
+            stop: AtomicBool::new(false),
+            video: Mutex::new(None),
+            outputs: Mutex::new(HashMap::new()),
+            mixer: Mutex::new(None),
+            transition: Mutex::new(None),
+        });
+        let s1 = shared.clone();
+        let s2 = shared.clone();
+        let threads = vec![
+            std::thread::Builder::new()
+                .name("libobs: graphics thread".into())
+                .spawn(move || {
+                    if let Err(e) = graphics_thread(&s1) {
+                        log::error!("graphics thread: {e}");
+                        s1.stats.lock().last_error = Some(format!("グラフィックス初期化失敗: {e}"));
+                    }
+                })
+                .unwrap(),
+            std::thread::Builder::new()
+                .name("audio-io: audio thread".into())
+                .spawn(move || audio_thread(&s2))
+                .unwrap(),
+        ];
+        Self { shared, threads }
+    }
+
+    pub fn is_active(&self, kind: OutputKind) -> bool {
+        self.shared.outputs.lock().contains_key(&kind)
+    }
+
+    /// Start recording or streaming.
+    pub fn start_output(&self, kind: OutputKind) -> Result<(), String> {
+        if self.is_active(kind) {
+            return Ok(());
+        }
+        let video = self
+            .shared
+            .video
+            .lock()
+            .clone()
+            .ok_or("映像がまだ初期化されていません")?;
+        let p = self.shared.profile.lock().clone();
+        let (target, path) = match kind {
+            OutputKind::Recording => {
+                let dir = if p.rec_path.is_empty() {
+                    default_video_dir()
+                } else {
+                    PathBuf::from(&p.rec_path)
+                };
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
+                let path = dir.join(format!(
+                    "{}.{}",
+                    local_timestamp(),
+                    OutputConfig::file_extension(&p.rec_format)
+                ));
+                (
+                    Target::File {
+                        path: path.clone(),
+                        format: p.rec_format.clone(),
+                    },
+                    Some(path),
+                )
+            }
+            OutputKind::Streaming => {
+                if p.stream_server.is_empty() {
+                    return Err("配信サーバーが設定されていません（設定 → 配信）".into());
+                }
+                let url = if p.stream_server.starts_with("srt://") || p.stream_key.is_empty() {
+                    p.stream_server.clone()
+                } else {
+                    format!("{}/{}", p.stream_server.trim_end_matches('/'), p.stream_key)
+                };
+                (Target::Stream { url }, None)
+            }
+        };
+        let cfg = OutputConfig {
+            ffmpeg: find_ffmpeg(),
+            target,
+            width: p.output_width,
+            height: p.output_height,
+            fps_num: p.fps_num,
+            fps_den: p.fps_den,
+            sample_rate: p.sample_rate,
+            channels: p.channels,
+            encoder: *self.shared.encoder.lock(),
+            video_bitrate_kbps: p.video_bitrate_kbps,
+            audio_bitrate_kbps: p.audio_bitrate_kbps,
+        };
+        let out = FfmpegOutput::start(&cfg).map_err(|e| e.to_string())?;
+        if let Some(m) = self.shared.mixer.lock().as_mut() {
+            m.set_track_active(0, true);
+        }
+        let o2 = out.clone();
+        let video_input = video.connect(1, Box::new(move |f| o2.write_video(&f.data)));
+        self.shared.outputs.lock().insert(
+            kind,
+            ActiveOutput {
+                out,
+                video_input,
+                path,
+            },
+        );
+        let mut st = self.shared.stats.lock();
+        match kind {
+            OutputKind::Recording => st.recording_since = Some(now_ns()),
+            OutputKind::Streaming => st.streaming_since = Some(now_ns()),
+        }
+        Ok(())
+    }
+
+    /// Stop an output; returns the recording path if any. Finalizing runs in the background.
+    pub fn stop_output(&self, kind: OutputKind) -> Option<PathBuf> {
+        stop_output(&self.shared, kind)
+    }
+
+    /// Scene switch with the current transition (port of TransitionToScene).
+    pub fn transition_to(&self, scene: &str) {
+        let mut c = self.shared.collection.lock();
+        if c.current_program_scene == scene {
+            return;
+        }
+        let from = std::mem::replace(&mut c.current_program_scene, scene.to_string());
+        let fade = c.current_transition != "Cut" && c.transition_duration_ms > 0;
+        let dur = c.transition_duration_ms as u64 * 1_000_000;
+        drop(c);
+        *self.shared.transition.lock() = Some(Transition {
+            from,
+            to: scene.to_string(),
+            start: now_ns(),
+            duration: dur,
+            fade,
+        });
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        stop_output(&self.shared, OutputKind::Recording);
+        stop_output(&self.shared, OutputKind::Streaming);
+        self.shared.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
+    let o = shared.outputs.lock().remove(&kind)?;
+    if let Some(v) = shared.video.lock().as_ref() {
+        v.disconnect(o.video_input);
+    }
+    {
+        let outs = shared.outputs.lock();
+        if outs.is_empty() {
+            if let Some(m) = shared.mixer.lock().as_mut() {
+                m.set_track_active(0, false);
+            }
+        }
+    }
+    let mut st = shared.stats.lock();
+    match kind {
+        OutputKind::Recording => st.recording_since = None,
+        OutputKind::Streaming => st.streaming_since = None,
+    }
+    drop(st);
+    let out = o.out;
+    std::thread::spawn(move || out.stop());
+    o.path
+}
+
+fn default_video_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Videos"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// OBS default filename format "%CCYY-%MM-%DD %hh-%mm-%ss".
+fn local_timestamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+// ------------------------------------------------------------------ graphics
+
+/// A flattened draw command (scene item resolved through nested scenes).
+struct Flat {
+    source: String,
+    source_id: String,
+    settings_key: String,
+    transform: Affine2,
+    crop: Crop,
+    filter: ScaleFilter,
+    blend: BlendType,
+    opacity: f32,
+    color: Option<([f32; 4], u32, u32)>,
+}
+
+/// Color from OBS' 0xAABBGGRR integer.
+fn obs_color(v: i64) -> [f32; 4] {
+    let v = v as u32;
+    [
+        (v & 0xff) as f32 / 255.0,
+        ((v >> 8) & 0xff) as f32 / 255.0,
+        ((v >> 16) & 0xff) as f32 / 255.0,
+        ((v >> 24) & 0xff) as f32 / 255.0,
+    ]
+}
+
+/// Update transforms and flatten a scene, recursing into nested scenes.
+fn flatten(
+    c: &mut SceneCollection,
+    scene: &str,
+    parent: Affine2,
+    opacity: f32,
+    sizes: &HashMap<String, (u32, u32)>,
+    canvas: (u32, u32),
+    depth: u32,
+    out: &mut Vec<Flat>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(sc) = c.scenes.iter().position(|s| s.name == scene) else {
+        return;
+    };
+    let n = c.scenes[sc].items.len();
+    for idx in 0..n {
+        let (src_name, visible) = {
+            let it = &c.scenes[sc].items[idx];
+            (it.source.clone(), it.visible)
+        };
+        let Some(src) = c.source(&src_name).cloned() else {
+            continue;
+        };
+        let (w, h) = match src.kind {
+            SourceKind::Scene | SourceKind::Group => canvas,
+            _ if src.id.starts_with("color_source") => (
+                src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
+                src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
+            ),
+            _ => sizes.get(&src_name).copied().unwrap_or((0, 0)),
+        };
+        let it = &mut c.scenes[sc].items[idx];
+        if it.needs_update(w, h) || it.box_scale == obsr_core::Vec2::ZERO {
+            it.update_transform(w, h);
+        }
+        if !visible || !src.enabled || w == 0 || h == 0 {
+            continue;
+        }
+        let transform = it.draw_transform.then(parent);
+        let crop = it.total_crop();
+        let (filter, blend) = (it.scale_filter, it.blend);
+        match src.kind {
+            SourceKind::Scene | SourceKind::Group => {
+                flatten(
+                    c,
+                    &src_name,
+                    transform,
+                    opacity,
+                    sizes,
+                    canvas,
+                    depth + 1,
+                    out,
+                );
+            }
+            _ => {
+                let color = src.id.starts_with("color_source").then(|| {
+                    let def = if src.id == "color_source" {
+                        0xFFFFFFFFu32 as i64
+                    } else {
+                        0xFFD1D1D1u32 as i64
+                    };
+                    (obs_color(src.setting_i64("color").unwrap_or(def)), w, h)
+                });
+                out.push(Flat {
+                    settings_key: serde_json::to_string(&src.settings).unwrap_or_default(),
+                    source: src_name,
+                    source_id: src.id.clone(),
+                    transform,
+                    crop,
+                    filter,
+                    blend,
+                    opacity,
+                    color,
+                });
+            }
+        }
+    }
+}
+
+fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
+    crate::wasapi::com_init();
+    let dev = Device::new()?;
+    let p = shared.profile.lock().clone();
+    let canvas = (p.base_width, p.base_height);
+    let output = (p.output_width, p.output_height);
+    let mut comp = Compositor::new(&dev, canvas, output)?;
+    let video = Arc::new(VideoOutput::open(VideoOutputInfo {
+        name: "main".into(),
+        format: VideoFormat::Nv12,
+        width: output.0,
+        height: output.1,
+        fps_num: p.fps_num,
+        fps_den: p.fps_den,
+        cache_size: 6,
+    }));
+    *shared.video.lock() = Some(video.clone());
+    let interval = video.info().frame_time_ns();
+    let mut captures: HashMap<String, (String, Option<WgcCapture>)> = HashMap::new();
+    let mut next = now_ns();
+    let mut frame_count = 0u64;
+    let mut fps_t0 = now_ns();
+    let mut last_preview = 0u64;
+    let mut preview_serial = 0u64;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        sleep_until_ns(next);
+        let frame_ts = next;
+        // video_sleep: count frames we fell behind as duplicates
+        let now = now_ns();
+        let mut count = 1;
+        next += interval;
+        while next <= now {
+            next += interval;
+            count += 1;
+        }
+        let t0 = now_ns();
+
+        // ---- snapshot scene(s) to draw
+        let sizes: HashMap<String, (u32, u32)> = captures
+            .iter()
+            .filter_map(|(k, (_, c))| {
+                c.as_ref()
+                    .and_then(|c| c.frame())
+                    .map(|(_, w, h)| (k.clone(), (w, h)))
+            })
+            .collect();
+        let mut flat = Vec::new();
+        {
+            let mut c = shared.collection.lock();
+            let program = c.current_program_scene.clone();
+            let mut tr = shared.transition.lock();
+            if let Some(t) = tr.as_ref() {
+                let p = ((now_ns() - t.start) as f64 / t.duration.max(1) as f64).min(1.0) as f32;
+                if !t.fade || p >= 1.0 {
+                    *tr = None;
+                    flatten(
+                        &mut c,
+                        &program,
+                        Affine2::IDENTITY,
+                        1.0,
+                        &sizes,
+                        canvas,
+                        0,
+                        &mut flat,
+                    );
+                } else {
+                    let (from, to) = (t.from.clone(), t.to.clone());
+                    flatten(
+                        &mut c,
+                        &from,
+                        Affine2::IDENTITY,
+                        1.0,
+                        &sizes,
+                        canvas,
+                        0,
+                        &mut flat,
+                    );
+                    flatten(
+                        &mut c,
+                        &to,
+                        Affine2::IDENTITY,
+                        p,
+                        &sizes,
+                        canvas,
+                        0,
+                        &mut flat,
+                    );
+                }
+            } else {
+                flatten(
+                    &mut c,
+                    &program,
+                    Affine2::IDENTITY,
+                    1.0,
+                    &sizes,
+                    canvas,
+                    0,
+                    &mut flat,
+                );
+            }
+            // also keep captures alive for the studio-mode preview scene
+            if c.current_scene != program {
+                let ps = c.current_scene.clone();
+                let mut tmp = Vec::new();
+                flatten(
+                    &mut c,
+                    &ps,
+                    Affine2::IDENTITY,
+                    1.0,
+                    &sizes,
+                    canvas,
+                    0,
+                    &mut tmp,
+                );
+                for f in tmp {
+                    if !flat.iter().any(|x| x.source == f.source) {
+                        let mut f = f;
+                        f.opacity = 0.0;
+                        flat.push(f);
+                    }
+                }
+            }
+        }
+
+        // ---- sync capture instances (create/destroy as sources appear/disappear)
+        let wanted: HashMap<&str, &Flat> = flat
+            .iter()
+            .filter(|f| {
+                f.source_id == "monitor_capture"
+                    || f.source_id == "window_capture"
+                    || f.source_id == "game_capture"
+            })
+            .map(|f| (f.source.as_str(), f))
+            .collect();
+        captures.retain(|k, _| wanted.contains_key(k.as_str()));
+        for (name, f) in &wanted {
+            let needs = captures
+                .get(*name)
+                .map(|(key, _)| key != &f.settings_key)
+                .unwrap_or(true);
+            if needs {
+                let settings: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&f.settings_key).unwrap_or_default();
+                let cursor = settings
+                    .get("capture_cursor")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+                    && settings
+                        .get("cursor")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                let target = if f.source_id == "monitor_capture" {
+                    capture::resolve_monitor(&settings).map(|m| CaptureTarget::Monitor(m.handle))
+                } else {
+                    // game_capture falls back to window capture of its window until the hook is ported
+                    settings
+                        .get("window")
+                        .and_then(|v| v.as_str())
+                        .and_then(capture::find_window)
+                        .map(|w| CaptureTarget::Window(w.hwnd))
+                };
+                let cap = target.and_then(|t| match WgcCapture::start(&dev, t, cursor) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        log::warn!("capture {name}: {e}");
+                        None
+                    }
+                });
+                captures.insert(name.to_string(), (f.settings_key.clone(), cap));
+            }
+        }
+
+        // ---- draw
+        let frames: HashMap<
+            &str,
+            (
+                windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+                u32,
+                u32,
+            ),
+        > = captures
+            .iter()
+            .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
+            .collect();
+        let items: Vec<DrawItem> = flat
+            .iter()
+            .filter(|f| f.opacity > 0.0)
+            .filter_map(|f| {
+                let source = if let Some((rgba, w, h)) = f.color {
+                    DrawSource::Color {
+                        rgba,
+                        width: w,
+                        height: h,
+                    }
+                } else {
+                    let (t, w, h) = frames.get(f.source.as_str())?;
+                    DrawSource::Texture {
+                        texture: t,
+                        width: *w,
+                        height: *h,
+                    }
+                };
+                Some(DrawItem {
+                    source,
+                    transform: f.transform,
+                    crop: f.crop,
+                    filter: f.filter,
+                    blend: f.blend,
+                    opacity: f.opacity,
+                })
+            })
+            .collect();
+        comp.render_scene(&items)?;
+        drop(items);
+        let live: Vec<_> = frames.values().map(|(t, _, _)| t.clone()).collect();
+        comp.trim_cache(&live);
+        comp.convert_output();
+        let raw = video.raw_active();
+        comp.download(raw, |y, uv| {
+            if let Some(l) = video.lock_frame(count, frame_ts) {
+                {
+                    let mut f = l.frame();
+                    f.data[0].copy_from_slice(y);
+                    f.data[1].copy_from_slice(uv);
+                }
+                l.unlock();
+            }
+        })?;
+
+        // ---- preview (<= 30 fps)
+        if now_ns() - last_preview >= 33_000_000 {
+            last_preview = now_ns();
+            let (w, h, rgba) = comp.preview(960)?;
+            preview_serial += 1;
+            *shared.preview.lock() = PreviewFrame {
+                width: w,
+                height: h,
+                rgba,
+                serial: preview_serial,
+            };
+        }
+
+        // ---- stats
+        frame_count += 1;
+        let render_ms = (now_ns() - t0) as f64 / 1e6;
+        let el = now_ns() - fps_t0;
+        if el >= 1_000_000_000 {
+            let mut st = shared.stats.lock();
+            st.fps = frame_count as f64 * 1e9 / el as f64;
+            st.render_ms = render_ms;
+            st.skipped_frames = video.skipped_frames();
+            st.total_frames = video.total_frames();
+            st.core_bytes = video.allocated_bytes()
+                + shared
+                    .mixer
+                    .lock()
+                    .as_ref()
+                    .map(|m| m.allocated_bytes())
+                    .unwrap_or(0);
+            frame_count = 0;
+            fps_t0 = now_ns();
+        }
+        // drop outputs whose ffmpeg died
+        let dead: Vec<OutputKind> = shared
+            .outputs
+            .lock()
+            .iter()
+            .filter(|(_, o)| o.out.failed())
+            .map(|(k, _)| *k)
+            .collect();
+        for k in dead {
+            stop_output(shared, k);
+            shared.stats.lock().last_error = Some(match k {
+                OutputKind::Recording => "録画が停止しました（ffmpegが終了）".into(),
+                OutputKind::Streaming => "配信が切断されました（ffmpegが終了）".into(),
+            });
+        }
+    }
+    *shared.video.lock() = None;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ audio
+
+/// Audio sources that should be captured now: global devices always, scene
+/// sources when they are in the program scene (OBS: "active" sources).
+fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
+    let mut out: Vec<obsr_core::Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
+    fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<obsr_core::Source>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(sc) = c.scene(scene) else { return };
+        for it in &sc.items {
+            if !it.visible {
+                continue;
+            }
+            let Some(s) = c.source(&it.source) else {
+                continue;
+            };
+            match s.kind {
+                SourceKind::Scene | SourceKind::Group => walk(c, &s.name, depth + 1, out),
+                _ if s.has_audio() && !out.iter().any(|o| o.name == s.name) => out.push(s.clone()),
+                _ => {}
+            }
+        }
+    }
+    walk(c, &c.current_program_scene, 0, &mut out);
+    out
+}
+
+fn audio_thread(shared: &Arc<Shared>) {
+    crate::wasapi::com_init();
+    let p = shared.profile.lock().clone();
+    let mut mixer = AudioMixer::new(p.sample_rate, p.channels);
+    // ~3 ticks of buffering so device packets arrive before we mix them
+    const LATENCY_NS: u64 = 64_000_000;
+    mixer.set_start_time(now_ns().saturating_sub(LATENCY_NS));
+    *shared.mixer.lock() = Some(mixer);
+    let tick = shared.mixer.lock().as_ref().unwrap().tick_duration_ns();
+    let mut tick_end = now_ns().saturating_sub(LATENCY_NS) + tick;
+    let mut caps: HashMap<String, (String, WasapiCapture)> = HashMap::new();
+    let mut sync_counter = 0u32;
+    let rate = p.sample_rate;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        sleep_until_ns(tick_end + LATENCY_NS);
+        tick_end += tick;
+
+        // every ~100 ms: sync capture set and per-source volume/mute/mixers
+        sync_counter += 1;
+        if sync_counter % 5 == 1 {
+            let wanted = active_audio_sources(&shared.collection.lock());
+            caps.retain(|name, _| wanted.iter().any(|s| &s.name == name));
+            let mut mguard = shared.mixer.lock();
+            let m = mguard.as_mut().unwrap();
+            m.sources
+                .retain(|s| wanted.iter().any(|w| w.name == s.name));
+            for s in &wanted {
+                let device = s.setting_str("device_id").unwrap_or("default").to_string();
+                let loopback = s.id != "wasapi_input_capture";
+                let key = format!("{}|{}", s.id, device);
+                if s.id.starts_with("wasapi_")
+                    && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
+                {
+                    let sh = shared.clone();
+                    let name = s.name.clone();
+                    let mut resampler: Option<Resampler> = None;
+                    let mut buf = Vec::new();
+                    let cap = WasapiCapture::start(
+                        device,
+                        loopback,
+                        Box::new(move |ts, dev_rate, planes| {
+                            let r = resampler.get_or_insert_with(|| {
+                                Resampler::new(dev_rate, rate, planes.len())
+                            });
+                            if r.rate() != dev_rate {
+                                *r = Resampler::new(dev_rate, rate, planes.len());
+                            }
+                            r.process(planes, &mut buf);
+                            let refs: Vec<&[f32]> = buf.iter().map(|p| p.as_slice()).collect();
+                            if let Some(m) = sh.mixer.lock().as_mut() {
+                                if let Some(src) = m.source_mut(&name) {
+                                    src.push(rate, ts, &refs);
+                                }
+                            }
+                        }),
+                    );
+                    caps.insert(s.name.clone(), (key, cap));
+                }
+                if m.source_mut(&s.name).is_none() {
+                    m.sources.push(SourceAudio::new(s.name.clone(), p.channels));
+                }
+                let a = m.source_mut(&s.name).unwrap();
+                a.volume = s.volume;
+                a.muted = s.muted;
+                a.mixers = s.mixers;
+                a.balance = s.balance;
+                a.sync_offset = s.sync;
+            }
+        }
+
+        // mix one tick and feed outputs
+        let mut levels = HashMap::new();
+        {
+            let mut mguard = shared.mixer.lock();
+            let m = mguard.as_mut().unwrap();
+            let outs: Vec<Arc<FfmpegOutput>> = shared
+                .outputs
+                .lock()
+                .values()
+                .map(|o| o.out.clone())
+                .collect();
+            let mix = m.tick();
+            if let Some(track) = mix.tracks[0] {
+                for o in &outs {
+                    o.write_audio(track);
+                }
+            }
+            for s in &m.sources {
+                levels.insert(s.name.clone(), s.levels.peak_db.clone());
+            }
+        }
+        *shared.levels.lock() = levels;
+    }
+    let _ = mul_to_db(1.0);
+}

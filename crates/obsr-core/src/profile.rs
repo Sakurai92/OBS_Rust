@@ -23,7 +23,10 @@ impl Ini {
                 cur = sec.to_string();
                 ini.sections.entry(cur.clone()).or_default();
             } else if let Some((k, v)) = line.split_once('=') {
-                ini.sections.entry(cur.clone()).or_default().insert(k.trim().to_string(), v.trim().to_string());
+                ini.sections
+                    .entry(cur.clone())
+                    .or_default()
+                    .insert(k.trim().to_string(), v.trim().to_string());
             }
         }
         ini
@@ -38,7 +41,10 @@ impl Ini {
         self.get(sec, key)?.parse().ok()
     }
     pub fn set(&mut self, sec: &str, key: &str, val: impl ToString) {
-        self.sections.entry(sec.into()).or_default().insert(key.into(), val.to_string());
+        self.sections
+            .entry(sec.into())
+            .or_default()
+            .insert(key.into(), val.to_string());
     }
     pub fn to_string(&self) -> String {
         let mut out = String::new();
@@ -148,23 +154,58 @@ impl Profile {
         p.output_mode = ini.get("Output", "Mode").unwrap_or("Simple").to_string();
         let simple = p.output_mode != "Advanced";
         if simple {
-            p.rec_path = ini.get("SimpleOutput", "FilePath").unwrap_or("").to_string();
-            p.rec_format = ini.get("SimpleOutput", "RecFormat2").or(ini.get("SimpleOutput", "RecFormat")).unwrap_or("mkv").to_string();
-            p.video_bitrate_kbps = ini.get_u32("SimpleOutput", "VBitrate").unwrap_or(p.video_bitrate_kbps);
-            p.audio_bitrate_kbps = ini.get_u32("SimpleOutput", "ABitrate").unwrap_or(p.audio_bitrate_kbps);
-            p.stream_encoder = ini.get("SimpleOutput", "StreamEncoder").unwrap_or("nvenc").to_string();
-            p.rec_encoder = ini.get("SimpleOutput", "RecEncoder").unwrap_or(&p.stream_encoder).to_string();
+            p.rec_path = ini
+                .get("SimpleOutput", "FilePath")
+                .unwrap_or("")
+                .to_string();
+            p.rec_format = ini
+                .get("SimpleOutput", "RecFormat2")
+                .or(ini.get("SimpleOutput", "RecFormat"))
+                .unwrap_or("mkv")
+                .to_string();
+            p.video_bitrate_kbps = ini
+                .get_u32("SimpleOutput", "VBitrate")
+                .unwrap_or(p.video_bitrate_kbps);
+            p.audio_bitrate_kbps = ini
+                .get_u32("SimpleOutput", "ABitrate")
+                .unwrap_or(p.audio_bitrate_kbps);
+            p.stream_encoder = ini
+                .get("SimpleOutput", "StreamEncoder")
+                .unwrap_or("nvenc")
+                .to_string();
+            p.rec_encoder = ini
+                .get("SimpleOutput", "RecEncoder")
+                .unwrap_or(&p.stream_encoder)
+                .to_string();
             p.replay_buffer_seconds = ini.get_u32("SimpleOutput", "RecRBTime").unwrap_or(20);
         } else {
             p.rec_path = ini.get("AdvOut", "RecFilePath").unwrap_or("").to_string();
-            p.rec_format = ini.get("AdvOut", "RecFormat2").or(ini.get("AdvOut", "RecFormat")).unwrap_or("mkv").to_string();
-            p.stream_encoder = ini.get("AdvOut", "Encoder").unwrap_or("obs_nvenc_h264_tex").to_string();
-            p.rec_encoder = ini.get("AdvOut", "RecEncoder").unwrap_or("none").to_string();
+            p.rec_format = ini
+                .get("AdvOut", "RecFormat2")
+                .or(ini.get("AdvOut", "RecFormat"))
+                .unwrap_or("mkv")
+                .to_string();
+            p.stream_encoder = ini
+                .get("AdvOut", "Encoder")
+                .unwrap_or("obs_nvenc_h264_tex")
+                .to_string();
+            p.rec_encoder = ini
+                .get("AdvOut", "RecEncoder")
+                .unwrap_or("none")
+                .to_string();
             p.replay_buffer_seconds = ini.get_u32("AdvOut", "RecRBTime").unwrap_or(20);
         }
         if let Some(svc) = service {
-            p.stream_server = svc.pointer("/settings/server").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            p.stream_key = svc.pointer("/settings/key").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            p.stream_server = svc
+                .pointer("/settings/server")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            p.stream_key = svc
+                .pointer("/settings/key")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
         }
         p
     }

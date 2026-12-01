@@ -18,10 +18,18 @@ pub const MAX_AUDIO_CHANNELS: usize = 8;
 // ---------------------------------------------------------------- dB math
 
 pub fn db_to_mul(db: f32) -> f32 {
-    if db.is_finite() { 10f32.powf(db / 20.0) } else { 0.0 }
+    if db.is_finite() {
+        10f32.powf(db / 20.0)
+    } else {
+        0.0
+    }
 }
 pub fn mul_to_db(mul: f32) -> f32 {
-    if mul == 0.0 { f32::NEG_INFINITY } else { 20.0 * mul.log10() }
+    if mul == 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * mul.log10()
+    }
 }
 
 /// Fader curve types (enum obs_fader_type).
@@ -131,7 +139,8 @@ impl FaderType {
                 } else if db <= -96.0 {
                     0.0
                 } else {
-                    (-(-db + LOG_OFFSET_DB).log10() - LOG_RANGE_VAL) / (LOG_OFFSET_VAL - LOG_RANGE_VAL)
+                    (-(-db + LOG_OFFSET_DB).log10() - LOG_RANGE_VAL)
+                        / (LOG_OFFSET_VAL - LOG_RANGE_VAL)
                 }
             }
         }
@@ -260,7 +269,11 @@ impl SourceAudio {
             self.input_ts = Some(in_ts + frames_to_ns(sample_rate, drop));
         }
         let in_ts = self.input_ts.unwrap();
-        let start_point = if in_ts > start { ns_to_frames(sample_rate, in_ts - start) } else { 0 };
+        let start_point = if in_ts > start {
+            ns_to_frames(sample_rate, in_ts - start)
+        } else {
+            0
+        };
         if start_point >= AUDIO_OUTPUT_FRAMES {
             return;
         }
@@ -276,11 +289,23 @@ impl SourceAudio {
         self.levels.peak_db.resize(self.channels, f32::NEG_INFINITY);
         self.levels.rms_db.resize(self.channels, f32::NEG_INFINITY);
         for ch in 0..self.channels {
-            let g = vol * if self.channels == 2 { if ch == 0 { bl } else { br } } else { 1.0 };
+            let g = vol
+                * if self.channels == 2 {
+                    if ch == 0 {
+                        bl
+                    } else {
+                        br
+                    }
+                } else {
+                    1.0
+                };
             let out = &mut self.output[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
             out[..start_point].fill(0.0);
             let (mut peak, mut sum) = (0f32, 0f64);
-            for (o, s) in out[start_point..].iter_mut().zip(self.input[ch].drain(..want)) {
+            for (o, s) in out[start_point..]
+                .iter_mut()
+                .zip(self.input[ch].drain(..want))
+            {
                 let v = s * g;
                 *o = v;
                 peak = peak.max(v.abs());
@@ -391,7 +416,13 @@ impl AudioMixer {
                 let mix = &mut self.mixes[t];
                 for ch in 0..self.channels {
                     // mono sources are upmixed to every output channel
-                    let sch = if src.channels == 1 { 0 } else if ch < src.channels { ch } else { continue };
+                    let sch = if src.channels == 1 {
+                        0
+                    } else if ch < src.channels {
+                        ch
+                    } else {
+                        continue;
+                    };
                     let a = &src.output[sch * AUDIO_OUTPUT_FRAMES..(sch + 1) * AUDIO_OUTPUT_FRAMES];
                     let m = &mut mix[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
                     for (o, s) in m[src.out_start..].iter_mut().zip(&a[src.out_start..]) {
@@ -415,12 +446,80 @@ impl AudioMixer {
                 tracks[t] = Some(m.as_slice());
             }
         }
-        MixOutput { timestamp: start, tracks }
+        MixOutput {
+            timestamp: start,
+            tracks,
+        }
     }
 
     pub fn allocated_bytes(&self) -> usize {
         self.mixes.iter().map(|m| m.capacity() * 4).sum::<usize>()
-            + self.sources.iter().map(|s| s.allocated_bytes()).sum::<usize>()
+            + self
+                .sources
+                .iter()
+                .map(|s| s.allocated_bytes())
+                .sum::<usize>()
+    }
+}
+
+// ---------------------------------------------------------------- resampler
+
+/// Linear resampler to the mixer rate (libobs uses swresample; this keeps
+/// one tiny state per source instead of a full resampler context).
+pub struct Resampler {
+    from: u32,
+    to: u32,
+    /// Position in the virtual stream `[last, input[0], input[1], ...]`.
+    pos: f64,
+    last: Vec<f32>,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32, channels: usize) -> Self {
+        Self {
+            from,
+            to,
+            pos: 1.0,
+            last: vec![0.0; channels],
+        }
+    }
+    pub fn rate(&self) -> u32 {
+        self.from
+    }
+    pub fn process(&mut self, input: &[&[f32]], out: &mut Vec<Vec<f32>>) {
+        let ch = input.len();
+        out.resize(ch, Vec::new());
+        for o in out.iter_mut() {
+            o.clear();
+        }
+        if self.from == self.to {
+            for (o, i) in out.iter_mut().zip(input) {
+                o.extend_from_slice(i);
+            }
+            return;
+        }
+        if self.last.len() != ch {
+            self.last = vec![0.0; ch];
+        }
+        let n = input.first().map(|p| p.len()).unwrap_or(0);
+        let step = self.from as f64 / self.to as f64;
+        let at = |c: usize, k: usize, last: &[f32]| if k == 0 { last[c] } else { input[c][k - 1] };
+        while (self.pos.floor() as usize) < n {
+            let i = self.pos.floor() as usize;
+            let frac = (self.pos - i as f64) as f32;
+            for c in 0..ch {
+                let a = at(c, i, &self.last);
+                let b = at(c, i + 1, &self.last);
+                out[c].push(a + (b - a) * frac);
+            }
+            self.pos += step;
+        }
+        self.pos -= n as f64;
+        if n > 0 {
+            for c in 0..ch {
+                self.last[c] = input[c][n - 1];
+            }
+        }
     }
 }
 
@@ -474,6 +573,24 @@ mod tests {
         let t = out.tracks[0].unwrap();
         assert_eq!(t[511], 0.0);
         assert_eq!(t[512], 1.0);
+    }
+
+    #[test]
+    fn resample_44k_to_48k() {
+        let mut r = Resampler::new(44_100, 48_000, 1);
+        let ramp: Vec<f32> = (0..44_100).map(|i| i as f32).collect();
+        let mut out = Vec::new();
+        let mut total = 0;
+        let mut last = -1.0f32;
+        for chunk in ramp.chunks(441) {
+            r.process(&[chunk], &mut out);
+            for &v in &out[0] {
+                assert!(v >= last, "monotonic");
+                last = v;
+            }
+            total += out[0].len();
+        }
+        assert!((total as i64 - 48_000).abs() <= 2, "{total}");
     }
 
     #[test]

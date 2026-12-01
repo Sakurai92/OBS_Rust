@@ -36,7 +36,10 @@ impl VideoFormat {
         }
     }
     pub fn frame_bytes(self, w: u32, h: u32) -> usize {
-        self.planes(w, h).iter().map(|(ls, rows)| (*ls as usize) * (*rows as usize)).sum()
+        self.planes(w, h)
+            .iter()
+            .map(|(ls, rows)| (*ls as usize) * (*rows as usize))
+            .sum()
     }
 }
 
@@ -69,7 +72,10 @@ impl VideoFrame {
     pub fn new(format: VideoFormat, w: u32, h: u32) -> Self {
         let planes = format.planes(w, h);
         Self {
-            data: planes.iter().map(|(ls, rows)| vec![0u8; (*ls * *rows) as usize]).collect(),
+            data: planes
+                .iter()
+                .map(|(ls, rows)| vec![0u8; (*ls * *rows) as usize])
+                .collect(),
             linesize: planes.iter().map(|(ls, _)| *ls).collect(),
             timestamp: 0,
         }
@@ -164,7 +170,10 @@ impl VideoOutput {
             .name(format!("video-io: {}", t.info.name))
             .spawn(move || video_thread(t))
             .expect("spawn video thread");
-        Self { inner, thread: Some(thread) }
+        Self {
+            inner,
+            thread: Some(thread),
+        }
     }
 
     pub fn info(&self) -> &VideoOutputInfo {
@@ -181,7 +190,11 @@ impl VideoOutput {
         let i = &self.inner.info;
         let mut d = self.inner.data.lock();
         d.slots = (0..i.cache_size)
-            .map(|_| Arc::new(Slot { frame: Mutex::new(VideoFrame::new(i.format, i.width, i.height)) }))
+            .map(|_| {
+                Arc::new(Slot {
+                    frame: Mutex::new(VideoFrame::new(i.format, i.width, i.height)),
+                })
+            })
             .collect();
         d.count = vec![0; i.cache_size];
         d.skipped = vec![0; i.cache_size];
@@ -207,7 +220,12 @@ impl VideoOutput {
         if inputs.is_empty() {
             self.alloc_cache();
         }
-        inputs.push(Input { id, divisor: divisor.max(1), counter: 0, callback });
+        inputs.push(Input {
+            id,
+            divisor: divisor.max(1),
+            counter: 0,
+            callback,
+        });
         self.inner.raw_active.store(true, Ordering::Release);
         id
     }
@@ -255,7 +273,12 @@ impl VideoOutput {
     }
     pub fn allocated_bytes(&self) -> usize {
         let d = self.inner.data.lock();
-        d.slots.len() * self.inner.info.format.frame_bytes(self.inner.info.width, self.inner.info.height)
+        d.slots.len()
+            * self
+                .inner
+                .info
+                .format
+                .frame_bytes(self.inner.info.width, self.inner.info.height)
     }
 }
 
@@ -380,9 +403,13 @@ mod tests {
             l.unlock();
             std::thread::sleep(Duration::from_millis(5));
         }
-        let got: Vec<u64> = (0..4).map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap()).collect();
+        let got: Vec<u64> = (0..4)
+            .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
+            .collect();
         assert_eq!(got, vec![0, 1000, 2000, 3000]);
-        let half: Vec<u64> = (0..2).map(|_| rx2.recv_timeout(Duration::from_secs(1)).unwrap()).collect();
+        let half: Vec<u64> = (0..2)
+            .map(|_| rx2.recv_timeout(Duration::from_secs(1)).unwrap())
+            .collect();
         assert_eq!(half, vec![0, 2000]);
     }
 
@@ -394,7 +421,9 @@ mod tests {
         let l = v.lock_frame(3, 100).unwrap();
         l.unlock();
         let ft = v.info().frame_time_ns();
-        let got: Vec<u64> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap()).collect();
+        let got: Vec<u64> = (0..3)
+            .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
+            .collect();
         assert_eq!(got, vec![100, 100 + ft, 100 + 2 * ft]);
     }
 }

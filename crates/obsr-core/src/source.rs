@@ -30,15 +30,26 @@ pub fn source_caps(id: &str) -> (SourceKind, u32) {
         "scene" => (SourceKind::Scene, VIDEO | AUDIO),
         "group" => (SourceKind::Group, VIDEO | AUDIO),
         "monitor_capture" | "window_capture" | "game_capture" | "image_source" | "color_source"
-        | "color_source_v2" | "color_source_v3" | "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3"
-        | "text_ft2_source" | "text_ft2_source_v2" | "slideshow" | "slideshow_v2" => (SourceKind::Input, VIDEO),
+        | "color_source_v2" | "color_source_v3" | "text_gdiplus" | "text_gdiplus_v2"
+        | "text_gdiplus_v3" | "text_ft2_source" | "text_ft2_source_v2" | "slideshow"
+        | "slideshow_v2" => (SourceKind::Input, VIDEO),
         "wasapi_input_capture" | "wasapi_output_capture" | "wasapi_process_output_capture" => {
             (SourceKind::Input, AUDIO)
         }
-        "dshow_input" | "ffmpeg_source" | "vlc_source" | "browser_source" => (SourceKind::Input, VIDEO | AUDIO | ASYNC),
-        "fade_transition" | "cut_transition" | "swipe_transition" | "slide_transition" | "fade_to_color_transition"
-        | "wipe_transition" | "obs_stinger_transition" | "luma_wipe_transition" => (SourceKind::Transition, VIDEO | AUDIO),
-        _ if id.ends_with("_filter") || id.contains("filter") => (SourceKind::Filter, VIDEO | AUDIO),
+        "dshow_input" | "ffmpeg_source" | "vlc_source" | "browser_source" => {
+            (SourceKind::Input, VIDEO | AUDIO | ASYNC)
+        }
+        "fade_transition"
+        | "cut_transition"
+        | "swipe_transition"
+        | "slide_transition"
+        | "fade_to_color_transition"
+        | "wipe_transition"
+        | "obs_stinger_transition"
+        | "luma_wipe_transition" => (SourceKind::Transition, VIDEO | AUDIO),
+        _ if id.ends_with("_filter") || id.contains("filter") => {
+            (SourceKind::Filter, VIDEO | AUDIO)
+        }
         _ => (SourceKind::Input, VIDEO),
     }
 }
@@ -120,7 +131,12 @@ pub fn new_uuid() -> String {
     let mut b = [0u8; 16];
     for chunk in b.chunks_mut(8) {
         let mut h = RandomState::new().build_hasher();
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
         chunk.copy_from_slice(&h.finish().to_le_bytes());
     }
     b[6] = (b[6] & 0x0f) | 0x40;

@@ -36,13 +36,18 @@ pub struct SceneCollection {
     pub current_transition: String,
     pub transition_duration_ms: u32,
     pub transitions: Vec<Transition>,
+    /// Global audio devices (Settings > Audio): `DesktopAudioDevice1`, `AuxAudioDevice1`, ...
+    pub global_audio: Vec<(String, Source)>,
     /// Top-level keys not interpreted (modules, quick_transitions, ...).
     pub extra: Map<String, Value>,
 }
 
 fn vec2(v: Option<&Value>) -> Option<Vec2> {
     let v = v?;
-    Some(Vec2::new(v.get("x")?.as_f64()? as f32, v.get("y")?.as_f64()? as f32))
+    Some(Vec2::new(
+        v.get("x")?.as_f64()? as f32,
+        v.get("y")?.as_f64()? as f32,
+    ))
 }
 fn f(v: &Value, k: &str, d: f64) -> f64 {
     v.get(k).and_then(|x| x.as_f64()).unwrap_or(d)
@@ -100,22 +105,50 @@ fn blend_str(bt: BlendType) -> &'static str {
     }
 }
 
+pub const GLOBAL_AUDIO_KEYS: &[&str] = &[
+    "DesktopAudioDevice1",
+    "DesktopAudioDevice2",
+    "AuxAudioDevice1",
+    "AuxAudioDevice2",
+    "AuxAudioDevice3",
+    "AuxAudioDevice4",
+];
+
 const SOURCE_KEYS: &[&str] = &[
-    "id", "versioned_id", "name", "uuid", "settings", "volume", "muted", "mixers", "balance", "sync",
-    "monitoring_type", "enabled", "filters",
+    "id",
+    "versioned_id",
+    "name",
+    "uuid",
+    "settings",
+    "volume",
+    "muted",
+    "mixers",
+    "balance",
+    "sync",
+    "monitoring_type",
+    "enabled",
+    "filters",
 ];
 
 fn load_source(v: &Value) -> Source {
     let id = s(v, "id");
     let mut src = Source::new(id, s(v, "name"));
-    src.versioned_id = v.get("versioned_id").and_then(|x| x.as_str()).unwrap_or(id).to_string();
+    src.versioned_id = v
+        .get("versioned_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or(id)
+        .to_string();
     if let Some(u) = v.get("uuid").and_then(|x| x.as_str()) {
         src.uuid = u.to_string();
     }
     let (kind, caps) = source_caps(id);
     src.kind = kind;
     src.caps = caps;
-    src.settings = v.get("settings").and_then(|x| x.as_object()).cloned().unwrap_or_default();
+    src.settings = v
+        .get("settings")
+        .and_then(|x| x.as_object())
+        .cloned()
+        .unwrap_or_default();
     src.volume = f(v, "volume", 1.0) as f32;
     src.muted = b(v, "muted", false);
     src.mixers = i(v, "mixers", 0x3F) as u32;
@@ -130,7 +163,11 @@ fn load_source(v: &Value) -> Source {
                 id: s(fv, "id").to_string(),
                 name: s(fv, "name").to_string(),
                 enabled: b(fv, "enabled", true),
-                settings: fv.get("settings").and_then(|x| x.as_object()).cloned().unwrap_or_default(),
+                settings: fv
+                    .get("settings")
+                    .and_then(|x| x.as_object())
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect();
     }
@@ -188,7 +225,9 @@ impl SceneCollection {
 
     pub fn from_json(text: &str) -> Result<Self, CollectionError> {
         let root: Value = serde_json::from_str(text)?;
-        let obj = root.as_object().ok_or_else(|| CollectionError::Invalid("root is not an object".into()))?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| CollectionError::Invalid("root is not an object".into()))?;
         let mut c = SceneCollection {
             name: s(&root, "name").to_string(),
             current_scene: s(&root, "current_scene").to_string(),
@@ -197,11 +236,21 @@ impl SceneCollection {
             transition_duration_ms: i(&root, "transition_duration", 300) as u32,
             ..Default::default()
         };
-        for sv in root.get("sources").and_then(|x| x.as_array()).into_iter().flatten() {
+        for sv in root
+            .get("sources")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+        {
             let src = load_source(sv);
             if matches!(src.kind, SourceKind::Scene | SourceKind::Group) {
                 let mut scene = Scene::new(src.name.clone());
-                for iv in sv.pointer("/settings/items").and_then(|x| x.as_array()).into_iter().flatten() {
+                for iv in sv
+                    .pointer("/settings/items")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                {
                     scene.items.push(load_item(iv));
                 }
                 scene.next_id = sv
@@ -217,18 +266,41 @@ impl SceneCollection {
             .and_then(|x| x.as_array())
             .map(|a| a.iter().map(|v| s(v, "name").to_string()).collect())
             .unwrap_or_else(|| c.scenes.iter().map(|s| s.name.clone()).collect());
-        for tv in root.get("transitions").and_then(|x| x.as_array()).into_iter().flatten() {
+        for tv in root
+            .get("transitions")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+        {
             c.transitions.push(Transition {
                 id: s(tv, "id").to_string(),
                 name: s(tv, "name").to_string(),
-                settings: tv.get("settings").and_then(|x| x.as_object()).cloned().unwrap_or_default(),
+                settings: tv
+                    .get("settings")
+                    .and_then(|x| x.as_object())
+                    .cloned()
+                    .unwrap_or_default(),
             });
         }
+        for key in GLOBAL_AUDIO_KEYS {
+            if let Some(v) = root.get(*key) {
+                c.global_audio.push((key.to_string(), load_source(v)));
+            }
+        }
         for (k, v) in obj {
+            if GLOBAL_AUDIO_KEYS.contains(&k.as_str()) {
+                continue;
+            }
             if !matches!(
                 k.as_str(),
-                "name" | "sources" | "scene_order" | "current_scene" | "current_program_scene"
-                    | "current_transition" | "transition_duration" | "transitions"
+                "name"
+                    | "sources"
+                    | "scene_order"
+                    | "current_scene"
+                    | "current_program_scene"
+                    | "current_transition"
+                    | "transition_duration"
+                    | "transitions"
             ) {
                 c.extra.insert(k.clone(), v.clone());
             }
@@ -236,56 +308,90 @@ impl SceneCollection {
         Ok(c)
     }
 
+    fn source_json(&self, src: &Source) -> Value {
+        let mut o = src.extra.clone();
+        let mut settings = src.settings.clone();
+        if let Some(scene) = self.scene(&src.name) {
+            if matches!(src.kind, SourceKind::Scene | SourceKind::Group) {
+                let items: Vec<Value> = scene
+                    .items
+                    .iter()
+                    .map(|it| {
+                        save_item(
+                            it,
+                            self.source(&it.source)
+                                .map(|s| s.uuid.as_str())
+                                .unwrap_or(""),
+                        )
+                    })
+                    .collect();
+                settings.insert("items".into(), Value::Array(items));
+                settings.insert("id_counter".into(), json!(scene.next_id));
+            }
+        }
+        o.insert("id".into(), json!(src.id));
+        o.insert("versioned_id".into(), json!(src.versioned_id));
+        o.insert("name".into(), json!(src.name));
+        o.insert("uuid".into(), json!(src.uuid));
+        o.insert("settings".into(), Value::Object(settings));
+        o.insert("volume".into(), json!(src.volume));
+        o.insert("muted".into(), json!(src.muted));
+        o.insert("mixers".into(), json!(src.mixers));
+        o.insert("balance".into(), json!(src.balance));
+        o.insert("sync".into(), json!(src.sync));
+        o.insert("monitoring_type".into(), json!(src.monitoring_type));
+        o.insert("enabled".into(), json!(src.enabled));
+        o.insert(
+            "filters".into(),
+            Value::Array(
+                src.filters
+                    .iter()
+                    .map(|f| json!({"id": f.id, "versioned_id": f.id, "name": f.name, "enabled": f.enabled, "settings": f.settings}))
+                    .collect(),
+            ),
+        );
+        Value::Object(o)
+    }
+
     pub fn to_json(&self) -> Value {
         let mut sources = Vec::new();
         for src in &self.sources {
-            let mut o = src.extra.clone();
-            let mut settings = src.settings.clone();
-            if let Some(scene) = self.scene(&src.name) {
-                if matches!(src.kind, SourceKind::Scene | SourceKind::Group) {
-                    let items: Vec<Value> = scene
-                        .items
-                        .iter()
-                        .map(|it| save_item(it, self.source(&it.source).map(|s| s.uuid.as_str()).unwrap_or("")))
-                        .collect();
-                    settings.insert("items".into(), Value::Array(items));
-                    settings.insert("id_counter".into(), json!(scene.next_id));
-                }
-            }
-            o.insert("id".into(), json!(src.id));
-            o.insert("versioned_id".into(), json!(src.versioned_id));
-            o.insert("name".into(), json!(src.name));
-            o.insert("uuid".into(), json!(src.uuid));
-            o.insert("settings".into(), Value::Object(settings));
-            o.insert("volume".into(), json!(src.volume));
-            o.insert("muted".into(), json!(src.muted));
-            o.insert("mixers".into(), json!(src.mixers));
-            o.insert("balance".into(), json!(src.balance));
-            o.insert("sync".into(), json!(src.sync));
-            o.insert("monitoring_type".into(), json!(src.monitoring_type));
-            o.insert("enabled".into(), json!(src.enabled));
-            o.insert(
-                "filters".into(),
-                Value::Array(
-                    src.filters
-                        .iter()
-                        .map(|f| json!({"id": f.id, "versioned_id": f.id, "name": f.name, "enabled": f.enabled, "settings": f.settings}))
-                        .collect(),
-                ),
-            );
-            sources.push(Value::Object(o));
+            sources.push(self.source_json(src));
         }
         let mut root = self.extra.clone();
+        for (k, src) in &self.global_audio {
+            root.insert(k.clone(), self.source_json(src));
+        }
         root.insert("name".into(), json!(self.name));
+
         root.insert("sources".into(), Value::Array(sources));
-        root.insert("scene_order".into(), Value::Array(self.scene_order.iter().map(|n| json!({"name": n})).collect()));
+        root.insert(
+            "scene_order".into(),
+            Value::Array(
+                self.scene_order
+                    .iter()
+                    .map(|n| json!({"name": n}))
+                    .collect(),
+            ),
+        );
         root.insert("current_scene".into(), json!(self.current_scene));
-        root.insert("current_program_scene".into(), json!(self.current_program_scene));
+        root.insert(
+            "current_program_scene".into(),
+            json!(self.current_program_scene),
+        );
         root.insert("current_transition".into(), json!(self.current_transition));
-        root.insert("transition_duration".into(), json!(self.transition_duration_ms));
+        root.insert(
+            "transition_duration".into(),
+            json!(self.transition_duration_ms),
+        );
         root.insert(
             "transitions".into(),
-            Value::Array(self.transitions.iter().map(|t| json!({"id": t.id, "name": t.name, "settings": t.settings})).collect()),
+            Value::Array(
+                self.transitions
+                    .iter()
+                    .map(|t| json!({"id": t.id, "name": t.name, "settings": t.settings}))
+                    .collect(),
+            ),
         );
         Value::Object(root)
     }
@@ -337,7 +443,9 @@ impl SceneCollection {
         if self.source(new).is_some() {
             return false;
         }
-        let Some(src) = self.source_mut(old) else { return false };
+        let Some(src) = self.source_mut(old) else {
+            return false;
+        };
         src.name = new.to_string();
         for sc in &mut self.scenes {
             if sc.name == old {
@@ -369,8 +477,16 @@ impl SceneCollection {
             current_transition: "Fade".into(),
             transition_duration_ms: 300,
             transitions: vec![
-                Transition { id: "cut_transition".into(), name: "Cut".into(), settings: Map::new() },
-                Transition { id: "fade_transition".into(), name: "Fade".into(), settings: Map::new() },
+                Transition {
+                    id: "cut_transition".into(),
+                    name: "Cut".into(),
+                    settings: Map::new(),
+                },
+                Transition {
+                    id: "fade_transition".into(),
+                    name: "Fade".into(),
+                    settings: Map::new(),
+                },
             ],
             ..Default::default()
         };
@@ -407,7 +523,9 @@ mod tests {
          "settings": {"device_id": "default"}, "volume": 0.5, "muted": true, "mixers": 1, "sync": 20000000,
          "filters": [{"id": "noise_suppress_filter_v2", "name": "Noise", "enabled": true, "settings": {"method": "rnnoise"}}]}
       ],
-      "transitions": []
+      "transitions": [],
+      "DesktopAudioDevice1": {"id": "wasapi_output_capture", "name": "Desktop Audio", "uuid": "u-desk",
+        "settings": {"device_id": "default"}, "volume": 0.8, "mixers": 255}
     }"#;
 
     #[test]
@@ -421,7 +539,20 @@ mod tests {
         assert!(mic.muted && mic.has_audio());
         assert_eq!(mic.sync, 20_000_000);
         assert_eq!(mic.filters[0].id, "noise_suppress_filter_v2");
-        assert!(c.source("Display").unwrap().extra.contains_key("private_settings"));
+        assert!(c
+            .source("Display")
+            .unwrap()
+            .extra
+            .contains_key("private_settings"));
+        assert_eq!(c.global_audio.len(), 1);
+        assert_eq!(c.global_audio[0].1.name, "Desktop Audio");
+        assert!(!c.extra.contains_key("DesktopAudioDevice1"));
+        let j = c.to_json();
+        assert_eq!(
+            j.pointer("/DesktopAudioDevice1/volume")
+                .and_then(|v| v.as_f64()),
+            Some(0.800000011920929)
+        );
     }
 
     #[test]

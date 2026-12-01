@@ -49,7 +49,14 @@ impl Default for Affine2 {
 }
 
 impl Affine2 {
-    pub const IDENTITY: Affine2 = Affine2 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+    pub const IDENTITY: Affine2 = Affine2 {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
 
     /// `self * other` (apply self first, then other).
     pub fn then(self, o: Affine2) -> Affine2 {
@@ -64,19 +71,40 @@ impl Affine2 {
     }
     /// matrix4_scale3f
     pub fn scale(self, x: f32, y: f32) -> Affine2 {
-        self.then(Affine2 { a: x, b: 0.0, c: 0.0, d: y, tx: 0.0, ty: 0.0 })
+        self.then(Affine2 {
+            a: x,
+            b: 0.0,
+            c: 0.0,
+            d: y,
+            tx: 0.0,
+            ty: 0.0,
+        })
     }
     /// matrix4_translate3f
     pub fn translate(self, x: f32, y: f32) -> Affine2 {
-        self.then(Affine2 { tx: x, ty: y, ..Affine2::IDENTITY })
+        self.then(Affine2 {
+            tx: x,
+            ty: y,
+            ..Affine2::IDENTITY
+        })
     }
     /// matrix4_rotate_aa4f around +Z, angle in radians (same sign convention as libobs).
     pub fn rotate(self, rad: f32) -> Affine2 {
         let (s, c) = rad.sin_cos();
-        self.then(Affine2 { a: c, b: s, c: -s, d: c, tx: 0.0, ty: 0.0 })
+        self.then(Affine2 {
+            a: c,
+            b: s,
+            c: -s,
+            d: c,
+            tx: 0.0,
+            ty: 0.0,
+        })
     }
     pub fn apply(&self, p: Vec2) -> Vec2 {
-        Vec2::new(p.x * self.a + p.y * self.c + self.tx, p.x * self.b + p.y * self.d + self.ty)
+        Vec2::new(
+            p.x * self.a + p.y * self.c + self.tx,
+            p.x * self.b + p.y * self.d + self.ty,
+        )
     }
     pub fn inverse(&self) -> Option<Affine2> {
         let det = self.a * self.d - self.b * self.c;
@@ -88,7 +116,14 @@ impl Affine2 {
         let b = -self.b * inv;
         let c = -self.c * inv;
         let d = self.a * inv;
-        Some(Affine2 { a, b, c, d, tx: -(self.tx * a + self.ty * c), ty: -(self.tx * b + self.ty * d) })
+        Some(Affine2 {
+            a,
+            b,
+            c,
+            d,
+            tx: -(self.tx * a + self.ty * c),
+            ty: -(self.tx * b + self.ty * d),
+        })
     }
     /// Column-major 4x4 for HLSL `mul(float4(pos,0,1), m)` with `row_major` disabled.
     /// Returned as row-major rows matching libobs' `struct matrix4 {x,y,z,t}`.

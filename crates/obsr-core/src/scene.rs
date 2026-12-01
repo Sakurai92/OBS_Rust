@@ -137,17 +137,28 @@ impl SceneItem {
 
     fn crop_to_bounds_active(&self) -> bool {
         self.crop_to_bounds
-            && matches!(self.bounds_type, BoundsType::ScaleOuter | BoundsType::ScaleToHeight | BoundsType::ScaleToWidth)
+            && matches!(
+                self.bounds_type,
+                BoundsType::ScaleOuter | BoundsType::ScaleToHeight | BoundsType::ScaleToWidth
+            )
     }
 
     /// calc_cx: width after crop (crop + bounds_crop).
     pub fn calc_cx(&self, width: u32) -> u32 {
         let c = self.crop.left + self.crop.right + self.bounds_crop.left + self.bounds_crop.right;
-        if c > width { 2 } else { width - c }
+        if c > width {
+            2
+        } else {
+            width - c
+        }
     }
     pub fn calc_cy(&self, height: u32) -> u32 {
         let c = self.crop.top + self.crop.bottom + self.bounds_crop.top + self.bounds_crop.bottom;
-        if c > height { 2 } else { height - c }
+        if c > height {
+            2
+        } else {
+            height - c
+        }
     }
 
     /// Size of the texture actually drawn (after all cropping).
@@ -203,7 +214,12 @@ impl SceneItem {
             scale.y *= height as f32;
         }
         self.box_scale = scale;
-        add_alignment(&mut base_origin, self.align.0, scale.x as i32, scale.y as i32);
+        add_alignment(
+            &mut base_origin,
+            self.align.0,
+            scale.x as i32,
+            scale.y as i32,
+        );
 
         self.box_transform = Affine2::IDENTITY
             .scale(scale.x, scale.y)
@@ -217,7 +233,13 @@ impl SceneItem {
     }
 
     /// Port of calculate_bounds_data().
-    fn calculate_bounds_data(&mut self, origin: &mut Vec2, scale: &mut Vec2, cx: &mut u32, cy: &mut u32) {
+    fn calculate_bounds_data(
+        &mut self,
+        origin: &mut Vec2,
+        scale: &mut Vec2,
+        cx: &mut u32,
+        cy: &mut u32,
+    ) {
         let bounds = self.bounds;
         let mut width = *cx as f32 * scale.x.abs();
         let mut height = *cy as f32 * scale.y.abs();
@@ -235,7 +257,11 @@ impl SceneItem {
                 if self.bounds_type == BoundsType::ScaleOuter {
                     use_width = !use_width;
                 }
-                let mul = if use_width { bounds.x / width } else { bounds.y / height };
+                let mul = if use_width {
+                    bounds.x / width
+                } else {
+                    bounds.y / height
+                };
                 *scale = scale.mul_f(mul);
             }
             BoundsType::ScaleToWidth => *scale = scale.mul_f(bounds.x / width),
@@ -254,15 +280,28 @@ impl SceneItem {
         *cx = bounds.x as u32;
         *cy = bounds.y as u32;
 
-        add_alignment(origin, self.bounds_align.0, -width_diff as i32, -height_diff as i32);
+        add_alignment(
+            origin,
+            self.bounds_align.0,
+            -width_diff as i32,
+            -height_diff as i32,
+        );
 
         if self.crop_to_bounds_active() && (width_diff < -0.1 || height_diff < -0.1) {
             let crop_width = width_diff < -0.1;
-            let crop_flipped = if crop_width { width < 0.0 } else { height < 0.0 };
+            let crop_flipped = if crop_width {
+                width < 0.0
+            } else {
+                height < 0.0
+            };
             let crop_diff = if crop_width { width_diff } else { height_diff };
             let crop_scale = if crop_width { scale.x } else { scale.y };
             let mut crop_origin = if crop_width { origin.x } else { origin.y };
-            let mask = if crop_width { Align::LEFT | Align::RIGHT } else { Align::TOP | Align::BOTTOM };
+            let mask = if crop_width {
+                Align::LEFT | Align::RIGHT
+            } else {
+                Align::TOP | Align::BOTTOM
+            };
             let crop_align = self.bounds_align.0 & mask;
             let overdraw = (crop_diff / crop_scale).abs();
             let overdraw_tl = if crop_align & (Align::TOP | Align::LEFT) != 0 {
@@ -338,7 +377,11 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), items: Vec::new(), next_id: 1 }
+        Self {
+            name: name.into(),
+            items: Vec::new(),
+            next_id: 1,
+        }
     }
     pub fn add(&mut self, source: impl Into<String>) -> &mut SceneItem {
         let id = self.next_id;
@@ -362,7 +405,11 @@ impl Scene {
     }
     /// Topmost visible item under `p`.
     pub fn hit_test(&self, p: Vec2) -> Option<i64> {
-        self.items.iter().rev().find(|i| i.visible && i.contains(p)).map(|i| i.id)
+        self.items
+            .iter()
+            .rev()
+            .find(|i| i.visible && i.contains(p))
+            .map(|i| i.id)
     }
 }
 
@@ -390,7 +437,10 @@ mod tests {
         let tl = it.draw_transform.apply(Vec2::ZERO);
         let br = it.draw_transform.apply(Vec2::new(1000.0, 1000.0));
         assert!((tl.x - 420.0).abs() < 0.01 && tl.y.abs() < 0.01, "{tl:?}");
-        assert!((br.x - 1500.0).abs() < 0.01 && (br.y - 1080.0).abs() < 0.01, "{br:?}");
+        assert!(
+            (br.x - 1500.0).abs() < 0.01 && (br.y - 1080.0).abs() < 0.01,
+            "{br:?}"
+        );
     }
 
     #[test]
@@ -401,7 +451,15 @@ mod tests {
         it.bounds = Vec2::new(1000.0, 1000.0);
         it.update_transform(2000, 1000);
         // scale 1.0, overdraw 1000px split evenly
-        assert_eq!(it.bounds_crop, Crop { left: 500, right: 500, top: 0, bottom: 0 });
+        assert_eq!(
+            it.bounds_crop,
+            Crop {
+                left: 500,
+                right: 500,
+                top: 0,
+                bottom: 0
+            }
+        );
         assert_eq!(it.render_size(2000, 1000), (1000, 1000));
     }
 

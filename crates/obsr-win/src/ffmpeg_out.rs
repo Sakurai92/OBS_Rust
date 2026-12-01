@@ -30,9 +30,17 @@ impl VideoEncoder {
     /// Map OBS encoder ids (simple + advanced output) to ours.
     pub fn from_obs_id(id: &str) -> Self {
         match id {
-            "nvenc" | "jim_nvenc" | "ffmpeg_nvenc" | "obs_nvenc_h264_tex" | "obs_nvenc_h264_cuda" => Self::NvencH264,
-            "nvenc_hevc" | "jim_hevc_nvenc" | "obs_nvenc_hevc_tex" | "obs_nvenc_hevc_cuda" => Self::NvencHevc,
-            "nvenc_av1" | "jim_av1_nvenc" | "obs_nvenc_av1_tex" | "obs_nvenc_av1_cuda" => Self::NvencAv1,
+            "nvenc"
+            | "jim_nvenc"
+            | "ffmpeg_nvenc"
+            | "obs_nvenc_h264_tex"
+            | "obs_nvenc_h264_cuda" => Self::NvencH264,
+            "nvenc_hevc" | "jim_hevc_nvenc" | "obs_nvenc_hevc_tex" | "obs_nvenc_hevc_cuda" => {
+                Self::NvencHevc
+            }
+            "nvenc_av1" | "jim_av1_nvenc" | "obs_nvenc_av1_tex" | "obs_nvenc_av1_cuda" => {
+                Self::NvencAv1
+            }
             "qsv" | "obs_qsv11" | "obs_qsv11_v2" => Self::QsvH264,
             "amd" | "h264_texture_amf" => Self::AmfH264,
             _ => Self::X264,
@@ -48,8 +56,14 @@ impl VideoEncoder {
             Self::X264 => "x264 (ソフトウェア)",
         }
     }
-    pub const ALL: [VideoEncoder; 6] =
-        [Self::NvencH264, Self::NvencHevc, Self::NvencAv1, Self::QsvH264, Self::AmfH264, Self::X264];
+    pub const ALL: [VideoEncoder; 6] = [
+        Self::NvencH264,
+        Self::NvencHevc,
+        Self::NvencAv1,
+        Self::QsvH264,
+        Self::AmfH264,
+        Self::X264,
+    ];
 }
 
 #[derive(Clone, Debug)]
@@ -80,51 +94,138 @@ impl OutputConfig {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
         let gop = (2 * self.fps_num / self.fps_den.max(1)).max(1).to_string();
         let vb = format!("{}k", self.video_bitrate_kbps);
-        let mut a: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y"].into_iter().map(String::from).collect();
+        let mut a: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         a.extend(
             [
                 // audio first: ffmpeg probes inputs in order, and the audio
                 // socket must be connected before video is fed through stdin.
-                "-thread_queue_size", "64", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le",
-                "-ar", &self.sample_rate.to_string(), "-ac", &self.channels.to_string(), "-i",
+                "-thread_queue_size",
+                "64",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "f32le",
+                "-ar",
+                &self.sample_rate.to_string(),
+                "-ac",
+                &self.channels.to_string(),
+                "-i",
                 &format!("tcp://127.0.0.1:{audio_port}"),
-                "-thread_queue_size", "64", "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
-                "-pix_fmt", "nv12", "-video_size", &format!("{}x{}", self.width, self.height), "-framerate", &fps,
-                "-i", "pipe:0",
+                "-thread_queue_size",
+                "64",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "-video_size",
+                &format!("{}x{}", self.width, self.height),
+                "-framerate",
+                &fps,
+                "-i",
+                "pipe:0",
             ]
             .iter()
             .map(|s| s.to_string()),
         );
         let enc: Vec<&str> = match self.encoder {
-            VideoEncoder::NvencH264 => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-bf", "2"],
-            VideoEncoder::NvencHevc => vec!["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "cbr"],
-            VideoEncoder::NvencAv1 => vec!["-c:v", "av1_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "cbr"],
+            VideoEncoder::NvencH264 => vec![
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-rc",
+                "cbr",
+                "-bf",
+                "2",
+            ],
+            VideoEncoder::NvencHevc => vec![
+                "-c:v",
+                "hevc_nvenc",
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-rc",
+                "cbr",
+            ],
+            VideoEncoder::NvencAv1 => vec![
+                "-c:v",
+                "av1_nvenc",
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-rc",
+                "cbr",
+            ],
             VideoEncoder::QsvH264 => vec!["-c:v", "h264_qsv", "-preset", "medium"],
             VideoEncoder::AmfH264 => vec!["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cbr"],
-            VideoEncoder::X264 => vec!["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"],
+            VideoEncoder::X264 => vec![
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            ],
         };
         a.extend(enc.iter().map(|s| s.to_string()));
         a.extend(
-            ["-b:v", &vb, "-maxrate", &vb, "-bufsize", &format!("{}k", self.video_bitrate_kbps * 2), "-g", &gop]
-                .iter()
-                .map(|s| s.to_string()),
+            [
+                "-b:v",
+                &vb,
+                "-maxrate",
+                &vb,
+                "-bufsize",
+                &format!("{}k", self.video_bitrate_kbps * 2),
+                "-g",
+                &gop,
+            ]
+            .iter()
+            .map(|s| s.to_string()),
         );
-        a.extend(["-c:a", "aac", "-b:a", &format!("{}k", self.audio_bitrate_kbps)].iter().map(|s| s.to_string()));
+        a.extend(
+            [
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", self.audio_bitrate_kbps),
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
         match &self.target {
             Target::File { path, format } => {
                 let (fmt, extra): (&str, &[&str]) = match format.as_str() {
                     "mp4" => ("mp4", &["-movflags", "+faststart"]),
-                    "hybrid_mp4" | "fragmented_mp4" => ("mp4", &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]),
+                    "hybrid_mp4" | "fragmented_mp4" => (
+                        "mp4",
+                        &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
+                    ),
                     "mov" => ("mov", &[]),
                     "flv" => ("flv", &[]),
                     "ts" | "mpegts" => ("mpegts", &[]),
                     _ => ("matroska", &[]),
                 };
                 a.extend(extra.iter().map(|s| s.to_string()));
-                a.extend(["-f".to_string(), fmt.to_string(), path.display().to_string()]);
+                a.extend([
+                    "-f".to_string(),
+                    fmt.to_string(),
+                    path.display().to_string(),
+                ]);
             }
             Target::Stream { url } => {
-                let fmt = if url.starts_with("srt://") || url.starts_with("udp://") { "mpegts" } else { "flv" };
+                let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
+                    "mpegts"
+                } else {
+                    "flv"
+                };
                 a.extend(["-f".to_string(), fmt.to_string(), url.clone()]);
             }
         }
@@ -169,18 +270,26 @@ impl FfmpegOutput {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let mut cmd = Command::new(&cfg.ffmpeg);
-        cmd.args(cfg.args(port)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.args(cfg.args(port))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|e| OutputError::Spawn(cfg.ffmpeg.display().to_string(), e))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| OutputError::Spawn(cfg.ffmpeg.display().to_string(), e))?;
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 use std::io::BufRead;
-                for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                for line in std::io::BufReader::new(stderr)
+                    .lines()
+                    .map_while(Result::ok)
+                {
                     log::warn!("ffmpeg: {line}");
                 }
             });
@@ -193,7 +302,9 @@ impl FfmpegOutput {
             match listener.accept() {
                 Ok((s, _)) => break s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() > deadline || child.try_wait().ok().flatten().is_some() {
+                    if std::time::Instant::now() > deadline
+                        || child.try_wait().ok().flatten().is_some()
+                    {
                         let _ = child.kill();
                         return Err(OutputError::AudioConnect);
                     }
@@ -230,7 +341,8 @@ impl FfmpegOutput {
                 *g = None;
                 return;
             }
-            self.bytes_written.fetch_add(p.len() as u64, Ordering::Relaxed);
+            self.bytes_written
+                .fetch_add(p.len() as u64, Ordering::Relaxed);
         }
         self.frames_written.fetch_add(1, Ordering::Relaxed);
     }
@@ -270,7 +382,9 @@ impl FfmpegOutput {
                 loop {
                     match me.child.try_wait() {
                         Ok(Some(_)) => return,
-                        Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(50))
+                        }
                         _ => {
                             let _ = me.child.kill();
                             return;
@@ -285,7 +399,11 @@ impl FfmpegOutput {
 
 /// Find ffmpeg: next to the executable, then PATH.
 pub fn find_ffmpeg() -> PathBuf {
-    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     if let Ok(me) = std::env::current_exe() {
         if let Some(dir) = me.parent() {
             let p = dir.join(exe);
@@ -305,7 +423,9 @@ mod tests {
     fn nvenc_args() {
         let cfg = OutputConfig {
             ffmpeg: "ffmpeg".into(),
-            target: Target::Stream { url: "rtmp://live.twitch.tv/app/KEY".into() },
+            target: Target::Stream {
+                url: "rtmp://live.twitch.tv/app/KEY".into(),
+            },
             width: 1920,
             height: 1080,
             fps_num: 60,
@@ -320,7 +440,10 @@ mod tests {
         assert!(a.contains("-c:v h264_nvenc"));
         assert!(a.contains("-g 120"));
         assert!(a.ends_with("-f flv rtmp://live.twitch.tv/app/KEY"));
-        assert_eq!(VideoEncoder::from_obs_id("obs_nvenc_hevc_tex"), VideoEncoder::NvencHevc);
+        assert_eq!(
+            VideoEncoder::from_obs_id("obs_nvenc_hevc_tex"),
+            VideoEncoder::NvencHevc
+        );
     }
 
     /// End-to-end with the real ffmpeg binary (x264), skipped if ffmpeg is missing.
@@ -334,7 +457,10 @@ mod tests {
         let path = dir.join("out.mkv");
         let cfg = OutputConfig {
             ffmpeg: "ffmpeg".into(),
-            target: Target::File { path: path.clone(), format: "mkv".into() },
+            target: Target::File {
+                path: path.clone(),
+                format: "mkv".into(),
+            },
             width: 320,
             height: 240,
             fps_num: 30,
@@ -348,7 +474,9 @@ mod tests {
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
         let uv = vec![128u8; 320 * 120];
-        let tone: Vec<f32> = (0..2 * AUDIO_OUTPUT_FRAMES).map(|i| ((i as f32) * 0.05).sin() * 0.2).collect();
+        let tone: Vec<f32> = (0..2 * AUDIO_OUTPUT_FRAMES)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.2)
+            .collect();
         // 1 s: 30 video frames, 47 audio ticks, from separate threads like the engine
         let o2 = out.clone();
         let a = std::thread::spawn(move || {
@@ -363,7 +491,14 @@ mod tests {
         assert!(!out.failed());
         out.stop();
         let probe = Command::new("ffprobe")
-            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
             .arg(&path)
             .output()
             .unwrap();
