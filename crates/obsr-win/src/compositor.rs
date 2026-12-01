@@ -34,9 +34,9 @@ cbuffer Pass : register(b1) {
 };
 Texture2D tex : register(t0);
 Texture2D tex2 : register(t1);
-Texture2D luma : register(t2);
+Texture2D lumatex : register(t2);
 SamplerState samp : register(s0);
-SamplerState wrap : register(s1);
+SamplerState sampwrap : register(s1);
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -73,7 +73,7 @@ VOut vs_pass(uint id : SV_VertexID) {
 
 float4 ps_copy(VOut i) : SV_Target { return float4(tex.Sample(samp, i.uv).rgb, 1.0); }
 float4 ps_copy_a(VOut i) : SV_Target { return tex.Sample(samp, i.uv); }
-float4 ps_copy_wrap(VOut i) : SV_Target { return tex.Sample(wrap, i.uv); }
+float4 ps_copy_wrap(VOut i) : SV_Target { return tex.Sample(sampwrap, i.uv); }
 
 // BT.709 limited range (OBS default "Rec. 709" / "Partial")
 float ps_y(VOut i) : SV_Target {
@@ -200,7 +200,7 @@ float4 ps_transition(VOut i) : SV_Target {
 float4 ps_luma_wipe(VOut i) : SV_Target {
     float progress = fp0.x;
     float softness = fp2.y;
-    float l = luma.Sample(samp, i.uv).x;
+    float l = lumatex.Sample(samp, i.uv).x;
     if (fp2.z > 0.5) l = 1.0 - l;
     float time = lerp(0.0, 1.0 + softness, progress);
     float4 a = tex.Sample(samp, i.uv);

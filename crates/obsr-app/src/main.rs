@@ -8,6 +8,8 @@
 mod app;
 #[cfg(windows)]
 mod paths;
+#[cfg(windows)]
+mod props;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {

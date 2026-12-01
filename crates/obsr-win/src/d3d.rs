@@ -151,7 +151,12 @@ pub fn compile(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
             let msg = unsafe {
                 std::slice::from_raw_parts(err.GetBufferPointer() as *const u8, err.GetBufferSize())
             };
-            log::error!("HLSL compile error: {}", String::from_utf8_lossy(msg));
+            let text = String::from_utf8_lossy(msg).to_string();
+            log::error!("HLSL compile error ({entry:?}): {text}");
+            return Err(windows::core::Error::new(
+                e.code(),
+                format!("HLSL {entry:?}: {text}"),
+            ));
         }
         return Err(e);
     }

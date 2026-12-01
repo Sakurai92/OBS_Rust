@@ -6,6 +6,7 @@ use obsr_core::SceneCollection;
 use std::path::{Path, PathBuf};
 
 pub struct Paths {
+    pub global_ini: PathBuf,
     pub collection_file: PathBuf,
     pub profile_dir: PathBuf,
 }
@@ -78,6 +79,7 @@ impl Paths {
         let paths = Paths {
             collection_file: root.join("basic/scenes").join(format!("{coll}.json")),
             profile_dir: root.join("basic/profiles").join(&prof),
+            global_ini: gpath.clone(),
         };
         let collection = match SceneCollection::load(&paths.collection_file) {
             Ok(c) => c,
@@ -127,6 +129,26 @@ impl Paths {
             self.profile_dir.join("service.json"),
             serde_json::to_string_pretty(&svc).unwrap(),
         )
+    }
+
+    /// Hotkey bindings (action id -> combo), stored in global.ini [Hotkeys].
+    pub fn load_hotkeys(&self) -> Vec<(String, String)> {
+        Ini::load(&self.global_ini)
+            .ok()
+            .and_then(|i| i.sections.get("Hotkeys").cloned())
+            .map(|m| m.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn save_hotkeys(&self, binds: &[(String, String)]) {
+        let mut ini = Ini::load(&self.global_ini).unwrap_or_default();
+        ini.sections.remove("Hotkeys");
+        for (k, v) in binds {
+            if !v.trim().is_empty() {
+                ini.set("Hotkeys", k, v.trim());
+            }
+        }
+        let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
     pub fn save_collection(&self, c: &SceneCollection) {
