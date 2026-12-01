@@ -1,0 +1,443 @@
+//! Scene collection load/save, compatible with OBS'
+//! `%APPDATA%\obs-studio\basic\scenes\<name>.json` (port of obs_load_sources /
+//! obs_save_source / scene_load_item / scene_save_item).
+
+use crate::math::Vec2;
+use crate::scene::{Align, BlendType, BoundsType, Crop, ScaleFilter, Scene, SceneItem};
+use crate::source::{source_caps, Filter, Source, SourceKind};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+#[derive(thiserror::Error, Debug)]
+pub enum CollectionError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid collection: {0}")]
+    Invalid(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Transition {
+    pub id: String,
+    pub name: String,
+    pub settings: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SceneCollection {
+    pub name: String,
+    pub sources: Vec<Source>,
+    pub scenes: Vec<Scene>,
+    pub scene_order: Vec<String>,
+    pub current_scene: String,
+    pub current_program_scene: String,
+    pub current_transition: String,
+    pub transition_duration_ms: u32,
+    pub transitions: Vec<Transition>,
+    /// Top-level keys not interpreted (modules, quick_transitions, ...).
+    pub extra: Map<String, Value>,
+}
+
+fn vec2(v: Option<&Value>) -> Option<Vec2> {
+    let v = v?;
+    Some(Vec2::new(v.get("x")?.as_f64()? as f32, v.get("y")?.as_f64()? as f32))
+}
+fn f(v: &Value, k: &str, d: f64) -> f64 {
+    v.get(k).and_then(|x| x.as_f64()).unwrap_or(d)
+}
+fn i(v: &Value, k: &str, d: i64) -> i64 {
+    v.get(k).and_then(|x| x.as_i64()).unwrap_or(d)
+}
+fn b(v: &Value, k: &str, d: bool) -> bool {
+    v.get(k).and_then(|x| x.as_bool()).unwrap_or(d)
+}
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("")
+}
+
+fn scale_filter_from(s: &str) -> ScaleFilter {
+    match s {
+        "point" => ScaleFilter::Point,
+        "bilinear" => ScaleFilter::Bilinear,
+        "bicubic" => ScaleFilter::Bicubic,
+        "lanczos" => ScaleFilter::Lanczos,
+        "area" => ScaleFilter::Area,
+        _ => ScaleFilter::Disable,
+    }
+}
+fn scale_filter_str(f: ScaleFilter) -> &'static str {
+    match f {
+        ScaleFilter::Disable => "disable",
+        ScaleFilter::Point => "point",
+        ScaleFilter::Bilinear => "bilinear",
+        ScaleFilter::Bicubic => "bicubic",
+        ScaleFilter::Lanczos => "lanczos",
+        ScaleFilter::Area => "area",
+    }
+}
+fn blend_from(s: &str) -> BlendType {
+    match s {
+        "additive" => BlendType::Additive,
+        "subtract" => BlendType::Subtract,
+        "screen" => BlendType::Screen,
+        "multiply" => BlendType::Multiply,
+        "lighten" => BlendType::Lighten,
+        "darken" => BlendType::Darken,
+        _ => BlendType::Normal,
+    }
+}
+fn blend_str(bt: BlendType) -> &'static str {
+    match bt {
+        BlendType::Normal => "normal",
+        BlendType::Additive => "additive",
+        BlendType::Subtract => "subtract",
+        BlendType::Screen => "screen",
+        BlendType::Multiply => "multiply",
+        BlendType::Lighten => "lighten",
+        BlendType::Darken => "darken",
+    }
+}
+
+const SOURCE_KEYS: &[&str] = &[
+    "id", "versioned_id", "name", "uuid", "settings", "volume", "muted", "mixers", "balance", "sync",
+    "monitoring_type", "enabled", "filters",
+];
+
+fn load_source(v: &Value) -> Source {
+    let id = s(v, "id");
+    let mut src = Source::new(id, s(v, "name"));
+    src.versioned_id = v.get("versioned_id").and_then(|x| x.as_str()).unwrap_or(id).to_string();
+    if let Some(u) = v.get("uuid").and_then(|x| x.as_str()) {
+        src.uuid = u.to_string();
+    }
+    let (kind, caps) = source_caps(id);
+    src.kind = kind;
+    src.caps = caps;
+    src.settings = v.get("settings").and_then(|x| x.as_object()).cloned().unwrap_or_default();
+    src.volume = f(v, "volume", 1.0) as f32;
+    src.muted = b(v, "muted", false);
+    src.mixers = i(v, "mixers", 0x3F) as u32;
+    src.balance = f(v, "balance", 0.5) as f32;
+    src.sync = i(v, "sync", 0);
+    src.monitoring_type = i(v, "monitoring_type", 0);
+    src.enabled = b(v, "enabled", true);
+    if let Some(fs) = v.get("filters").and_then(|x| x.as_array()) {
+        src.filters = fs
+            .iter()
+            .map(|fv| Filter {
+                id: s(fv, "id").to_string(),
+                name: s(fv, "name").to_string(),
+                enabled: b(fv, "enabled", true),
+                settings: fv.get("settings").and_then(|x| x.as_object()).cloned().unwrap_or_default(),
+            })
+            .collect();
+    }
+    if let Some(o) = v.as_object() {
+        for (k, val) in o {
+            if !SOURCE_KEYS.contains(&k.as_str()) {
+                src.extra.insert(k.clone(), val.clone());
+            }
+        }
+    }
+    src
+}
+
+fn load_item(v: &Value) -> SceneItem {
+    let mut it = SceneItem::new(i(v, "id", 0), s(v, "name"));
+    it.visible = b(v, "visible", true);
+    it.locked = b(v, "locked", false);
+    it.rot = f(v, "rot", 0.0) as f32;
+    it.align = Align(i(v, "align", 5) as u32);
+    it.pos = vec2(v.get("pos")).unwrap_or(Vec2::ZERO);
+    it.scale = vec2(v.get("scale")).unwrap_or(Vec2::ONE);
+    it.bounds_type = BoundsType::from_i64(i(v, "bounds_type", 0));
+    it.bounds_align = Align(i(v, "bounds_align", 0) as u32);
+    it.bounds = vec2(v.get("bounds")).unwrap_or(Vec2::ZERO);
+    it.crop_to_bounds = b(v, "bounds_crop", false);
+    it.crop = Crop {
+        left: i(v, "crop_left", 0).max(0) as u32,
+        top: i(v, "crop_top", 0).max(0) as u32,
+        right: i(v, "crop_right", 0).max(0) as u32,
+        bottom: i(v, "crop_bottom", 0).max(0) as u32,
+    };
+    it.scale_filter = scale_filter_from(s(v, "scale_filter"));
+    it.blend = blend_from(s(v, "blend_type"));
+    it
+}
+
+fn save_item(it: &SceneItem, uuid: &str) -> Value {
+    json!({
+        "name": it.source, "source_uuid": uuid, "id": it.id,
+        "visible": it.visible, "locked": it.locked, "rot": it.rot, "align": it.align.0,
+        "pos": {"x": it.pos.x, "y": it.pos.y}, "scale": {"x": it.scale.x, "y": it.scale.y},
+        "bounds_type": it.bounds_type as i64, "bounds_align": it.bounds_align.0,
+        "bounds": {"x": it.bounds.x, "y": it.bounds.y}, "bounds_crop": it.crop_to_bounds,
+        "crop_left": it.crop.left, "crop_top": it.crop.top, "crop_right": it.crop.right, "crop_bottom": it.crop.bottom,
+        "scale_filter": scale_filter_str(it.scale_filter), "blend_type": blend_str(it.blend),
+        "blend_method": "default",
+    })
+}
+
+impl SceneCollection {
+    pub fn load(path: &Path) -> Result<Self, CollectionError> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_json(&text)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, CollectionError> {
+        let root: Value = serde_json::from_str(text)?;
+        let obj = root.as_object().ok_or_else(|| CollectionError::Invalid("root is not an object".into()))?;
+        let mut c = SceneCollection {
+            name: s(&root, "name").to_string(),
+            current_scene: s(&root, "current_scene").to_string(),
+            current_program_scene: s(&root, "current_program_scene").to_string(),
+            current_transition: s(&root, "current_transition").to_string(),
+            transition_duration_ms: i(&root, "transition_duration", 300) as u32,
+            ..Default::default()
+        };
+        for sv in root.get("sources").and_then(|x| x.as_array()).into_iter().flatten() {
+            let src = load_source(sv);
+            if matches!(src.kind, SourceKind::Scene | SourceKind::Group) {
+                let mut scene = Scene::new(src.name.clone());
+                for iv in sv.pointer("/settings/items").and_then(|x| x.as_array()).into_iter().flatten() {
+                    scene.items.push(load_item(iv));
+                }
+                scene.next_id = sv
+                    .pointer("/settings/id_counter")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or_else(|| scene.items.iter().map(|i| i.id).max().unwrap_or(0) + 1);
+                c.scenes.push(scene);
+            }
+            c.sources.push(src);
+        }
+        c.scene_order = root
+            .get("scene_order")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(|v| s(v, "name").to_string()).collect())
+            .unwrap_or_else(|| c.scenes.iter().map(|s| s.name.clone()).collect());
+        for tv in root.get("transitions").and_then(|x| x.as_array()).into_iter().flatten() {
+            c.transitions.push(Transition {
+                id: s(tv, "id").to_string(),
+                name: s(tv, "name").to_string(),
+                settings: tv.get("settings").and_then(|x| x.as_object()).cloned().unwrap_or_default(),
+            });
+        }
+        for (k, v) in obj {
+            if !matches!(
+                k.as_str(),
+                "name" | "sources" | "scene_order" | "current_scene" | "current_program_scene"
+                    | "current_transition" | "transition_duration" | "transitions"
+            ) {
+                c.extra.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(c)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut sources = Vec::new();
+        for src in &self.sources {
+            let mut o = src.extra.clone();
+            let mut settings = src.settings.clone();
+            if let Some(scene) = self.scene(&src.name) {
+                if matches!(src.kind, SourceKind::Scene | SourceKind::Group) {
+                    let items: Vec<Value> = scene
+                        .items
+                        .iter()
+                        .map(|it| save_item(it, self.source(&it.source).map(|s| s.uuid.as_str()).unwrap_or("")))
+                        .collect();
+                    settings.insert("items".into(), Value::Array(items));
+                    settings.insert("id_counter".into(), json!(scene.next_id));
+                }
+            }
+            o.insert("id".into(), json!(src.id));
+            o.insert("versioned_id".into(), json!(src.versioned_id));
+            o.insert("name".into(), json!(src.name));
+            o.insert("uuid".into(), json!(src.uuid));
+            o.insert("settings".into(), Value::Object(settings));
+            o.insert("volume".into(), json!(src.volume));
+            o.insert("muted".into(), json!(src.muted));
+            o.insert("mixers".into(), json!(src.mixers));
+            o.insert("balance".into(), json!(src.balance));
+            o.insert("sync".into(), json!(src.sync));
+            o.insert("monitoring_type".into(), json!(src.monitoring_type));
+            o.insert("enabled".into(), json!(src.enabled));
+            o.insert(
+                "filters".into(),
+                Value::Array(
+                    src.filters
+                        .iter()
+                        .map(|f| json!({"id": f.id, "versioned_id": f.id, "name": f.name, "enabled": f.enabled, "settings": f.settings}))
+                        .collect(),
+                ),
+            );
+            sources.push(Value::Object(o));
+        }
+        let mut root = self.extra.clone();
+        root.insert("name".into(), json!(self.name));
+        root.insert("sources".into(), Value::Array(sources));
+        root.insert("scene_order".into(), Value::Array(self.scene_order.iter().map(|n| json!({"name": n})).collect()));
+        root.insert("current_scene".into(), json!(self.current_scene));
+        root.insert("current_program_scene".into(), json!(self.current_program_scene));
+        root.insert("current_transition".into(), json!(self.current_transition));
+        root.insert("transition_duration".into(), json!(self.transition_duration_ms));
+        root.insert(
+            "transitions".into(),
+            Value::Array(self.transitions.iter().map(|t| json!({"id": t.id, "name": t.name, "settings": t.settings})).collect()),
+        );
+        Value::Object(root)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), CollectionError> {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&self.to_json())?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn source(&self, name: &str) -> Option<&Source> {
+        self.sources.iter().find(|s| s.name == name)
+    }
+    pub fn source_mut(&mut self, name: &str) -> Option<&mut Source> {
+        self.sources.iter_mut().find(|s| s.name == name)
+    }
+    pub fn scene(&self, name: &str) -> Option<&Scene> {
+        self.scenes.iter().find(|s| s.name == name)
+    }
+    pub fn scene_mut(&mut self, name: &str) -> Option<&mut Scene> {
+        self.scenes.iter_mut().find(|s| s.name == name)
+    }
+
+    pub fn add_scene(&mut self, name: &str) {
+        if self.scene(name).is_some() {
+            return;
+        }
+        self.sources.push(Source::new("scene", name));
+        self.scenes.push(Scene::new(name));
+        self.scene_order.push(name.to_string());
+        if self.current_scene.is_empty() {
+            self.current_scene = name.to_string();
+            self.current_program_scene = name.to_string();
+        }
+    }
+
+    pub fn remove_scene(&mut self, name: &str) {
+        self.scenes.retain(|s| s.name != name);
+        self.sources.retain(|s| s.name != name);
+        self.scene_order.retain(|s| s != name);
+        for sc in &mut self.scenes {
+            sc.items.retain(|i| i.source != name);
+        }
+    }
+
+    /// Rename a source and update every scene item that references it.
+    pub fn rename_source(&mut self, old: &str, new: &str) -> bool {
+        if self.source(new).is_some() {
+            return false;
+        }
+        let Some(src) = self.source_mut(old) else { return false };
+        src.name = new.to_string();
+        for sc in &mut self.scenes {
+            if sc.name == old {
+                sc.name = new.to_string();
+            }
+            for it in &mut sc.items {
+                if it.source == old {
+                    it.source = new.to_string();
+                }
+            }
+        }
+        for n in &mut self.scene_order {
+            if n == old {
+                *n = new.to_string();
+            }
+        }
+        for n in [&mut self.current_scene, &mut self.current_program_scene] {
+            if n == old {
+                *n = new.to_string();
+            }
+        }
+        true
+    }
+
+    /// A fresh collection like OBS' first run: one empty "Scene".
+    pub fn new_default(name: &str) -> Self {
+        let mut c = SceneCollection {
+            name: name.to_string(),
+            current_transition: "Fade".into(),
+            transition_duration_ms: 300,
+            transitions: vec![
+                Transition { id: "cut_transition".into(), name: "Cut".into(), settings: Map::new() },
+                Transition { id: "fade_transition".into(), name: "Fade".into(), settings: Map::new() },
+            ],
+            ..Default::default()
+        };
+        c.add_scene("Scene");
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{
+      "name": "Untitled",
+      "current_scene": "Scene",
+      "current_program_scene": "Scene",
+      "scene_order": [{"name": "Scene"}],
+      "current_transition": "Fade",
+      "transition_duration": 300,
+      "modules": {"auto-scene-switcher": {"active": false}},
+      "sources": [
+        {"id": "scene", "versioned_id": "scene", "name": "Scene", "uuid": "u-scene",
+         "settings": {"id_counter": 3, "items": [
+            {"name": "Display", "source_uuid": "u-disp", "id": 1, "visible": true, "locked": false,
+             "rot": 0.0, "align": 5, "pos": {"x": 0.0, "y": 0.0}, "scale": {"x": 1.0, "y": 1.0},
+             "bounds_type": 0, "bounds_align": 0, "bounds": {"x": 0.0, "y": 0.0},
+             "crop_left": 0, "crop_top": 0, "crop_right": 0, "crop_bottom": 0, "scale_filter": "disable"},
+            {"name": "Mic", "source_uuid": "u-mic", "id": 2, "visible": true}
+         ]}, "mixers": 0, "filters": []},
+        {"id": "monitor_capture", "versioned_id": "monitor_capture", "name": "Display", "uuid": "u-disp",
+         "settings": {"monitor_id": "\\\\?\\DISPLAY#1", "capture_cursor": true, "method": 2},
+         "volume": 1.0, "muted": false, "mixers": 255, "private_settings": {}},
+        {"id": "wasapi_input_capture", "versioned_id": "wasapi_input_capture", "name": "Mic", "uuid": "u-mic",
+         "settings": {"device_id": "default"}, "volume": 0.5, "muted": true, "mixers": 1, "sync": 20000000,
+         "filters": [{"id": "noise_suppress_filter_v2", "name": "Noise", "enabled": true, "settings": {"method": "rnnoise"}}]}
+      ],
+      "transitions": []
+    }"#;
+
+    #[test]
+    fn load_obs_collection() {
+        let c = SceneCollection::from_json(SAMPLE).unwrap();
+        assert_eq!(c.scenes.len(), 1);
+        let sc = c.scene("Scene").unwrap();
+        assert_eq!(sc.items.len(), 2);
+        assert_eq!(sc.next_id, 3);
+        let mic = c.source("Mic").unwrap();
+        assert!(mic.muted && mic.has_audio());
+        assert_eq!(mic.sync, 20_000_000);
+        assert_eq!(mic.filters[0].id, "noise_suppress_filter_v2");
+        assert!(c.source("Display").unwrap().extra.contains_key("private_settings"));
+    }
+
+    #[test]
+    fn roundtrip_preserves_unknown() {
+        let c = SceneCollection::from_json(SAMPLE).unwrap();
+        let j = c.to_json();
+        assert!(j.pointer("/modules/auto-scene-switcher").is_some());
+        let c2 = SceneCollection::from_json(&j.to_string()).unwrap();
+        assert_eq!(c2.scene("Scene").unwrap().items.len(), 2);
+        assert_eq!(c2.source("Display").unwrap().setting_i64("method"), Some(2));
+    }
+
+    #[test]
+    fn rename_updates_items() {
+        let mut c = SceneCollection::from_json(SAMPLE).unwrap();
+        assert!(c.rename_source("Display", "Screen"));
+        assert_eq!(c.scene("Scene").unwrap().items[0].source, "Screen");
+    }
+}

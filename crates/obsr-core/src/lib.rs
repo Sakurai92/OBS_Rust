@@ -1,0 +1,22 @@
+//! obs-rs core: a Rust port of the platform-independent parts of libobs.
+//!
+//! Ported from obs-studio (https://github.com/obsproject/obs-studio),
+//! Copyright (C) 2013-2026 Lain Bailey and OBS Project contributors,
+//! licensed GPL-2.0-or-later. This port is distributed under the same license.
+//!
+//! Memory design differences from libobs are marked with `MEMORY:` comments.
+
+pub mod audio;
+pub mod collection;
+pub mod math;
+pub mod profile;
+pub mod scene;
+pub mod source;
+pub mod video_io;
+
+pub use audio::{AudioMixer, SourceAudio};
+pub use collection::SceneCollection;
+pub use math::{Affine2, Vec2};
+pub use scene::{Align, BoundsType, Crop, Scene, SceneItem};
+pub use source::{Source, SourceKind};
+pub use video_io::{VideoFormat, VideoFrame, VideoOutput, VideoOutputInfo};

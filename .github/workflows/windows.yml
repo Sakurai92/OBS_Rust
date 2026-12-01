@@ -1,0 +1,30 @@
+name: windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ffmpeg (for output tests)
+        run: choco install ffmpeg -y --no-progress
+      - name: Test
+        run: cargo test --workspace --release
+      - name: Build
+        run: cargo build --workspace --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-ChildItem target/release/*.exe | Copy-Item -Destination dist
+          Copy-Item LICENSE dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-rust-windows
+          path: dist
