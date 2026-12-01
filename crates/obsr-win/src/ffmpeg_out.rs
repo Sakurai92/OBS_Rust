@@ -258,8 +258,8 @@ impl OutputConfig {
 pub enum OutputError {
     #[error("ffmpeg を起動できません ({0}): {1}")]
     Spawn(String, std::io::Error),
-    #[error("ffmpeg が音声入力に接続しませんでした")]
-    AudioConnect,
+    #[error("ffmpeg が音声入力に接続しませんでした: {0}")]
+    AudioConnect(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -317,7 +317,8 @@ impl FfmpegOutput {
                         || child.try_wait().ok().flatten().is_some()
                     {
                         let _ = child.kill();
-                        return Err(OutputError::AudioConnect);
+                        std::thread::sleep(Duration::from_millis(200));
+                        return Err(OutputError::AudioConnect(log_lines.lock().join(" / ")));
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
