@@ -1066,7 +1066,8 @@ mod tests {
         );
         // colour source is drawn at (0,0)
         let px = &pf.rgba[(10 * 320 + 300) * 4..(10 * 320 + 300) * 4 + 4];
-        assert!(px[2] > 150 && px[0] < 80, "bg pixel {px:?}");
+        // 0xFF3060C0 is ABGR: R=0xC0 G=0x60 B=0x30
+        assert!(px[0] > 180 && px[2] < 70, "bg pixel {px:?}");
         // studio mode + transition
         engine.shared.studio_mode.store(true, Ordering::Relaxed);
         engine.transition_to("Two");
