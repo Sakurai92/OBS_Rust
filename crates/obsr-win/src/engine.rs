@@ -796,3 +796,20 @@ fn audio_thread(shared: &Arc<Shared>) {
     }
     let _ = mul_to_db(1.0);
 }
+
+/// Working set of this process in bytes (what Task Manager shows as memory).
+pub fn process_memory_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut pmc = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).as_bool() {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+}

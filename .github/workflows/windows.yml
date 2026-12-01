@@ -22,8 +22,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Get-ChildItem target/release/*.exe | Copy-Item -Destination dist
+          Copy-Item target/release/obs-rust.exe dist
           Copy-Item LICENSE dist
+          # bundle the real ffmpeg.exe (not the chocolatey shim); gyan.dev builds include NVENC/QSV/AMF
+          $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $ff.FullName dist
       - uses: actions/upload-artifact@v4
         with:
           name: obs-rust-windows

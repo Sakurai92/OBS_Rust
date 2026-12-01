@@ -1,0 +1,21 @@
+[package]
+name = "obsr-app"
+description = "obs-rs frontend (egui), OBS-style layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "obs-rust"
+path = "src/main.rs"
+
+[dependencies]
+obsr-core = { path = "../obsr-core" }
+log.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+obsr-win = { path = "../obsr-win" }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.18"
+env_logger = "0.11"

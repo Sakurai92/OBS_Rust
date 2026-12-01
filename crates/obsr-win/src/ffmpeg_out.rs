@@ -46,6 +46,17 @@ impl VideoEncoder {
             _ => Self::X264,
         }
     }
+    /// OBS simple-output encoder id.
+    pub fn obs_id(self) -> &'static str {
+        match self {
+            Self::NvencH264 => "nvenc",
+            Self::NvencHevc => "nvenc_hevc",
+            Self::NvencAv1 => "nvenc_av1",
+            Self::QsvH264 => "qsv",
+            Self::AmfH264 => "amd",
+            Self::X264 => "x264",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::NvencH264 => "NVIDIA NVENC H.264",
