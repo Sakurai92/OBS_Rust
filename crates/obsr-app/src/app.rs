@@ -1,0 +1,1382 @@
+use crate::paths::Paths;
+use eframe::egui::{
+    self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EVec2,
+};
+use obsr_core::audio::FaderType;
+use obsr_core::math::Vec2;
+use obsr_core::profile::Profile;
+use obsr_core::scene::{Align, BoundsType, Crop};
+use obsr_core::{SceneCollection, Source, SourceKind};
+use obsr_win::capture;
+use obsr_win::clock::now_ns;
+use obsr_win::engine::process_memory_bytes;
+use obsr_win::ffmpeg_out::VideoEncoder;
+use obsr_win::wasapi;
+use obsr_win::{Engine, OutputKind};
+use std::time::{Duration, Instant};
+
+pub fn run() -> eframe::Result {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .try_init();
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("OBS_Rust")
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native("OBS_Rust", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Source types offered in the "+" menu (OBS id, Japanese label as in OBS' ja-JP locale).
+const ADDABLE: &[(&str, &str)] = &[
+    ("monitor_capture", "画面キャプチャ"),
+    ("window_capture", "ウィンドウキャプチャ"),
+    ("game_capture", "ゲームキャプチャ"),
+    ("wasapi_input_capture", "音声入力キャプチャ"),
+    ("wasapi_output_capture", "音声出力キャプチャ"),
+    ("color_source_v3", "色ソース"),
+    ("scene", "シーン"),
+];
+
+fn type_label(id: &str) -> &str {
+    ADDABLE
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, l)| *l)
+        .unwrap_or(id)
+}
+
+struct Drag {
+    item: i64,
+    start_pos: Vec2,
+    start_canvas: Vec2,
+}
+
+struct SettingsDraft {
+    profile: Profile,
+    encoder: VideoEncoder,
+    tab: u8,
+}
+
+struct App {
+    engine: Engine,
+    paths: Paths,
+    preview: Option<TextureHandle>,
+    preview_serial: u64,
+    selected_item: Option<i64>,
+    drag: Option<Drag>,
+    settings: Option<SettingsDraft>,
+    props: Option<String>,
+    rename: Option<(String, String)>,
+    new_scene: Option<String>,
+    message: Option<(String, Instant)>,
+    dirty: bool,
+    last_save: Instant,
+    monitors: Vec<capture::MonitorInfo>,
+    windows: Vec<capture::WindowInfo>,
+    in_devices: Vec<wasapi::AudioDevice>,
+    out_devices: Vec<wasapi::AudioDevice>,
+    fader: FaderType,
+    last_rec_path: Option<std::path::PathBuf>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_japanese_font(&cc.egui_ctx);
+        let (paths, collection, profile, note) = Paths::load_or_init();
+        let engine = Engine::start(collection, profile);
+        Self {
+            engine,
+            paths,
+            preview: None,
+            preview_serial: 0,
+            selected_item: None,
+            drag: None,
+            settings: None,
+            props: None,
+            rename: None,
+            new_scene: None,
+            message: note.map(|n| (n, Instant::now())),
+            dirty: false,
+            last_save: Instant::now(),
+            monitors: Vec::new(),
+            windows: Vec::new(),
+            in_devices: Vec::new(),
+            out_devices: Vec::new(),
+            fader: FaderType::Cubic,
+            last_rec_path: None,
+        }
+    }
+
+    fn msg(&mut self, m: impl Into<String>) {
+        self.message = Some((m.into(), Instant::now()));
+    }
+
+    fn with_coll<R>(&mut self, f: impl FnOnce(&mut SceneCollection) -> R) -> R {
+        self.dirty = true;
+        let mut c = self.engine.shared.collection.lock();
+        f(&mut c)
+    }
+
+    fn save_now(&mut self) {
+        let c = self.engine.shared.collection.lock().clone();
+        self.paths.save_collection(&c);
+        self.dirty = false;
+        self.last_save = Instant::now();
+    }
+
+    fn refresh_device_lists(&mut self) {
+        self.monitors = capture::monitors();
+        self.windows = capture::windows();
+        self.in_devices = wasapi::devices(false);
+        self.out_devices = wasapi::devices(true);
+    }
+
+    fn toggle_output(&mut self, kind: OutputKind) {
+        if self.engine.is_active(kind) {
+            let p = self.engine.stop_output(kind);
+            if kind == OutputKind::Recording {
+                if let Some(p) = p {
+                    self.msg(format!("録画を保存しました: {}", p.display()));
+                    self.last_rec_path = Some(p);
+                }
+            }
+        } else if let Err(e) = self.engine.start_output(kind) {
+            self.msg(e);
+        }
+    }
+
+    // ------------------------------------------------------------ menu
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("ファイル(F)", |ui| {
+                if ui.button("録画を表示").clicked() {
+                    let dir = self
+                        .last_rec_path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| {
+                            let p = self.engine.shared.profile.lock().rec_path.clone();
+                            if p.is_empty() {
+                                std::path::PathBuf::from(
+                                    std::env::var("USERPROFILE").unwrap_or_default(),
+                                )
+                                .join("Videos")
+                            } else {
+                                p.into()
+                            }
+                        });
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    ui.close();
+                }
+                if ui.button("シーンコレクションを保存").clicked() {
+                    self.save_now();
+                    self.msg("保存しました");
+                    ui.close();
+                }
+                if ui.button("OBS のシーンコレクションを読み込む…").clicked() {
+                    ui.close();
+                    if let Some(f) = rfd::FileDialog::new()
+                        .set_directory(crate::paths::obs_root().join("basic").join("scenes"))
+                        .add_filter("JSON", &["json"])
+                        .pick_file()
+                    {
+                        match SceneCollection::load(&f) {
+                            Ok(c) => {
+                                *self.engine.shared.collection.lock() = c;
+                                self.selected_item = None;
+                                self.save_now();
+                                self.msg(format!("読み込みました: {}", f.display()));
+                            }
+                            Err(e) => self.msg(format!("読み込み失敗: {e}")),
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button("設定").clicked() {
+                    self.open_settings();
+                    ui.close();
+                }
+                if ui.button("終了").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("表示(V)", |ui| {
+                ui.label("音量メーターの種類");
+                ui.radio_value(&mut self.fader, FaderType::Cubic, "3次（既定）");
+                ui.radio_value(&mut self.fader, FaderType::Iec, "IEC 60268-18");
+                ui.radio_value(&mut self.fader, FaderType::Log, "対数");
+            });
+            ui.menu_button("ヘルプ(H)", |ui| {
+                ui.label("OBS_Rust — OBS Studio の Rust 移植版 (GPL-2.0-or-later)");
+                ui.hyperlink_to("OBS Studio", "https://obsproject.com");
+            });
+        });
+    }
+
+    fn open_settings(&mut self) {
+        self.settings = Some(SettingsDraft {
+            profile: self.engine.shared.profile.lock().clone(),
+            encoder: *self.engine.shared.encoder.lock(),
+            tab: 0,
+        });
+    }
+
+    // ------------------------------------------------------------ preview
+
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        let (fw, fh, rgba, serial) = {
+            let p = self.engine.shared.preview.lock();
+            if p.serial != self.preview_serial {
+                (p.width, p.height, Some(p.rgba.clone()), p.serial)
+            } else {
+                (p.width, p.height, None, p.serial)
+            }
+        };
+        if let Some(rgba) = rgba {
+            if fw > 0 && rgba.len() == (fw * fh * 4) as usize {
+                let img =
+                    egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &rgba);
+                match &mut self.preview {
+                    Some(t) => t.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.preview = Some(ui.ctx().load_texture(
+                            "preview",
+                            img,
+                            TextureOptions::LINEAR,
+                        ))
+                    }
+                }
+            }
+            self.preview_serial = serial;
+        }
+        let (cw, ch) = {
+            let p = self.engine.shared.profile.lock();
+            (p.base_width as f32, p.base_height as f32)
+        };
+        let avail = ui.available_size();
+        let scale = (avail.x / cw).min(avail.y / ch).max(0.01);
+        let size = EVec2::new(cw * scale, ch * scale);
+        let (outer, _) = ui.allocate_exact_size(avail, Sense::hover());
+        let rect = Rect::from_center_size(outer.center(), size);
+        let resp = ui.interact(rect, ui.scope_id().with("preview"), Sense::click_and_drag());
+        let painter = ui.painter_at(outer);
+        painter.rect_filled(outer, 0.0, Color32::from_gray(24));
+        match &self.preview {
+            Some(t) => {
+                painter.image(
+                    t.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                painter.rect_filled(rect, 0.0, Color32::BLACK);
+            }
+        }
+        if let Some(err) = self.engine.shared.stats.lock().last_error.clone() {
+            painter.text(
+                rect.left_top() + EVec2::new(8.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                err,
+                egui::FontId::proportional(14.0),
+                Color32::LIGHT_RED,
+            );
+        }
+
+        let to_canvas = |p: Pos2| Vec2::new((p.x - rect.min.x) / scale, (p.y - rect.min.y) / scale);
+        let to_screen = |v: Vec2| Pos2::new(rect.min.x + v.x * scale, rect.min.y + v.y * scale);
+
+        // selection / move (OBSBasicPreview, simplified: select + drag to move)
+        if resp.drag_started() || resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let cp = to_canvas(p);
+                let hit = {
+                    let c = self.engine.shared.collection.lock();
+                    c.scene(&c.current_scene).and_then(|s| {
+                        s.items
+                            .iter()
+                            .rev()
+                            .find(|i| i.visible && !i.locked && i.contains(cp))
+                            .map(|i| (i.id, i.pos))
+                    })
+                };
+                self.selected_item = hit.map(|h| h.0);
+                if resp.drag_started() {
+                    self.drag = hit.map(|(id, pos)| Drag {
+                        item: id,
+                        start_pos: pos,
+                        start_canvas: cp,
+                    });
+                }
+            }
+        }
+        if resp.dragged() {
+            if let (Some(d), Some(p)) = (&self.drag, resp.interact_pointer_pos()) {
+                let cp = to_canvas(p);
+                let (id, sp, sc) = (d.item, d.start_pos, d.start_canvas);
+                self.with_coll(|c| {
+                    let cur = c.current_scene.clone();
+                    if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                        it.pos =
+                            Vec2::new((sp.x + cp.x - sc.x).round(), (sp.y + cp.y - sc.y).round());
+                        it.last_width = u32::MAX; // force transform update
+                    }
+                });
+            }
+        }
+        if resp.drag_stopped() {
+            self.drag = None;
+        }
+        // arrow keys nudge like OBS
+        if let Some(id) = self.selected_item {
+            let (dx, dy) = ui.input(|i| {
+                let mut d = (0.0, 0.0);
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    d.0 -= 1.0;
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    d.0 += 1.0;
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    d.1 -= 1.0;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    d.1 += 1.0;
+                }
+                d
+            });
+            if (dx, dy) != (0.0, 0.0) && resp.hovered() {
+                self.with_coll(|c| {
+                    let cur = c.current_scene.clone();
+                    if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                        it.pos.x += dx;
+                        it.pos.y += dy;
+                        it.last_width = u32::MAX;
+                    }
+                });
+            }
+        }
+        // selection box
+        if let Some(id) = self.selected_item {
+            let c = self.engine.shared.collection.lock();
+            if let Some(it) = c
+                .scene(&c.current_scene)
+                .and_then(|s| s.items.iter().find(|i| i.id == id))
+            {
+                let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+                    .iter()
+                    .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
+                    .collect();
+                for i in 0..4 {
+                    painter.line_segment(
+                        [pts[i], pts[(i + 1) % 4]],
+                        Stroke::new(1.5, Color32::from_rgb(255, 64, 64)),
+                    );
+                    painter.rect_filled(
+                        Rect::from_center_size(pts[i], EVec2::splat(6.0)),
+                        0.0,
+                        Color32::from_rgb(255, 64, 64),
+                    );
+                }
+            }
+        }
+        if let Some(id) = self.selected_item {
+            resp.context_menu(|ui| self.item_menu(ui, id));
+        }
+    }
+
+    // ------------------------------------------------------------ docks
+
+    fn scenes_dock(&mut self, ui: &mut egui::Ui) {
+        ui.strong("シーン");
+        let (order, current) = {
+            let c = self.engine.shared.collection.lock();
+            (c.scene_order.clone(), c.current_scene.clone())
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("scenes")
+            .max_height(ui.available_height() - 30.0)
+            .show(ui, |ui| {
+                for name in &order {
+                    let r = ui.selectable_label(*name == current, name);
+                    if r.clicked() && *name != current {
+                        self.with_coll(|c| c.current_scene = name.clone());
+                        self.engine.transition_to(name);
+                        self.selected_item = None;
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button("名前を変更").clicked() {
+                            self.rename = Some((name.clone(), name.clone()));
+                            ui.close();
+                        }
+                        if ui.button("削除").clicked() {
+                            self.remove_scene(name);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("＋")
+                .on_hover_text("シーンを追加")
+                .clicked()
+            {
+                let n = self.unique_name("シーン");
+                self.new_scene = Some(n);
+            }
+            if ui
+                .small_button("－")
+                .on_hover_text("シーンを削除")
+                .clicked()
+            {
+                self.remove_scene(&current);
+            }
+            if ui.small_button("▲").clicked() {
+                self.with_coll(|c| move_in(&mut c.scene_order, &current, -1));
+            }
+            if ui.small_button("▼").clicked() {
+                self.with_coll(|c| move_in(&mut c.scene_order, &current, 1));
+            }
+        });
+    }
+
+    fn remove_scene(&mut self, name: &str) {
+        let n = self.engine.shared.collection.lock().scenes.len();
+        if n <= 1 {
+            self.msg("最後のシーンは削除できません");
+            return;
+        }
+        let name = name.to_string();
+        let next = self.with_coll(|c| {
+            c.remove_scene(&name);
+            let first = c.scene_order.first().cloned().unwrap_or_default();
+            if c.current_scene == name {
+                c.current_scene = first.clone();
+            }
+            first
+        });
+        self.engine.transition_to(&next);
+    }
+
+    fn unique_name(&self, base: &str) -> String {
+        let c = self.engine.shared.collection.lock();
+        let exists =
+            |n: &str| c.source(n).is_some() || c.global_audio.iter().any(|(_, s)| s.name == n);
+        if !exists(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base} {i}"))
+            .find(|n| !exists(n))
+            .unwrap()
+    }
+
+    fn sources_dock(&mut self, ui: &mut egui::Ui) {
+        ui.strong("ソース");
+        let (items, scene) = {
+            let c = self.engine.shared.collection.lock();
+            let scene = c.current_scene.clone();
+            let items: Vec<(i64, String, bool, bool, String)> = c
+                .scene(&scene)
+                .map(|s| {
+                    s.items
+                        .iter()
+                        .rev()
+                        .map(|i| {
+                            let id = c
+                                .source(&i.source)
+                                .map(|s| s.id.clone())
+                                .unwrap_or_default();
+                            (i.id, i.source.clone(), i.visible, i.locked, id)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (items, scene)
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("sources")
+            .max_height(ui.available_height() - 30.0)
+            .show(ui, |ui| {
+                for (id, name, visible, locked, sid) in items {
+                    ui.horizontal(|ui| {
+                        let mut v = visible;
+                        if ui
+                            .checkbox(&mut v, "")
+                            .on_hover_text("表示/非表示")
+                            .changed()
+                        {
+                            self.with_coll(|c| {
+                                if let Some(it) = c.scene_mut(&scene).and_then(|s| s.item_mut(id)) {
+                                    it.visible = v;
+                                }
+                            });
+                        }
+                        let mut l = locked;
+                        if ui
+                            .toggle_value(&mut l, if locked { "🔒" } else { "🔓" })
+                            .changed()
+                        {
+                            self.with_coll(|c| {
+                                if let Some(it) = c.scene_mut(&scene).and_then(|s| s.item_mut(id)) {
+                                    it.locked = l;
+                                }
+                            });
+                        }
+                        let r = ui
+                            .selectable_label(self.selected_item == Some(id), &name)
+                            .on_hover_text(type_label(&sid));
+                        if r.clicked() {
+                            self.selected_item = Some(id);
+                        }
+                        if r.double_clicked() {
+                            self.open_props(&name);
+                        }
+                        r.context_menu(|ui| self.item_menu(ui, id));
+                    });
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.menu_button("＋", |ui| {
+                for (id, label) in ADDABLE {
+                    if ui.button(*label).clicked() {
+                        self.add_source(id, label);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.menu_button("既存のソースを追加", |ui| {
+                    let existing: Vec<String> = {
+                        let c = self.engine.shared.collection.lock();
+                        c.sources
+                            .iter()
+                            .filter(|s| s.kind == SourceKind::Input && s.name != scene)
+                            .map(|s| s.name.clone())
+                            .collect()
+                    };
+                    for n in existing {
+                        if ui.button(&n).clicked() {
+                            self.with_coll(|c| {
+                                if let Some(s) = c.scene_mut(&scene) {
+                                    s.add(n.clone());
+                                }
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if ui
+                .small_button("－")
+                .on_hover_text("選択したソースを削除")
+                .clicked()
+            {
+                if let Some(id) = self.selected_item.take() {
+                    self.with_coll(|c| {
+                        if let Some(s) = c.scene_mut(&scene) {
+                            s.remove(id)
+                        }
+                    });
+                }
+            }
+            if ui.small_button("⚙").on_hover_text("プロパティ").clicked() {
+                if let Some(n) = self.selected_source_name() {
+                    self.open_props(&n);
+                }
+            }
+            if ui.small_button("▲").clicked() {
+                if let Some(id) = self.selected_item {
+                    self.with_coll(|c| c.scene_mut(&scene).map(|s| s.reorder(id, 1)));
+                }
+            }
+            if ui.small_button("▼").clicked() {
+                if let Some(id) = self.selected_item {
+                    self.with_coll(|c| c.scene_mut(&scene).map(|s| s.reorder(id, -1)));
+                }
+            }
+        });
+    }
+
+    fn selected_source_name(&self) -> Option<String> {
+        let id = self.selected_item?;
+        let c = self.engine.shared.collection.lock();
+        c.scene(&c.current_scene)?
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.source.clone())
+    }
+
+    fn add_source(&mut self, id: &str, label: &str) {
+        let name = self.unique_name(label);
+        let canvas = {
+            let p = self.engine.shared.profile.lock();
+            (p.base_width, p.base_height)
+        };
+        let new_id = self.with_coll(|c| {
+            let scene = c.current_scene.clone();
+            if id == "scene" {
+                c.add_scene(&name);
+            } else {
+                let mut s = Source::new(id, &name);
+                match id {
+                    "wasapi_input_capture" | "wasapi_output_capture" => {
+                        s.settings.insert("device_id".into(), "default".into());
+                    }
+                    "color_source_v3" => {
+                        s.settings
+                            .insert("color".into(), (0xFFD1D1D1u32 as i64).into());
+                        s.settings.insert("width".into(), (canvas.0 as i64).into());
+                        s.settings.insert("height".into(), (canvas.1 as i64).into());
+                    }
+                    "monitor_capture" => {
+                        s.settings.insert("capture_cursor".into(), true.into());
+                    }
+                    _ => {}
+                }
+                c.sources.push(s);
+            }
+            c.scene_mut(&scene).map(|s| s.add(name.clone()).id)
+        });
+        self.selected_item = new_id;
+        if id != "scene" {
+            self.open_props(&name);
+        }
+    }
+
+    fn open_props(&mut self, name: &str) {
+        self.refresh_device_lists();
+        self.props = Some(name.to_string());
+    }
+
+    fn item_menu(&mut self, ui: &mut egui::Ui, id: i64) {
+        let canvas = {
+            let p = self.engine.shared.profile.lock();
+            Vec2::new(p.base_width as f32, p.base_height as f32)
+        };
+        let edit = |app: &mut Self, f: &dyn Fn(&mut obsr_core::SceneItem)| {
+            app.with_coll(|c| {
+                let cur = c.current_scene.clone();
+                if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                    f(it);
+                    it.last_width = u32::MAX;
+                }
+            });
+        };
+        if ui.button("プロパティ").clicked() {
+            if let Some(n) = self.selected_source_name() {
+                self.open_props(&n);
+            }
+            ui.close();
+        }
+        if ui.button("名前を変更").clicked() {
+            if let Some(n) = self.selected_source_name() {
+                self.rename = Some((n.clone(), n));
+            }
+            ui.close();
+        }
+        ui.menu_button("変換", |ui| {
+            if ui.button("変換をリセット").clicked() {
+                edit(self, &|it| {
+                    it.pos = Vec2::ZERO;
+                    it.scale = Vec2::ONE;
+                    it.rot = 0.0;
+                    it.crop = Crop::default();
+                    it.bounds_type = BoundsType::None;
+                    it.align = Align::TOP_LEFT;
+                });
+                ui.close();
+            }
+            if ui.button("画面に合わせる").clicked() {
+                edit(self, &move |it| {
+                    it.bounds_type = BoundsType::ScaleInner;
+                    it.bounds_align = Align(Align::CENTER);
+                    it.bounds = canvas;
+                    it.pos = Vec2::ZERO;
+                    it.align = Align::TOP_LEFT;
+                    it.rot = 0.0;
+                });
+                ui.close();
+            }
+            if ui.button("画面に引き伸ばす").clicked() {
+                edit(self, &move |it| {
+                    it.bounds_type = BoundsType::Stretch;
+                    it.bounds = canvas;
+                    it.pos = Vec2::ZERO;
+                    it.align = Align::TOP_LEFT;
+                    it.rot = 0.0;
+                });
+                ui.close();
+            }
+            if ui.button("画面の中央に配置").clicked() {
+                edit(self, &move |it| {
+                    it.align = Align(Align::CENTER);
+                    it.pos = Vec2::new(canvas.x / 2.0, canvas.y / 2.0);
+                });
+                ui.close();
+            }
+            if ui.button("時計回りに90度回転").clicked() {
+                edit(self, &|it| it.rot = (it.rot + 90.0) % 360.0);
+                ui.close();
+            }
+            if ui.button("水平反転").clicked() {
+                edit(self, &|it| it.scale.x = -it.scale.x);
+                ui.close();
+            }
+            if ui.button("垂直反転").clicked() {
+                edit(self, &|it| it.scale.y = -it.scale.y);
+                ui.close();
+            }
+        });
+        if ui.button("削除").clicked() {
+            self.with_coll(|c| {
+                let cur = c.current_scene.clone();
+                if let Some(s) = c.scene_mut(&cur) {
+                    s.remove(id);
+                }
+            });
+            self.selected_item = None;
+            ui.close();
+        }
+    }
+
+    fn mixer_dock(&mut self, ui: &mut egui::Ui) {
+        ui.strong("音声ミキサー");
+        let list: Vec<Source> = {
+            let c = self.engine.shared.collection.lock();
+            let mut v: Vec<Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
+            if let Some(sc) = c.scene(&c.current_scene) {
+                for it in &sc.items {
+                    if let Some(s) = c.source(&it.source) {
+                        if s.has_audio() && !v.iter().any(|x| x.name == s.name) {
+                            v.push(s.clone());
+                        }
+                    }
+                }
+            }
+            v
+        };
+        let levels = self.engine.shared.levels.lock().clone();
+        egui::ScrollArea::vertical()
+            .id_salt("mixer")
+            .show(ui, |ui| {
+                for s in list {
+                    let peak = levels
+                        .get(&s.name)
+                        .map(|v| v.iter().cloned().fold(f32::NEG_INFINITY, f32::max))
+                        .unwrap_or(f32::NEG_INFINITY);
+                    ui.horizontal(|ui| {
+                        ui.label(&s.name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let db = obsr_core::audio::mul_to_db(s.volume);
+                            ui.label(if db.is_finite() {
+                                format!("{db:.1} dB")
+                            } else {
+                                "-inf dB".into()
+                            });
+                        });
+                    });
+                    // meter: -60..0 dB, green/yellow/red zones like OBS
+                    let (r, _) = ui
+                        .allocate_exact_size(EVec2::new(ui.available_width(), 8.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, 0.0, Color32::from_gray(40));
+                    let frac = ((peak + 60.0) / 60.0).clamp(0.0, 1.0);
+                    let col = if peak > -9.0 {
+                        Color32::from_rgb(220, 60, 60)
+                    } else if peak > -20.0 {
+                        Color32::from_rgb(220, 200, 60)
+                    } else {
+                        Color32::from_rgb(70, 200, 90)
+                    };
+                    p.rect_filled(
+                        Rect::from_min_size(r.min, EVec2::new(r.width() * frac, r.height())),
+                        0.0,
+                        col,
+                    );
+                    ui.horizontal(|ui| {
+                        let mut def = self.fader.db_to_def(obsr_core::audio::mul_to_db(s.volume));
+                        ui.spacing_mut().slider_width = (ui.available_width() - 40.0).max(60.0);
+                        let changed = ui
+                            .add(egui::Slider::new(&mut def, 0.0..=1.0).show_value(false))
+                            .changed();
+                        let mut muted = s.muted;
+                        let mute = ui
+                            .toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" })
+                            .changed();
+                        if changed || mute {
+                            let vol = obsr_core::audio::db_to_mul(self.fader.def_to_db(def));
+                            let name = s.name.clone();
+                            self.with_coll(|c| {
+                                let src = if let Some(g) =
+                                    c.global_audio.iter_mut().find(|(_, g)| g.name == name)
+                                {
+                                    Some(&mut g.1)
+                                } else {
+                                    c.source_mut(&name)
+                                };
+                                if let Some(src) = src {
+                                    if changed {
+                                        src.volume = vol;
+                                    }
+                                    if mute {
+                                        src.muted = muted;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                }
+            });
+    }
+
+    fn transitions_dock(&mut self, ui: &mut egui::Ui) {
+        ui.strong("シーントランジション");
+        let (mut cur, mut dur) = {
+            let c = self.engine.shared.collection.lock();
+            (c.current_transition.clone(), c.transition_duration_ms)
+        };
+        let label = |n: &str| {
+            if n == "Cut" {
+                "カット"
+            } else {
+                "フェード"
+            }
+        };
+        let before = (cur.clone(), dur);
+        egui::ComboBox::from_id_salt("transition")
+            .selected_text(label(&cur))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut cur, "Fade".to_string(), "フェード");
+                ui.selectable_value(&mut cur, "Cut".to_string(), "カット");
+            });
+        ui.horizontal(|ui| {
+            ui.label("期間");
+            ui.add(
+                egui::DragValue::new(&mut dur)
+                    .range(50..=20000)
+                    .suffix(" ms")
+                    .speed(10),
+            );
+        });
+        if (cur.clone(), dur) != before {
+            self.with_coll(|c| {
+                c.current_transition = cur;
+                c.transition_duration_ms = dur;
+            });
+        }
+    }
+
+    fn controls_dock(&mut self, ui: &mut egui::Ui) {
+        ui.strong("コントロール");
+        let w = ui.available_width();
+        let streaming = self.engine.is_active(OutputKind::Streaming);
+        let recording = self.engine.is_active(OutputKind::Recording);
+        if ui
+            .add_sized(
+                [w, 26.0],
+                egui::Button::new(if streaming {
+                    "配信終了"
+                } else {
+                    "配信開始"
+                }),
+            )
+            .clicked()
+        {
+            self.toggle_output(OutputKind::Streaming);
+        }
+        if ui
+            .add_sized(
+                [w, 26.0],
+                egui::Button::new(if recording {
+                    "録画終了"
+                } else {
+                    "録画開始"
+                }),
+            )
+            .clicked()
+        {
+            self.toggle_output(OutputKind::Recording);
+        }
+        ui.add_enabled(
+            false,
+            egui::Button::new("仮想カメラ開始").min_size(EVec2::new(w, 26.0)),
+        )
+        .on_disabled_hover_text("今後のフェーズで移植予定");
+        ui.add_enabled(
+            false,
+            egui::Button::new("スタジオモード").min_size(EVec2::new(w, 26.0)),
+        )
+        .on_disabled_hover_text("今後のフェーズで移植予定");
+        if ui.add_sized([w, 26.0], egui::Button::new("設定")).clicked() {
+            self.open_settings();
+        }
+        if ui.add_sized([w, 26.0], egui::Button::new("終了")).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let st = self.engine.shared.stats.lock().clone();
+        let fmt_t = |since: Option<u64>| {
+            since.map(|s| {
+                let secs = (now_ns() - s) / 1_000_000_000;
+                format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+            })
+        };
+        ui.horizontal(|ui| {
+            if let Some((m, t)) = &self.message {
+                if t.elapsed() < Duration::from_secs(8) {
+                    ui.label(m);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!("{:.2} / {:.0} FPS", st.render_ms, st.fps));
+                let pct = if st.total_frames > 0 {
+                    st.skipped_frames as f64 * 100.0 / st.total_frames as f64
+                } else {
+                    0.0
+                };
+                ui.label(format!("スキップ {} ({:.1}%)", st.skipped_frames, pct));
+                ui.label(format!(
+                    "メモリ {:.0} MB",
+                    process_memory_bytes() as f64 / 1048576.0
+                ));
+                ui.label(format!(
+                    "REC {}",
+                    fmt_t(st.recording_since).unwrap_or_else(|| "00:00:00".into())
+                ));
+                ui.label(format!(
+                    "LIVE {}",
+                    fmt_t(st.streaming_since).unwrap_or_else(|| "00:00:00".into())
+                ));
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ dialogs
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        // new scene
+        if let Some(mut name) = self.new_scene.take() {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new("シーンを追加")
+                .collapsible(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("シーンの名前を入力してください");
+                    let r = ui.text_edit_singleline(&mut name);
+                    r.request_focus();
+                    if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        done = true;
+                    }
+                });
+            if done && !name.trim().is_empty() {
+                let n = name.trim().to_string();
+                if self.engine.shared.collection.lock().source(&n).is_some() {
+                    self.msg("その名前は既に使われています");
+                    self.new_scene = Some(n);
+                } else {
+                    self.with_coll(|c| {
+                        c.add_scene(&n);
+                        c.current_scene = n.clone();
+                    });
+                    self.engine.transition_to(&n);
+                }
+            } else if open && !done {
+                self.new_scene = Some(name);
+            }
+        }
+        // rename
+        if let Some((old, mut new)) = self.rename.take() {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new("名前を変更")
+                .collapsible(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut new);
+                    if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        done = true;
+                    }
+                });
+            if done {
+                let ok = self.with_coll(|c| new == old || c.rename_source(&old, new.trim()));
+                if !ok {
+                    self.msg("その名前は既に使われています");
+                }
+            } else if open {
+                self.rename = Some((old, new));
+            }
+        }
+        self.props_window(ctx);
+        self.settings_window(ctx);
+    }
+
+    fn props_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.props.clone() else {
+            return;
+        };
+        let Some(src) = self.engine.shared.collection.lock().source(&name).cloned() else {
+            self.props = None;
+            return;
+        };
+        let mut s = src.settings.clone();
+        let mut open = true;
+        egui::Window::new(format!("'{}' のプロパティ", name)).open(&mut open).default_width(420.0).show(ctx, |ui| {
+            match src.id.as_str() {
+                "monitor_capture" => {
+                    let cur = s.get("monitor_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let cur_label = self
+                        .monitors
+                        .iter()
+                        .find(|m| m.device == cur)
+                        .map(|m| format!("{} ({}x{})", m.device, m.width, m.height))
+                        .unwrap_or_else(|| "（既定のモニター）".into());
+                    egui::ComboBox::from_label("ディスプレイ").selected_text(cur_label).show_ui(ui, |ui| {
+                        for (i, m) in self.monitors.iter().enumerate() {
+                            let l = format!("{} ({}x{}){}", m.device, m.width, m.height, if m.primary { " [プライマリ]" } else { "" });
+                            if ui.selectable_label(m.device == cur, l).clicked() {
+                                s.insert("monitor_id".into(), m.device.clone().into());
+                                s.insert("monitor".into(), (i as i64).into());
+                            }
+                        }
+                    });
+                    let mut cursor = s.get("capture_cursor").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
+                        s.insert("capture_cursor".into(), cursor.into());
+                    }
+                }
+                "window_capture" | "game_capture" => {
+                    if src.id == "game_capture" {
+                        ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
+                    }
+                    let cur = s.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let cur_label = cur.split(':').next().map(|t| t.replace("#3A", ":")).filter(|t| !t.is_empty()).unwrap_or_else(|| "（未選択）".into());
+                    egui::ComboBox::from_label("ウィンドウ").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+                        for w in &self.windows {
+                            let id = w.obs_id();
+                            if ui.selectable_label(id == cur, format!("[{}]: {}", w.exe, w.title)).clicked() {
+                                s.insert("window".into(), id.into());
+                                s.insert("capture_mode".into(), "window".into());
+                            }
+                        }
+                    });
+                    if ui.button("ウィンドウ一覧を更新").clicked() {
+                        self.windows = capture::windows();
+                    }
+                    let mut cursor = s.get("cursor").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
+                        s.insert("cursor".into(), cursor.into());
+                    }
+                }
+                "wasapi_input_capture" | "wasapi_output_capture" => {
+                    let devs = if src.id == "wasapi_input_capture" { &self.in_devices } else { &self.out_devices };
+                    let cur = s.get("device_id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
+                    let cur_label = if cur == "default" { "既定".to_string() } else { devs.iter().find(|d| d.id == cur).map(|d| d.name.clone()).unwrap_or(cur.clone()) };
+                    egui::ComboBox::from_label("デバイス").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(cur == "default", "既定").clicked() {
+                            s.insert("device_id".into(), "default".into());
+                        }
+                        for d in devs {
+                            if ui.selectable_label(d.id == cur, &d.name).clicked() {
+                                s.insert("device_id".into(), d.id.clone().into());
+                            }
+                        }
+                    });
+                }
+                id if id.starts_with("color_source") => {
+                    let v = s.get("color").and_then(|v| v.as_i64()).unwrap_or(0xFFD1D1D1u32 as i64) as u32;
+                    let mut c = Color32::from_rgba_unmultiplied((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8, (v >> 24) as u8);
+                    ui.horizontal(|ui| {
+                        ui.label("色");
+                        if ui.color_edit_button_srgba(&mut c).changed() {
+                            let [r, g, b, a] = c.to_srgba_unmultiplied();
+                            let packed = (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32;
+                            s.insert("color".into(), (packed as i64).into());
+                        }
+                    });
+                    for key in ["width", "height"] {
+                        let mut v = s.get(key).and_then(|v| v.as_i64()).unwrap_or(1920);
+                        ui.horizontal(|ui| {
+                            ui.label(if key == "width" { "幅" } else { "高さ" });
+                            if ui.add(egui::DragValue::new(&mut v).range(1..=16384)).changed() {
+                                s.insert(key.into(), v.into());
+                            }
+                        });
+                    }
+                }
+                other => {
+                    ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' はまだ移植されていません。設定は保持されます。"));
+                    ui.add(egui::Label::new(egui::RichText::new(serde_json::to_string_pretty(&s).unwrap_or_default()).monospace()).wrap());
+                }
+            }
+            // sync offset for audio sources (Advanced Audio Properties)
+            if src.has_audio() {
+                ui.separator();
+                let mut ms = (src.sync / 1_000_000) as i32;
+                ui.horizontal(|ui| {
+                    ui.label("同期オフセット");
+                    if ui.add(egui::DragValue::new(&mut ms).range(-950..=20000).suffix(" ms")).changed() {
+                        let n = name.clone();
+                        self.with_coll(|c| {
+                            if let Some(x) = c.source_mut(&n) {
+                                x.sync = ms as i64 * 1_000_000;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        if s != src.settings {
+            self.with_coll(|c| {
+                if let Some(x) = c.source_mut(&name) {
+                    x.settings = s;
+                }
+            });
+        }
+        if !open {
+            self.props = None;
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.settings.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("設定")
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut d.tab, 0, "配信");
+                    ui.selectable_value(&mut d.tab, 1, "出力");
+                    ui.selectable_value(&mut d.tab, 2, "映像");
+                });
+                ui.separator();
+                let p = &mut d.profile;
+                egui::Grid::new("settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| match d.tab {
+                        0 => {
+                            ui.label("サーバー");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.stream_server)
+                                    .hint_text("rtmp://live.twitch.tv/app")
+                                    .desired_width(320.0),
+                            );
+                            ui.end_row();
+                            ui.label("ストリームキー");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.stream_key)
+                                    .password(true)
+                                    .desired_width(320.0),
+                            );
+                            ui.end_row();
+                        }
+                        1 => {
+                            ui.label("映像エンコーダ");
+                            egui::ComboBox::from_id_salt("enc")
+                                .selected_text(d.encoder.label())
+                                .show_ui(ui, |ui| {
+                                    for e in VideoEncoder::ALL {
+                                        ui.selectable_value(&mut d.encoder, e, e.label());
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("映像ビットレート");
+                            ui.add(
+                                egui::DragValue::new(&mut p.video_bitrate_kbps)
+                                    .range(200..=100000)
+                                    .suffix(" Kbps")
+                                    .speed(50),
+                            );
+                            ui.end_row();
+                            ui.label("音声ビットレート");
+                            egui::ComboBox::from_id_salt("ab")
+                                .selected_text(format!("{}", p.audio_bitrate_kbps))
+                                .show_ui(ui, |ui| {
+                                    for b in [64u32, 96, 128, 160, 192, 256, 320] {
+                                        ui.selectable_value(
+                                            &mut p.audio_bitrate_kbps,
+                                            b,
+                                            b.to_string(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("録画ファイルのパス");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut p.rec_path)
+                                        .desired_width(240.0),
+                                );
+                                if ui.button("参照").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                                        p.rec_path = f.display().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("録画フォーマット");
+                            egui::ComboBox::from_id_salt("fmt")
+                                .selected_text(p.rec_format.clone())
+                                .show_ui(ui, |ui| {
+                                    for f in ["mkv", "hybrid_mp4", "mp4", "mov", "flv", "ts"] {
+                                        ui.selectable_value(&mut p.rec_format, f.to_string(), f);
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                        _ => {
+                            ui.label("基本(キャンバス)解像度");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut p.base_width).range(16..=8192));
+                                ui.label("x");
+                                ui.add(egui::DragValue::new(&mut p.base_height).range(16..=8192));
+                            });
+                            ui.end_row();
+                            ui.label("出力(スケーリング)解像度");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut p.output_width).range(16..=8192));
+                                ui.label("x");
+                                ui.add(egui::DragValue::new(&mut p.output_height).range(16..=8192));
+                            });
+                            ui.end_row();
+                            ui.label("FPS");
+                            egui::ComboBox::from_id_salt("fps")
+                                .selected_text(format!(
+                                    "{:.2}",
+                                    p.fps_num as f64 / p.fps_den as f64
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for (n, dd, l) in [
+                                        (30, 1, "30"),
+                                        (60, 1, "60"),
+                                        (30000, 1001, "29.97"),
+                                        (60000, 1001, "59.94"),
+                                        (24, 1, "24"),
+                                        (25, 1, "25"),
+                                        (50, 1, "50"),
+                                        (120, 1, "120"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(p.fps_num == n && p.fps_den == dd, l)
+                                            .clicked()
+                                        {
+                                            p.fps_num = n;
+                                            p.fps_den = dd;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("");
+                            ui.label("※ 映像設定の変更は再起動後に反映されます");
+                            ui.end_row();
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            // output settings apply now; video settings on restart
+            let cur = self.engine.shared.profile.lock().clone();
+            let mut live = d.profile.clone();
+            live.base_width = cur.base_width;
+            live.base_height = cur.base_height;
+            live.output_width = cur.output_width;
+            live.output_height = cur.output_height;
+            live.fps_num = cur.fps_num;
+            live.fps_den = cur.fps_den;
+            *self.engine.shared.profile.lock() = live;
+            *self.engine.shared.encoder.lock() = d.encoder;
+            if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
+                self.msg(format!("設定を保存できません: {e}"));
+            }
+        } else if open && !cancel {
+            self.settings = Some(d);
+        }
+    }
+}
+
+fn move_in(v: &mut [String], name: &str, delta: i32) {
+    if let Some(i) = v.iter().position(|x| x == name) {
+        let j = (i as i32 + delta).clamp(0, v.len() as i32 - 1) as usize;
+        v.swap(i, j);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("docks")
+            .resizable(true)
+            .default_size(250.0)
+            .min_size(160.0)
+            .show(ui, |ui| {
+                ui.columns(5, |cols| {
+                    self.scenes_dock(&mut cols[0]);
+                    self.sources_dock(&mut cols[1]);
+                    self.mixer_dock(&mut cols[2]);
+                    self.transitions_dock(&mut cols[3]);
+                    self.controls_dock(&mut cols[4]);
+                });
+            });
+        egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
+        self.dialogs(&ctx);
+        if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) {
+            self.save_now();
+        }
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_now();
+    }
+}
+
+/// egui's default fonts have no Japanese glyphs; use the system's.
+fn install_japanese_font(ctx: &egui::Context) {
+    let dir =
+        std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
+            .join("Fonts");
+    for f in ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"] {
+        if let Ok(bytes) = std::fs::read(dir.join(f)) {
+            ctx.add_font(egui::epaint::text::FontInsert::new(
+                "jp",
+                egui::FontData::from_owned(bytes),
+                vec![
+                    egui::epaint::text::InsertFontFamily {
+                        family: egui::FontFamily::Proportional,
+                        priority: egui::epaint::text::FontPriority::Lowest,
+                    },
+                    egui::epaint::text::InsertFontFamily {
+                        family: egui::FontFamily::Monospace,
+                        priority: egui::epaint::text::FontPriority::Lowest,
+                    },
+                ],
+            ));
+            return;
+        }
+    }
+}

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/obsr-core", "crates/obsr-win", "crates/obsr-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+authors = ["Sakurai", "OBS Project contributors (original C/C++ code)"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+log = "0.4"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

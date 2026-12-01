@@ -1,0 +1,35 @@
+name: windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ffmpeg (for output tests)
+        run: choco install ffmpeg -y --no-progress
+      - name: Test
+        env:
+          OBSR_REQUIRE_D3D: "1"
+        run: cargo test --workspace --release
+      - name: Build
+        run: cargo build --workspace --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/obs-rust.exe dist
+          Copy-Item LICENSE dist
+          # bundle the real ffmpeg.exe (not the chocolatey shim); gyan.dev builds include NVENC/QSV/AMF
+          $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $ff.FullName dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-rust-windows
+          path: dist
