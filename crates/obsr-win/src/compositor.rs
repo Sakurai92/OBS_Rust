@@ -544,9 +544,13 @@ mod tests {
     /// convert to NV12 and read it back. Skipped when no D3D11 device exists.
     #[test]
     fn renders_and_converts() {
-        let Ok(dev) = Device::new() else {
-            eprintln!("no D3D11 device, skipping");
-            return;
+        let dev = match Device::new() {
+            Ok(d) => d,
+            Err(e) if std::env::var_os("OBSR_REQUIRE_D3D").is_none() => {
+                eprintln!("no D3D11 device ({e}), skipping");
+                return;
+            }
+            Err(e) => panic!("D3D11 device required: {e}"),
         };
         let mut comp = Compositor::new(&dev, (64, 32), (64, 32)).expect("shaders compile");
         let item = DrawItem {
