@@ -737,10 +737,7 @@ impl App {
                             });
                         }
                         let mut l = locked;
-                        if ui
-                            .toggle_value(&mut l, if locked { "🔒" } else { "🔓" })
-                            .changed()
-                        {
+                        if ui.toggle_value(&mut l, "固定").changed() {
                             self.with_coll(|c| {
                                 if let Some(it) = c.scene_mut(&scene).and_then(|s| s.item_mut(id)) {
                                     it.locked = l;
@@ -809,7 +806,11 @@ impl App {
                     });
                 }
             }
-            if ui.small_button("⚙").on_hover_text("プロパティ").clicked() {
+            if ui
+                .small_button("設定")
+                .on_hover_text("プロパティ")
+                .clicked()
+            {
                 if let Some(n) = self.selected_source_name() {
                     self.open_props(&n);
                 }
@@ -1032,7 +1033,11 @@ impl App {
                                 ui.close();
                             }
                         });
-                        if ui.small_button("⚙").on_hover_text("フィルタ").clicked() {
+                        if ui
+                            .small_button("フィルタ")
+                            .on_hover_text("フィルタ")
+                            .clicked()
+                        {
                             self.filters = Some((s.name.clone(), None));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1063,14 +1068,12 @@ impl App {
                     );
                     ui.horizontal(|ui| {
                         let mut def = self.fader.db_to_def(obsr_core::audio::mul_to_db(s.volume));
-                        ui.spacing_mut().slider_width = (ui.available_width() - 40.0).max(60.0);
+                        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
                         let changed = ui
                             .add(egui::Slider::new(&mut def, 0.0..=1.0).show_value(false))
                             .changed();
                         let mut muted = s.muted;
-                        let mute = ui
-                            .toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" })
-                            .changed();
+                        let mute = ui.toggle_value(&mut muted, "ミュート").changed();
                         if changed || mute {
                             let vol = obsr_core::audio::db_to_mul(self.fader.def_to_db(def));
                             let name = s.name.clone();
@@ -1158,7 +1161,7 @@ impl App {
                 }
             });
             if ui
-                .small_button("⚙")
+                .small_button("設定")
                 .on_hover_text("トランジションのプロパティ")
                 .clicked()
             {
@@ -1215,7 +1218,7 @@ impl App {
             self.toggle_output(OutputKind::Recording);
         }
         ui.horizontal(|ui| {
-            let bw = if replay { w - 34.0 } else { w };
+            let bw = if replay { w - 50.0 } else { w };
             let label = if replay {
                 "リプレイバッファ停止"
             } else {
@@ -1226,7 +1229,7 @@ impl App {
             }
             if replay
                 && ui
-                    .add_sized([26.0, 24.0], egui::Button::new("💾"))
+                    .add_sized([42.0, 24.0], egui::Button::new("保存"))
                     .on_hover_text("リプレイ保存")
                     .clicked()
             {
