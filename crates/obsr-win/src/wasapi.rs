@@ -209,3 +209,157 @@ fn run(device_id: &str, loopback: bool, stop: &AtomicBool, sink: &mut AudioSink)
 }
 
 pub use obsr_core::audio::Resampler;
+
+// ------------------------------------------------------------------ monitoring
+
+struct RenderShared {
+    buf: parking_lot::Mutex<std::collections::VecDeque<f32>>,
+    /// (device channels, device rate), set by the render thread
+    format: parking_lot::Mutex<Option<(usize, u32)>>,
+    resampler: parking_lot::Mutex<Option<Resampler>>,
+}
+
+/// Audio monitoring output (port of libobs/audio-monitoring/win32/wasapi-output.c).
+pub struct WasapiRender {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    shared: Arc<RenderShared>,
+}
+
+impl WasapiRender {
+    /// `device_id`: "default" or an endpoint id (OBS' MonitoringDeviceId).
+    pub fn start(device_id: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(RenderShared {
+            buf: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            format: parking_lot::Mutex::new(None),
+            resampler: parking_lot::Mutex::new(None),
+        });
+        let (s2, sh2) = (stop.clone(), shared.clone());
+        let thread = std::thread::Builder::new()
+            .name("wasapi: monitor".into())
+            .spawn(move || {
+                com_init();
+                if let Err(e) = render_loop(&device_id, &s2, &sh2) {
+                    log::warn!("monitoring {device_id}: {e}");
+                }
+            })
+            .expect("spawn monitor");
+        Self {
+            stop,
+            thread: Some(thread),
+            shared,
+        }
+    }
+
+    /// Queue one mixer tick (planar, `channels` planes of equal length).
+    pub fn push(&self, planar: &[f32], channels: usize, rate: u32) {
+        let Some((dch, drate)) = *self.shared.format.lock() else {
+            return;
+        };
+        let frames = planar.len() / channels.max(1);
+        let planes: Vec<&[f32]> = (0..channels)
+            .map(|c| &planar[c * frames..(c + 1) * frames])
+            .collect();
+        let mut out = Vec::new();
+        {
+            let mut r = self.shared.resampler.lock();
+            let r = r.get_or_insert_with(|| Resampler::new(rate, drate, channels));
+            r.process(&planes, &mut out);
+        }
+        let n = out.first().map(|p| p.len()).unwrap_or(0);
+        let mut buf = self.shared.buf.lock();
+        for i in 0..n {
+            for c in 0..dch {
+                buf.push_back(if channels == 1 {
+                    out[0][i]
+                } else if c < channels {
+                    out[c][i]
+                } else {
+                    0.0
+                });
+            }
+        }
+        // keep latency bounded (~200 ms)
+        let max = (drate as usize / 5) * dch;
+        if buf.len() > max {
+            let drop = buf.len() - max;
+            buf.drain(..drop);
+        }
+    }
+}
+
+impl Drop for WasapiRender {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn render_loop(device_id: &str, stop: &AtomicBool, sh: &RenderShared) -> Result<()> {
+    let e = enumerator()?;
+    let dev = unsafe {
+        if device_id.is_empty() || device_id == "default" {
+            e.GetDefaultAudioEndpoint(eRender, eConsole)?
+        } else {
+            let w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+            e.GetDevice(PCWSTR(w.as_ptr()))?
+        }
+    };
+    let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None)? };
+    let fmt = unsafe { client.GetMixFormat()? };
+    let (channels, rate, bits) = unsafe {
+        (
+            (*fmt).nChannels as usize,
+            (*fmt).nSamplesPerSec,
+            (*fmt).wBitsPerSample,
+        )
+    };
+    unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            1_000_000,
+            0,
+            fmt,
+            None,
+        )?;
+        CoTaskMemFree(Some(fmt as _));
+    }
+    let event = unsafe { CreateEventW(None, false, false, None)? };
+    unsafe { client.SetEventHandle(event)? };
+    let render: IAudioRenderClient = unsafe { client.GetService()? };
+    let size = unsafe { client.GetBufferSize()? };
+    *sh.format.lock() = Some((channels, rate));
+    unsafe { client.Start()? };
+    while !stop.load(Ordering::Relaxed) {
+        unsafe { WaitForSingleObject(event, 100) };
+        let padding = unsafe { client.GetCurrentPadding()? };
+        let avail = size - padding;
+        if avail == 0 {
+            continue;
+        }
+        let data = unsafe { render.GetBuffer(avail)? };
+        let mut buf = sh.buf.lock();
+        let n = avail as usize * channels;
+        unsafe {
+            for i in 0..n {
+                let v = buf.pop_front().unwrap_or(0.0);
+                if bits == 32 {
+                    *(data as *mut f32).add(i) = v;
+                } else {
+                    *(data as *mut i16).add(i) = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                }
+            }
+        }
+        drop(buf);
+        unsafe { render.ReleaseBuffer(avail, 0)? };
+    }
+    unsafe {
+        let _ = client.Stop();
+        let _ = CloseHandle(event);
+    }
+    Ok(())
+}

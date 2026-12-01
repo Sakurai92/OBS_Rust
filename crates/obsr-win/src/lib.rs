@@ -8,6 +8,8 @@ pub mod clock;
 pub mod ffmpeg_out;
 
 #[cfg(windows)]
+pub mod camera;
+#[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub mod compositor;
@@ -15,6 +17,10 @@ pub mod compositor;
 pub mod d3d;
 #[cfg(windows)]
 pub mod engine;
+#[cfg(windows)]
+pub mod hotkeys;
+#[cfg(windows)]
+pub mod sources;
 #[cfg(windows)]
 pub mod wasapi;
 

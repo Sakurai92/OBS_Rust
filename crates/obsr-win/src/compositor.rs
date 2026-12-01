@@ -1,17 +1,20 @@
-//! Scene compositor and output conversion on D3D11.
-//! Port (by behaviour) of libobs/obs-video.c render_main_texture /
-//! render_convert_texture / stage_output_texture, plus scene item drawing
-//! from obs-scene.c.
+//! Scene compositor, video filters, transitions and output conversion on D3D11.
+//! Port (by behaviour) of libobs/obs-video.c (render_main_texture,
+//! render_convert_texture, stage_output_texture), scene item drawing from
+//! obs-scene.c, filter rendering from plugins/obs-filters/data/*.effect and
+//! transitions from plugins/obs-transitions/data/*.effect.
 //!
-//! MEMORY: GPU->CPU readback surfaces (NV12, double buffered like libobs'
-//! NUM_TEXTURES) are created only while a raw consumer is active, and dropped
-//! when it stops. The preview is downscaled on the GPU before readback.
+//! MEMORY: everything that is not always needed is created on demand and
+//! dropped when unused: readback surfaces (only while recording/streaming),
+//! the studio-mode canvas, the two transition canvases (only during a
+//! transition), and per-source filter targets (only while filters exist).
 
-use crate::d3d::{compile, Device};
+use crate::d3d::{compile, texture_size, Device};
 use obsr_core::math::Affine2;
 use obsr_core::scene::{BlendType, Crop, ScaleFilter};
+use obsr_core::video_filters::{MaskKind, VideoFilter};
 use std::collections::HashMap;
-use windows::core::Result;
+use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -24,8 +27,16 @@ cbuffer Item : register(b0) {
     float4 canvas;   // canvas_w, canvas_h, mode, opacity
     float4 color;    // solid color (mode 1)
 };
+cbuffer Pass : register(b1) {
+    float4 fp0; float4 fp1; float4 fp2; float4 fp3;
+    float4 uvx;      // uv mul.xy, uv add.zw
+    row_major float4x4 fm;
+};
 Texture2D tex : register(t0);
+Texture2D tex2 : register(t1);
+Texture2D luma : register(t2);
 SamplerState samp : register(s0);
+SamplerState wrap : register(s1);
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -54,7 +65,15 @@ VOut vs_full(uint id : SV_VertexID) {
     return o;
 }
 
+VOut vs_pass(uint id : SV_VertexID) {
+    VOut o = vs_full(id);
+    o.uv = o.uv * uvx.xy + uvx.zw;
+    return o;
+}
+
 float4 ps_copy(VOut i) : SV_Target { return float4(tex.Sample(samp, i.uv).rgb, 1.0); }
+float4 ps_copy_a(VOut i) : SV_Target { return tex.Sample(samp, i.uv); }
+float4 ps_copy_wrap(VOut i) : SV_Target { return tex.Sample(wrap, i.uv); }
 
 // BT.709 limited range (OBS default "Rec. 709" / "Partial")
 float ps_y(VOut i) : SV_Target {
@@ -67,6 +86,129 @@ float2 ps_uv(VOut i) : SV_Target {
     float v = dot(rgb, float3(0.5, -0.4542, -0.0458));
     return float2(u, v) * (224.0 / 255.0) + (128.0 / 255.0);
 }
+
+// ---- filters (obs-filters/data/*.effect), straight alpha
+float4 calc_color(float4 c, float contrast, float brightness, float gamma) {
+    return float4(pow(max(c.rgb, 0.0), gamma) * contrast + brightness, c.a);
+}
+
+float4 ps_color_matrix(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    c.rgb = pow(max(c.rgb, 0.0), fp0.x);
+    return saturate(mul(c, fm));
+}
+
+float chroma_dist(float3 rgb) {
+    float cb = dot(rgb, float3(-0.100644, -0.338572, 0.439216)) + 0.501961;
+    float cr = dot(rgb, float3(0.439216, -0.398942, -0.040274)) + 0.501961;
+    return distance(fp0.xy, float2(cb, cr));
+}
+float4 ps_chroma(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    float2 px = fp2.yz;
+    float2 h = px / 2.0;
+    float2 p0 = float2(px.x, h.y);
+    float2 p1 = float2(h.x, -px.y);
+    float d = chroma_dist(tex.Sample(samp, i.uv - p0).rgb);
+    d += chroma_dist(tex.Sample(samp, i.uv + p0).rgb);
+    d += chroma_dist(tex.Sample(samp, i.uv - p1).rgb);
+    d += chroma_dist(tex.Sample(samp, i.uv + p1).rgb);
+    d *= 2.0;
+    d += chroma_dist(c.rgb);
+    d /= 9.0;
+    float base = d - fp0.z;
+    float full = pow(saturate(base / fp0.w), 1.5);
+    float spill = pow(saturate(base / fp1.x), 1.5);
+    c.a *= fp1.y * full;
+    float desat = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+    c.rgb = lerp(float3(desat, desat, desat), c.rgb, spill);
+    return calc_color(c, fp1.z, fp1.w, fp2.x);
+}
+
+float4 ps_color_key(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    float d = distance(fp0.rgb, c.rgb);
+    c.a *= fp1.y * saturate(max(d - fp0.w, 0.0) / fp1.x);
+    return calc_color(c, fp1.z, fp1.w, fp2.x);
+}
+
+float4 ps_luma_key(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    float l = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+    float lo = smoothstep(fp0.y, fp0.y + fp0.w, l);
+    float hi = 1.0 - smoothstep(fp0.x - fp0.z, fp0.x, l);
+    c.a *= lo * hi;
+    return c;
+}
+
+float4 ps_sharp(VOut i) : SV_Target {
+    float2 px = fp0.yz;
+    float4 E = tex.Sample(samp, i.uv);
+    float4 B = tex.Sample(samp, i.uv + float2(0, -px.y));
+    float4 D = tex.Sample(samp, i.uv + float2(-px.x, 0));
+    float4 F = tex.Sample(samp, i.uv + float2(px.x, 0));
+    float4 H = tex.Sample(samp, i.uv + float2(0, px.y));
+    float4 c = 8 * E - B - D - F - H;
+    c -= tex.Sample(samp, i.uv + float2(-px.x, -px.y));
+    c -= tex.Sample(samp, i.uv + float2(px.x, -px.y));
+    c -= tex.Sample(samp, i.uv + float2(-px.x, px.y));
+    c -= tex.Sample(samp, i.uv + float2(px.x, px.y));
+    bool edge = (distance(E, F) != 0.0 && distance(E, D) != 0.0) || (distance(E, B) != 0.0 && distance(E, H) != 0.0);
+    return edge ? saturate(E + c * fp0.x) : E;
+}
+
+float4 ps_mask(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv) * fp0;
+    float4 m = tex2.Sample(samp, i.uv);
+    int kind = (int)fp1.x;
+    if (kind == 0) c.a *= m.a;
+    else if (kind == 1) c.a *= (m.r + m.g + m.b) / 3.0;
+    else if (kind == 2) c.rgb = saturate(c.rgb * m.rgb);
+    else if (kind == 3) c.rgb = saturate(c.rgb + m.rgb);
+    else c.rgb = saturate(c.rgb - m.rgb);
+    return c;
+}
+
+// ---- transitions (obs-transitions/data/*.effect); t0 = A (from), t1 = B (to)
+float4 ps_transition(VOut i) : SV_Target {
+    float t = fp0.x;
+    int kind = (int)fp0.y;
+    float2 dir = fp0.zw;
+    float2 uv = i.uv;
+    if (kind == 1) { // slide
+        float2 a = uv + dir * t;
+        float2 b = uv - dir * (1.0 - t);
+        bool out_a = any(a != saturate(a));
+        return out_a ? tex2.Sample(samp, b) : tex.Sample(samp, a);
+    }
+    if (kind == 2) { // swipe; fp2.w = swipe_in
+        bool swipe_in = fp2.w > 0.5;
+        float2 s = swipe_in ? -dir * (1.0 - t) : dir * t;
+        float2 su = uv + s;
+        bool outside = any(su != saturate(su));
+        if (swipe_in) return outside ? tex.Sample(samp, uv) : tex2.Sample(samp, su);
+        return outside ? tex2.Sample(samp, uv) : tex.Sample(samp, su);
+    }
+    if (kind == 3) { // fade to color; fp2.x = switch point
+        float sp = fp2.x;
+        if (t < sp) return lerp(tex.Sample(samp, uv), fp1, t / sp);
+        return lerp(fp1, tex2.Sample(samp, uv), (t - sp) / (1.0 - sp));
+    }
+    return lerp(tex.Sample(samp, uv), tex2.Sample(samp, uv), t);
+}
+
+float4 ps_luma_wipe(VOut i) : SV_Target {
+    float progress = fp0.x;
+    float softness = fp2.y;
+    float l = luma.Sample(samp, i.uv).x;
+    if (fp2.z > 0.5) l = 1.0 - l;
+    float time = lerp(0.0, 1.0 + softness, progress);
+    float4 a = tex.Sample(samp, i.uv);
+    float4 b = tex2.Sample(samp, i.uv);
+    if (l <= time - softness) return b;
+    if (l >= time) return a;
+    return lerp(a, b, (time - l) / max(softness, 1e-5));
+}
 "#;
 
 #[repr(C)]
@@ -77,6 +219,23 @@ struct ItemCb {
     uvrect: [f32; 4],
     canvas: [f32; 4],
     color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PassCb {
+    fp: [[f32; 4]; 4],
+    uvx: [f32; 4],
+    fm: [[f32; 4]; 4],
+}
+impl Default for PassCb {
+    fn default() -> Self {
+        Self {
+            fp: [[0.0; 4]; 4],
+            uvx: [1.0, 1.0, 0.0, 0.0],
+            fm: [[0.0; 4]; 4],
+        }
+    }
 }
 
 /// What to draw for one scene item.
@@ -100,6 +259,99 @@ pub struct DrawItem<'a> {
     pub filter: ScaleFilter,
     pub blend: BlendType,
     pub opacity: f32,
+    /// Texture has premultiplied alpha (Direct2D text).
+    pub premultiplied: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Canvas {
+    Program,
+    Studio,
+    TransA,
+    TransB,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransitionKind {
+    Fade,
+    Slide {
+        dir: [f32; 2],
+    },
+    Swipe {
+        dir: [f32; 2],
+        swipe_in: bool,
+    },
+    FadeToColor {
+        color: [f32; 4],
+        switch_point: f32,
+    },
+    LumaWipe {
+        image: String,
+        softness: f32,
+        invert: bool,
+    },
+}
+
+impl TransitionKind {
+    /// From an OBS transition id + settings (transition-*.c update functions).
+    pub fn from_obs(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let dir = || match s
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("left")
+        {
+            "right" => [-1.0, 0.0],
+            "up" => [0.0, 1.0],
+            "down" => [0.0, -1.0],
+            _ => [1.0, 0.0],
+        };
+        Some(match id {
+            "fade_transition" => Self::Fade,
+            "slide_transition" => Self::Slide { dir: dir() },
+            "swipe_transition" => Self::Swipe {
+                dir: dir(),
+                swipe_in: s.get("swipe_in").and_then(|v| v.as_bool()).unwrap_or(false),
+            },
+            "fade_to_color_transition" => {
+                let c = s
+                    .get("color")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0xFF00_0000) as u32;
+                let sp =
+                    s.get("switch_point").and_then(|v| v.as_i64()).unwrap_or(50) as f32 / 100.0;
+                Self::FadeToColor {
+                    color: obsr_core::video_filters::rgba_from_obs(c),
+                    switch_point: sp.clamp(0.01, 0.99),
+                }
+            }
+            "wipe_transition" => Self::LumaWipe {
+                image: s
+                    .get("luma_image")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("linear-h.png")
+                    .to_string(),
+                softness: s
+                    .get("luma_softness")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.03) as f32,
+                invert: s
+                    .get("luma_invert")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// libobs cubic_ease_in_out, used by slide/swipe.
+pub fn cubic_ease_in_out(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let f = 2.0 * t - 2.0;
+        0.5 * f * f * f + 1.0
+    }
 }
 
 struct Target {
@@ -135,76 +387,112 @@ struct Readback {
     primed: bool,
 }
 
-pub struct Compositor {
-    dev: Device,
+struct StaticTex {
+    srv: ID3D11ShaderResourceView,
+    _tex: ID3D11Texture2D,
+}
+
+struct FilterTargets {
+    stages: Vec<Target>,
+    used: bool,
+}
+
+struct Shaders {
     vs_item: ID3D11VertexShader,
-    ps_item: ID3D11PixelShader,
     vs_full: ID3D11VertexShader,
+    vs_pass: ID3D11VertexShader,
+    ps_item: ID3D11PixelShader,
     ps_copy: ID3D11PixelShader,
+    ps_copy_a: ID3D11PixelShader,
+    ps_copy_wrap: ID3D11PixelShader,
     ps_y: ID3D11PixelShader,
     ps_uv: ID3D11PixelShader,
+    ps_color_matrix: ID3D11PixelShader,
+    ps_chroma: ID3D11PixelShader,
+    ps_color_key: ID3D11PixelShader,
+    ps_luma_key: ID3D11PixelShader,
+    ps_sharp: ID3D11PixelShader,
+    ps_mask: ID3D11PixelShader,
+    ps_transition: ID3D11PixelShader,
+    ps_luma_wipe: ID3D11PixelShader,
+}
+
+pub struct Compositor {
+    dev: Device,
+    sh: Shaders,
     cb: ID3D11Buffer,
+    pass_cb: ID3D11Buffer,
     linear: ID3D11SamplerState,
     point: ID3D11SamplerState,
+    wrap: ID3D11SamplerState,
     blends: HashMap<u8, ID3D11BlendState>,
     no_blend: ID3D11BlendState,
     raster: ID3D11RasterizerState,
     srv_cache: HashMap<usize, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
     pub canvas: (u32, u32),
     pub output: (u32, u32),
-    canvas_rt: Target,
+    program: Target,
+    studio: Option<Target>,
+    trans: Option<(Target, Target)>,
     out_y: Target,
     out_uv: Target,
     readback: Option<Readback>,
-    preview_rt: Option<Target>,
-    preview_stage: Option<ID3D11Texture2D>,
+    previews: HashMap<Canvas, (Target, ID3D11Texture2D)>,
+    filters: HashMap<String, FilterTargets>,
+    images: HashMap<String, Option<StaticTex>>,
+    /// Directory holding luma_wipes/*.png
+    pub data_dir: std::path::PathBuf,
 }
 
 impl Compositor {
     pub fn new(dev: &Device, canvas: (u32, u32), output: (u32, u32)) -> Result<Self> {
         let d = &dev.device;
-        let mk_vs = |e: &str| -> Result<ID3D11VertexShader> {
+        let vs = |e: &str| -> Result<ID3D11VertexShader> {
             let code = compile(SHADERS, e, "vs_5_0")?;
             let mut s = None;
             unsafe { d.CreateVertexShader(&code, None, Some(&mut s))? };
             Ok(s.unwrap())
         };
-        let mk_ps = |e: &str| -> Result<ID3D11PixelShader> {
+        let ps = |e: &str| -> Result<ID3D11PixelShader> {
             let code = compile(SHADERS, e, "ps_5_0")?;
             let mut s = None;
             unsafe { d.CreatePixelShader(&code, None, Some(&mut s))? };
             Ok(s.unwrap())
         };
-        let mut cb = None;
-        unsafe {
-            d.CreateBuffer(
-                &D3D11_BUFFER_DESC {
-                    ByteWidth: std::mem::size_of::<ItemCb>() as u32,
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut cb),
-            )?
-        };
-        let sampler = |f: D3D11_FILTER| -> Result<ID3D11SamplerState> {
-            let mut s = None;
+        let buffer = |size: usize| -> Result<ID3D11Buffer> {
+            let mut b = None;
             unsafe {
-                d.CreateSamplerState(
-                    &D3D11_SAMPLER_DESC {
-                        Filter: f,
-                        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                        MaxLOD: f32::MAX,
+                d.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: size as u32,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                         ..Default::default()
                     },
-                    Some(&mut s),
+                    None,
+                    Some(&mut b),
                 )?
             };
-            Ok(s.unwrap())
+            Ok(b.unwrap())
         };
+        let sampler =
+            |f: D3D11_FILTER, mode: D3D11_TEXTURE_ADDRESS_MODE| -> Result<ID3D11SamplerState> {
+                let mut s = None;
+                unsafe {
+                    d.CreateSamplerState(
+                        &D3D11_SAMPLER_DESC {
+                            Filter: f,
+                            AddressU: mode,
+                            AddressV: mode,
+                            AddressW: mode,
+                            MaxLOD: f32::MAX,
+                            ..Default::default()
+                        },
+                        Some(&mut s),
+                    )?
+                };
+                Ok(s.unwrap())
+            };
         let mut raster = None;
         unsafe {
             d.CreateRasterizerState(
@@ -217,24 +505,45 @@ impl Compositor {
                 Some(&mut raster),
             )?
         };
-        let no_blend = make_blend(d, None)?;
+        let sh = Shaders {
+            vs_item: vs("vs_item")?,
+            vs_full: vs("vs_full")?,
+            vs_pass: vs("vs_pass")?,
+            ps_item: ps("ps_item")?,
+            ps_copy: ps("ps_copy")?,
+            ps_copy_a: ps("ps_copy_a")?,
+            ps_copy_wrap: ps("ps_copy_wrap")?,
+            ps_y: ps("ps_y")?,
+            ps_uv: ps("ps_uv")?,
+            ps_color_matrix: ps("ps_color_matrix")?,
+            ps_chroma: ps("ps_chroma")?,
+            ps_color_key: ps("ps_color_key")?,
+            ps_luma_key: ps("ps_luma_key")?,
+            ps_sharp: ps("ps_sharp")?,
+            ps_mask: ps("ps_mask")?,
+            ps_transition: ps("ps_transition")?,
+            ps_luma_wipe: ps("ps_luma_wipe")?,
+        };
+        let data_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("data")))
+            .unwrap_or_else(|| "data".into());
         Ok(Self {
-            vs_item: mk_vs("vs_item")?,
-            ps_item: mk_ps("ps_item")?,
-            vs_full: mk_vs("vs_full")?,
-            ps_copy: mk_ps("ps_copy")?,
-            ps_y: mk_ps("ps_y")?,
-            ps_uv: mk_ps("ps_uv")?,
-            cb: cb.unwrap(),
-            linear: sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?,
-            point: sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?,
+            sh,
+            cb: buffer(std::mem::size_of::<ItemCb>())?,
+            pass_cb: buffer(std::mem::size_of::<PassCb>())?,
+            linear: sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP)?,
+            point: sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_CLAMP)?,
+            wrap: sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_WRAP)?,
             blends: HashMap::new(),
-            no_blend,
+            no_blend: make_blend(d, None)?,
             raster: raster.unwrap(),
             srv_cache: HashMap::new(),
             canvas,
             output,
-            canvas_rt: Target::new(dev, canvas.0, canvas.1, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+            program: Target::new(dev, canvas.0, canvas.1, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+            studio: None,
+            trans: None,
             out_y: Target::new(dev, output.0, output.1, DXGI_FORMAT_R8_UNORM)?,
             out_uv: Target::new(
                 dev,
@@ -243,14 +552,15 @@ impl Compositor {
                 DXGI_FORMAT_R8G8_UNORM,
             )?,
             readback: None,
-            preview_rt: None,
-            preview_stage: None,
+            previews: HashMap::new(),
+            filters: HashMap::new(),
+            images: HashMap::new(),
+            data_dir,
             dev: dev.clone(),
         })
     }
 
     fn srv_for(&mut self, t: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
-        use windows::core::Interface;
         let key = t.as_raw() as usize;
         if let Some((_, s)) = self.srv_cache.get(&key) {
             return Ok(s.clone());
@@ -260,19 +570,24 @@ impl Compositor {
         Ok(s)
     }
 
-    /// Drop cached views for textures that are no longer used.
+    /// Drop cached views / filter targets for things no longer drawn.
     pub fn trim_cache(&mut self, live: &[ID3D11Texture2D]) {
-        use windows::core::Interface;
-        let keep: Vec<usize> = live.iter().map(|t| t.as_raw() as usize).collect();
+        self.filters
+            .retain(|_, f| std::mem::replace(&mut f.used, false));
+        let mut keep: Vec<usize> = live.iter().map(|t| t.as_raw() as usize).collect();
+        for ft in self.filters.values() {
+            keep.extend(ft.stages.iter().map(|s| s.tex.as_raw() as usize));
+        }
         self.srv_cache.retain(|k, _| keep.contains(k));
     }
 
-    fn blend_state(&mut self, b: BlendType) -> Result<ID3D11BlendState> {
-        let key = b as u8;
+    fn blend_state(&mut self, b: BlendType, premultiplied: bool) -> Result<ID3D11BlendState> {
+        let premul = premultiplied && b == BlendType::Normal;
+        let key = b as u8 + if premul { 100 } else { 0 };
         if let Some(s) = self.blends.get(&key) {
             return Ok(s.clone());
         }
-        let s = make_blend(&self.dev.device, Some(b))?;
+        let s = make_blend_ext(&self.dev.device, Some(b), premul)?;
         self.blends.insert(key, s.clone());
         Ok(s)
     }
@@ -295,15 +610,56 @@ impl Compositor {
         }
     }
 
-    /// render_main_texture: draw scene items bottom-to-top onto the canvas.
-    pub fn render_scene(&mut self, items: &[DrawItem]) -> Result<()> {
+    fn canvas_target(
+        &mut self,
+        c: Canvas,
+    ) -> Result<(ID3D11RenderTargetView, ID3D11ShaderResourceView)> {
+        let (w, h) = self.canvas;
+        let t = match c {
+            Canvas::Program => &self.program,
+            Canvas::Studio => {
+                if self.studio.is_none() {
+                    self.studio = Some(Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                }
+                self.studio.as_ref().unwrap()
+            }
+            Canvas::TransA | Canvas::TransB => {
+                if self.trans.is_none() {
+                    self.trans = Some((
+                        Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+                        Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+                    ));
+                }
+                let tr = self.trans.as_ref().unwrap();
+                if c == Canvas::TransA {
+                    &tr.0
+                } else {
+                    &tr.1
+                }
+            }
+        };
+        Ok((t.rtv.clone(), t.srv.clone()))
+    }
+
+    /// MEMORY: free the studio-mode canvas when studio mode is off.
+    pub fn release_studio(&mut self) {
+        self.studio = None;
+        self.previews.remove(&Canvas::Studio);
+    }
+    /// MEMORY: free transition canvases when no transition runs.
+    pub fn release_transition(&mut self) {
+        self.trans = None;
+    }
+
+    /// render_main_texture: draw scene items bottom-to-top onto a canvas.
+    pub fn render_scene(&mut self, canvas: Canvas, items: &[DrawItem]) -> Result<()> {
         let ctx = self.dev.context.clone();
-        let rtv = self.canvas_rt.rtv.clone();
+        let (rtv, _) = self.canvas_target(canvas)?;
         unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
         self.set_target(&rtv, self.canvas.0, self.canvas.1);
         unsafe {
-            ctx.VSSetShader(&self.vs_item, None);
-            ctx.PSSetShader(&self.ps_item, None);
+            ctx.VSSetShader(&self.sh.vs_item, None);
+            ctx.PSSetShader(&self.sh.ps_item, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
         }
@@ -323,13 +679,12 @@ impl Compositor {
             if w == 0 || h == 0 {
                 continue;
             }
-            // texture-space crop -> uv rect; quad size is the cropped size
             let c = it.crop;
             let qw = w.saturating_sub(c.left + c.right).max(1);
             let qh = h.saturating_sub(c.top + c.bottom).max(1);
             let (tw, th) = match &it.source {
                 DrawSource::Texture { texture, .. } => {
-                    let (a, b, _) = crate::d3d::texture_size(texture);
+                    let (a, b, _) = texture_size(texture);
                     (a as f32, b as f32)
                 }
                 _ => (w as f32, h as f32),
@@ -347,7 +702,7 @@ impl Compositor {
                 canvas: [self.canvas.0 as f32, self.canvas.1 as f32, mode, it.opacity],
                 color,
             };
-            let blend = self.blend_state(it.blend)?;
+            let blend = self.blend_state(it.blend, it.premultiplied)?;
             let samp = if it.filter == ScaleFilter::Point {
                 &self.point
             } else {
@@ -365,46 +720,299 @@ impl Compositor {
         Ok(())
     }
 
-    fn full_pass(
+    /// Full-target pass from `srcs` (t0, t1, t2) into `rtv`.
+    #[allow(clippy::too_many_arguments)]
+    fn pass(
         &self,
+        vs: &ID3D11VertexShader,
         ps: &ID3D11PixelShader,
-        src: &ID3D11ShaderResourceView,
+        srcs: &[Option<ID3D11ShaderResourceView>],
         rtv: &ID3D11RenderTargetView,
         w: u32,
         h: u32,
+        cb: Option<&PassCb>,
     ) {
         let ctx = &self.dev.context;
         self.set_target(rtv, w, h);
         unsafe {
-            ctx.VSSetShader(&self.vs_full, None);
+            if let Some(cb) = cb {
+                ctx.UpdateSubresource(&self.pass_cb, 0, None, cb as *const _ as _, 0, 0);
+            }
+            ctx.VSSetConstantBuffers(1, Some(&[Some(self.pass_cb.clone())]));
+            ctx.PSSetConstantBuffers(1, Some(&[Some(self.pass_cb.clone())]));
+            ctx.VSSetShader(vs, None);
             ctx.PSSetShader(ps, None);
-            ctx.PSSetShaderResources(0, Some(&[Some(src.clone())]));
-            ctx.PSSetSamplers(0, Some(&[Some(self.linear.clone())]));
+            ctx.PSSetShaderResources(0, Some(srcs));
+            ctx.PSSetSamplers(
+                0,
+                Some(&[Some(self.linear.clone()), Some(self.wrap.clone())]),
+            );
             ctx.OMSetBlendState(&self.no_blend, None, 0xffff_ffff);
             ctx.Draw(4, 0);
-            ctx.PSSetShaderResources(0, Some(&[None]));
+            let nulls: Vec<Option<ID3D11ShaderResourceView>> = vec![None; srcs.len()];
+            ctx.PSSetShaderResources(0, Some(&nulls));
         }
     }
 
-    /// render_convert_texture: scale canvas to output size and convert to NV12 planes.
-    pub fn convert_output(&mut self) {
-        let src = self.canvas_rt.srv.clone();
-        let (y, uv) = (self.out_y.rtv.clone(), self.out_uv.rtv.clone());
-        self.full_pass(&self.ps_y.clone(), &src, &y, self.out_y.w, self.out_y.h);
-        self.full_pass(&self.ps_uv.clone(), &src, &uv, self.out_uv.w, self.out_uv.h);
+    /// Load (and cache) an image file as an RGBA texture.
+    fn image(&mut self, path: &str) -> Option<ID3D11ShaderResourceView> {
+        if !self.images.contains_key(path) {
+            let t = load_image_texture(&self.dev, std::path::Path::new(path)).and_then(
+                |(tex, _, _)| {
+                    self.dev
+                        .srv(&tex)
+                        .ok()
+                        .map(|srv| StaticTex { srv, _tex: tex })
+                },
+            );
+            if t.is_none() {
+                log::warn!("image not loaded: {path}");
+            }
+            self.images.insert(path.to_string(), t);
+        }
+        self.images
+            .get(path)
+            .and_then(|t| t.as_ref().map(|t| t.srv.clone()))
     }
 
-    /// NV12 planes as GPU textures (for future texture-based encoders).
+    /// Run a source's video filter chain. Returns the filtered texture and size.
+    pub fn apply_filters(
+        &mut self,
+        key: &str,
+        src: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        filters: &[VideoFilter],
+        time_s: f32,
+    ) -> Result<(ID3D11Texture2D, u32, u32)> {
+        let mut sizes = Vec::with_capacity(filters.len());
+        let (mut cw, mut ch) = (w, h);
+        for f in filters {
+            let s = f.output_size(cw, ch);
+            sizes.push(s);
+            (cw, ch) = s;
+        }
+        {
+            let dev = self.dev.clone();
+            let ft = self
+                .filters
+                .entry(key.to_string())
+                .or_insert(FilterTargets {
+                    stages: Vec::new(),
+                    used: true,
+                });
+            ft.used = true;
+            ft.stages.truncate(filters.len());
+            for (i, &(sw, shh)) in sizes.iter().enumerate() {
+                let ok = ft
+                    .stages
+                    .get(i)
+                    .map(|t| (t.w, t.h) == (sw, shh))
+                    .unwrap_or(false);
+                if !ok {
+                    let t = Target::new(&dev, sw, shh, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                    if i < ft.stages.len() {
+                        ft.stages[i] = t;
+                    } else {
+                        ft.stages.push(t);
+                    }
+                }
+            }
+        }
+        let mut cur_srv = self.srv_for(src)?;
+        let (mut iw, mut ih) = (w, h);
+        for (i, f) in filters.iter().enumerate() {
+            let (rtv, srv, ow, oh) = {
+                let t = &self.filters[key].stages[i];
+                (t.rtv.clone(), t.srv.clone(), t.w, t.h)
+            };
+            let mut cb = PassCb::default();
+            let (uvm, uva) = f.uv_transform(iw, ih, time_s);
+            cb.uvx = [uvm[0], uvm[1], uva[0], uva[1]];
+            let mut second: Option<ID3D11ShaderResourceView> = None;
+            let ps = match f {
+                VideoFilter::ColorMatrix { gamma, matrix } => {
+                    cb.fp[0][0] = *gamma;
+                    cb.fm = *matrix;
+                    self.sh.ps_color_matrix.clone()
+                }
+                VideoFilter::ChromaKey {
+                    key: k,
+                    similarity,
+                    smoothness,
+                    spill,
+                    color,
+                } => {
+                    cb.fp[0] = [k[0], k[1], *similarity, smoothness.max(1e-4)];
+                    cb.fp[1] = [
+                        spill.max(1e-4),
+                        color.opacity,
+                        color.contrast,
+                        color.brightness,
+                    ];
+                    cb.fp[2] = [color.gamma, 1.0 / iw as f32, 1.0 / ih as f32, 0.0];
+                    self.sh.ps_chroma.clone()
+                }
+                VideoFilter::ColorKey {
+                    key: k,
+                    similarity,
+                    smoothness,
+                    color,
+                } => {
+                    cb.fp[0] = [k[0], k[1], k[2], *similarity];
+                    cb.fp[1] = [
+                        smoothness.max(1e-4),
+                        color.opacity,
+                        color.contrast,
+                        color.brightness,
+                    ];
+                    cb.fp[2] = [color.gamma, 0.0, 0.0, 0.0];
+                    self.sh.ps_color_key.clone()
+                }
+                VideoFilter::LumaKey {
+                    max,
+                    min,
+                    max_smooth,
+                    min_smooth,
+                } => {
+                    cb.fp[0] = [*max, *min, *max_smooth, *min_smooth];
+                    self.sh.ps_luma_key.clone()
+                }
+                VideoFilter::Sharpness { amount } => {
+                    cb.fp[0] = [*amount, 1.0 / iw as f32, 1.0 / ih as f32, 0.0];
+                    self.sh.ps_sharp.clone()
+                }
+                VideoFilter::Scroll { wrap: true, .. } => self.sh.ps_copy_wrap.clone(),
+                VideoFilter::Crop { .. }
+                | VideoFilter::Scroll { .. }
+                | VideoFilter::Scale { .. } => self.sh.ps_copy_a.clone(),
+                VideoFilter::Mask {
+                    kind, image, color, ..
+                } => {
+                    second = self.image(image);
+                    if second.is_none() {
+                        self.sh.ps_copy_a.clone()
+                    } else {
+                        cb.fp[0] = *color;
+                        cb.fp[1][0] = match kind {
+                            MaskKind::Alpha => 0.0,
+                            MaskKind::Color => 1.0,
+                            MaskKind::Multiply => 2.0,
+                            MaskKind::Add => 3.0,
+                            MaskKind::Subtract => 4.0,
+                        };
+                        self.sh.ps_mask.clone()
+                    }
+                }
+            };
+            let vs = self.sh.vs_pass.clone();
+            self.pass(
+                &vs,
+                &ps,
+                &[Some(cur_srv.clone()), second],
+                &rtv,
+                ow,
+                oh,
+                Some(&cb),
+            );
+            cur_srv = srv;
+            (iw, ih) = (ow, oh);
+        }
+        let last = self.filters[key]
+            .stages
+            .last()
+            .map(|t| t.tex.clone())
+            .unwrap_or_else(|| src.clone());
+        Ok((last, iw, ih))
+    }
+
+    /// Composite TransA (from) and TransB (to) into the program canvas.
+    pub fn transition(&mut self, kind: &TransitionKind, t: f32) -> Result<()> {
+        let (_, a) = self.canvas_target(Canvas::TransA)?;
+        let (_, b) = self.canvas_target(Canvas::TransB)?;
+        let rtv = self.program.rtv.clone();
+        let (w, h) = self.canvas;
+        let mut cb = PassCb::default();
+        let mut luma: Option<ID3D11ShaderResourceView> = None;
+        let ps = match kind {
+            TransitionKind::Fade => {
+                cb.fp[0] = [t, 0.0, 0.0, 0.0];
+                self.sh.ps_transition.clone()
+            }
+            TransitionKind::Slide { dir } => {
+                cb.fp[0] = [cubic_ease_in_out(t), 1.0, dir[0], dir[1]];
+                self.sh.ps_transition.clone()
+            }
+            TransitionKind::Swipe { dir, swipe_in } => {
+                cb.fp[0] = [cubic_ease_in_out(t), 2.0, dir[0], dir[1]];
+                cb.fp[2][3] = if *swipe_in { 1.0 } else { 0.0 };
+                self.sh.ps_transition.clone()
+            }
+            TransitionKind::FadeToColor {
+                color,
+                switch_point,
+            } => {
+                cb.fp[0] = [t, 3.0, 0.0, 0.0];
+                cb.fp[1] = *color;
+                cb.fp[2][0] = *switch_point;
+                self.sh.ps_transition.clone()
+            }
+            TransitionKind::LumaWipe {
+                image,
+                softness,
+                invert,
+            } => {
+                let path = self.data_dir.join("luma_wipes").join(image);
+                luma = self.image(&path.display().to_string());
+                cb.fp[0] = [t, 4.0, 0.0, 0.0];
+                cb.fp[2] = [0.0, *softness, if *invert { 1.0 } else { 0.0 }, 0.0];
+                if luma.is_some() {
+                    self.sh.ps_luma_wipe.clone()
+                } else {
+                    cb.fp[0] = [t, 0.0, 0.0, 0.0]; // image missing: fall back to fade
+                    self.sh.ps_transition.clone()
+                }
+            }
+        };
+        let vs = self.sh.vs_full.clone();
+        self.pass(&vs, &ps, &[Some(a), Some(b), luma], &rtv, w, h, Some(&cb));
+        Ok(())
+    }
+
+    /// render_convert_texture: scale the program canvas to output size and convert to NV12 planes.
+    pub fn convert_output(&mut self) {
+        let src = self.program.srv.clone();
+        let vs = self.sh.vs_full.clone();
+        let (y, uv) = (self.out_y.rtv.clone(), self.out_uv.rtv.clone());
+        self.pass(
+            &vs,
+            &self.sh.ps_y.clone(),
+            &[Some(src.clone())],
+            &y,
+            self.out_y.w,
+            self.out_y.h,
+            None,
+        );
+        self.pass(
+            &vs,
+            &self.sh.ps_uv.clone(),
+            &[Some(src)],
+            &uv,
+            self.out_uv.w,
+            self.out_uv.h,
+            None,
+        );
+    }
+
+    /// NV12 planes as GPU textures (for texture-based encoders).
     pub fn output_textures(&self) -> (&ID3D11Texture2D, &ID3D11Texture2D) {
         (&self.out_y.tex, &self.out_uv.tex)
     }
 
-    /// stage_output_texture + download_frame: copy this frame to a staging
-    /// surface and read back the *previous* one (avoids a GPU stall).
-    /// `write` receives (Y plane, UV plane) tightly packed.
+    /// stage_output_texture + download_frame (reads back the previous frame to avoid stalls).
     pub fn download(&mut self, active: bool, write: impl FnOnce(&[u8], &[u8])) -> Result<()> {
         if !active {
-            self.readback = None; // MEMORY: free staging surfaces when unused
+            self.readback = None;
             return Ok(());
         }
         if self.readback.is_none() {
@@ -448,23 +1056,84 @@ impl Compositor {
         Ok(())
     }
 
-    /// Downscaled RGBA preview of the canvas, `max_w` wide.
-    pub fn preview(&mut self, max_w: u32) -> Result<(u32, u32, Vec<u8>)> {
+    /// Downscaled RGBA preview of a canvas, `max_w` wide.
+    pub fn preview(&mut self, canvas: Canvas, max_w: u32) -> Result<(u32, u32, Vec<u8>)> {
         let pw = max_w.min(self.canvas.0).max(16);
         let ph = ((pw as u64 * self.canvas.1 as u64) / self.canvas.0 as u64).max(9) as u32;
-        if self.preview_rt.as_ref().map(|t| (t.w, t.h)) != Some((pw, ph)) {
-            self.preview_rt = Some(Target::new(&self.dev, pw, ph, DXGI_FORMAT_R8G8B8A8_UNORM)?);
-            self.preview_stage = Some(self.dev.staging(pw, ph, DXGI_FORMAT_R8G8B8A8_UNORM)?);
+        let ok = self
+            .previews
+            .get(&canvas)
+            .map(|(t, _)| (t.w, t.h) == (pw, ph))
+            .unwrap_or(false);
+        if !ok {
+            let t = Target::new(&self.dev, pw, ph, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            let s = self.dev.staging(pw, ph, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            self.previews.insert(canvas, (t, s));
         }
-        let rt = self.preview_rt.as_ref().unwrap();
-        let (rtv, tex) = (rt.rtv.clone(), rt.tex.clone());
-        let src = self.canvas_rt.srv.clone();
-        self.full_pass(&self.ps_copy.clone(), &src, &rtv, pw, ph);
-        let stage = self.preview_stage.clone().unwrap();
+        let (_, src) = self.canvas_target(canvas)?;
+        let (rtv, tex, stage) = {
+            let (t, s) = &self.previews[&canvas];
+            (t.rtv.clone(), t.tex.clone(), s.clone())
+        };
+        let vs = self.sh.vs_full.clone();
+        self.pass(
+            &vs,
+            &self.sh.ps_copy.clone(),
+            &[Some(src)],
+            &rtv,
+            pw,
+            ph,
+            None,
+        );
         unsafe { self.dev.context.CopyResource(&stage, &tex) };
         let data = map_plane(&self.dev.context, &stage, (pw * 4) as usize, ph as usize)?;
         Ok((pw, ph, data))
     }
+}
+
+/// Decode an image file into an RGBA8 texture (image source / mask / luma).
+pub fn load_image_texture(
+    dev: &Device,
+    path: &std::path::Path,
+) -> Option<(ID3D11Texture2D, u32, u32)> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    texture_from_rgba(dev, w, h, &img)
+}
+
+pub fn texture_from_rgba(
+    dev: &Device,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Option<(ID3D11Texture2D, u32, u32)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w.max(1),
+        Height: h.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: rgba.as_ptr() as _,
+        SysMemPitch: w * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut t = None;
+    unsafe {
+        dev.device
+            .CreateTexture2D(&desc, Some(&init), Some(&mut t))
+            .ok()?
+    };
+    Some((t?, w, h))
 }
 
 fn map_plane(
@@ -486,8 +1155,16 @@ fn map_plane(
     Ok(out)
 }
 
-/// Blend modes as in libobs obs_sceneitem_blend (straight alpha).
 fn make_blend(d: &ID3D11Device, b: Option<BlendType>) -> Result<ID3D11BlendState> {
+    make_blend_ext(d, b, false)
+}
+
+/// Blend modes as in libobs obs_sceneitem_blend (straight alpha unless `premul`).
+fn make_blend_ext(
+    d: &ID3D11Device,
+    b: Option<BlendType>,
+    premul: bool,
+) -> Result<ID3D11BlendState> {
     let mut rt = D3D11_RENDER_TARGET_BLEND_DESC {
         BlendEnable: b.is_some().into(),
         SrcBlend: D3D11_BLEND_SRC_ALPHA,
@@ -498,10 +1175,11 @@ fn make_blend(d: &ID3D11Device, b: Option<BlendType>) -> Result<ID3D11BlendState
         BlendOpAlpha: D3D11_BLEND_OP_ADD,
         RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
     };
+    if premul {
+        rt.SrcBlend = D3D11_BLEND_ONE;
+    }
     match b {
-        Some(BlendType::Additive) => {
-            rt.DestBlend = D3D11_BLEND_ONE;
-        }
+        Some(BlendType::Additive) => rt.DestBlend = D3D11_BLEND_ONE,
         Some(BlendType::Subtract) => {
             rt.DestBlend = D3D11_BLEND_ONE;
             rt.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
@@ -540,34 +1218,43 @@ fn make_blend(d: &ID3D11Device, b: Option<BlendType>) -> Result<ID3D11BlendState
 mod tests {
     use super::*;
 
-    /// GPU smoke test: compile shaders, draw a red item over half the canvas,
-    /// convert to NV12 and read it back. Skipped when no D3D11 device exists.
-    #[test]
-    fn renders_and_converts() {
-        let dev = match Device::new() {
-            Ok(d) => d,
+    fn device() -> Option<Device> {
+        match Device::new() {
+            Ok(d) => Some(d),
             Err(e) if std::env::var_os("OBSR_REQUIRE_D3D").is_none() => {
                 eprintln!("no D3D11 device ({e}), skipping");
-                return;
+                None
             }
             Err(e) => panic!("D3D11 device required: {e}"),
-        };
-        let mut comp = Compositor::new(&dev, (64, 32), (64, 32)).expect("shaders compile");
-        let item = DrawItem {
+        }
+    }
+
+    fn color_item(rgba: [f32; 4], w: u32, h: u32) -> DrawItem<'static> {
+        DrawItem {
             source: DrawSource::Color {
-                rgba: [1.0, 0.0, 0.0, 1.0],
-                width: 32,
-                height: 32,
+                rgba,
+                width: w,
+                height: h,
             },
             transform: Affine2::IDENTITY,
             crop: Crop::default(),
             filter: ScaleFilter::Disable,
             blend: BlendType::Normal,
             opacity: 1.0,
-        };
+            premultiplied: false,
+        }
+    }
+
+    /// GPU smoke test: compile shaders, draw, convert to NV12, read back.
+    #[test]
+    fn renders_and_converts() {
+        let Some(dev) = device() else { return };
+        let mut comp = Compositor::new(&dev, (64, 32), (64, 32)).expect("shaders compile");
+        let item = color_item([1.0, 0.0, 0.0, 1.0], 32, 32);
         let mut got = None;
         for _ in 0..2 {
-            comp.render_scene(std::slice::from_ref(&item)).unwrap();
+            comp.render_scene(Canvas::Program, std::slice::from_ref(&item))
+                .unwrap();
             comp.convert_output();
             comp.download(true, |y, uv| got = Some((y.to_vec(), uv.to_vec())))
                 .unwrap();
@@ -575,7 +1262,6 @@ mod tests {
         let (y, uv) = got.expect("frame downloaded");
         assert_eq!(y.len(), 64 * 32);
         assert_eq!(uv.len(), 64 * 16);
-        // left half red: Y = 16 + 219*0.2126 = 62.6, right half black: Y = 16
         assert!(
             (y[5 * 64 + 4] as i32 - 63).abs() <= 2,
             "red Y {}",
@@ -586,15 +1272,75 @@ mod tests {
             "black Y {}",
             y[5 * 64 + 60]
         );
-        // Cb = 128 - 224*0.1146 = 102.3, Cr = 128 + 112 = 240
         let (u, v) = (uv[2 * 64 + 4] as i32, uv[2 * 64 + 5] as i32);
         assert!((u - 102).abs() <= 3 && (v - 240).abs() <= 3, "uv {u} {v}");
-        let (pw, ph, rgba) = comp.preview(32).unwrap();
+        let (pw, ph, rgba) = comp.preview(Canvas::Program, 32).unwrap();
         assert_eq!((pw, ph), (32, 16));
         assert!(
             rgba[0] > 240 && rgba[1] < 15 && rgba[2] < 15,
             "preview {:?}",
             &rgba[..4]
         );
+    }
+
+    fn pixel(comp: &mut Compositor, canvas: Canvas, x: usize, y: usize) -> [u8; 4] {
+        let w = comp.canvas.0;
+        let (pw, _, rgba) = comp.preview(canvas, w).unwrap();
+        let i = (y * pw as usize + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    }
+
+    #[test]
+    fn filters_and_transitions() {
+        let Some(dev) = device() else { return };
+        let mut comp = Compositor::new(&dev, (32, 32), (32, 32)).unwrap();
+        // a green 32x32 texture as source
+        let green: Vec<u8> = (0..32 * 32).flat_map(|_| [0u8, 255, 0, 255]).collect();
+        let (src, _, _) = texture_from_rgba(&dev, 32, 32, &green).unwrap();
+        // chroma key (green by default) -> transparent -> black canvas
+        let key = VideoFilter::from_obs("chroma_key_filter_v2", &serde_json::Map::new()).unwrap();
+        let (t, w, h) = comp.apply_filters("s", &src, 32, 32, &[key], 0.0).unwrap();
+        comp.render_scene(
+            Canvas::Program,
+            &[DrawItem {
+                source: DrawSource::Texture {
+                    texture: &t,
+                    width: w,
+                    height: h,
+                },
+                ..color_item([0.0; 4], 0, 0)
+            }],
+        )
+        .unwrap();
+        let p = pixel(&mut comp, Canvas::Program, 16, 16);
+        assert!(p[1] < 10, "keyed out: {p:?}");
+        // crop to 16x32
+        let crop = VideoFilter::from_obs(
+            "crop_filter",
+            serde_json::json!({"right": 16}).as_object().unwrap(),
+        )
+        .unwrap();
+        let (_, w, h) = comp
+            .apply_filters("s2", &src, 32, 32, &[crop], 0.0)
+            .unwrap();
+        assert_eq!((w, h), (16, 32));
+        // slide halfway: left half shows A (green) moving out, right half B (blue) coming in
+        comp.render_scene(Canvas::TransA, &[color_item([0.0, 1.0, 0.0, 1.0], 32, 32)])
+            .unwrap();
+        comp.render_scene(Canvas::TransB, &[color_item([0.0, 0.0, 1.0, 1.0], 32, 32)])
+            .unwrap();
+        comp.transition(&TransitionKind::Slide { dir: [1.0, 0.0] }, 0.5)
+            .unwrap();
+        let l = pixel(&mut comp, Canvas::Program, 4, 16);
+        let r = pixel(&mut comp, Canvas::Program, 28, 16);
+        assert!(l[1] > 200 && r[2] > 200, "slide {l:?} {r:?}");
+        comp.transition(&TransitionKind::Fade, 0.5).unwrap();
+        let m = pixel(&mut comp, Canvas::Program, 16, 16);
+        assert!(
+            (m[1] as i32 - 128).abs() < 8 && (m[2] as i32 - 128).abs() < 8,
+            "fade {m:?}"
+        );
+        comp.release_transition();
+        assert!(comp.trans.is_none());
     }
 }

@@ -1,0 +1,341 @@
+//! Video inputs other than WGC capture: image source, text (GDI+) source.
+//! Ports (by behaviour) of plugins/image-source/image-source.c and
+//! plugins/obs-text/gdiplus/obs-text.cpp. Text is drawn with DirectWrite +
+//! Direct2D instead of GDI+ (same settings keys).
+
+use crate::capture::WgcCapture;
+use crate::compositor::load_image_texture;
+use crate::d3d::Device;
+use obsr_core::video_filters::rgba_from_obs;
+use serde_json::{Map, Value};
+use windows::core::{Interface, Result, HSTRING, PCWSTR};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+};
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGISurface;
+
+/// Anything that produces a texture for a scene item.
+pub trait VideoInput {
+    /// (texture, width, height, premultiplied alpha)
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)>;
+}
+
+impl VideoInput for WgcCapture {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
+        WgcCapture::frame(self).map(|(t, w, h)| (t, w, h, false))
+    }
+}
+
+pub struct ImageSource {
+    tex: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+impl ImageSource {
+    pub fn new(dev: &Device, settings: &Map<String, Value>) -> Self {
+        let path = settings.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        let tex = if path.is_empty() {
+            None
+        } else {
+            load_image_texture(dev, std::path::Path::new(path))
+        };
+        if tex.is_none() && !path.is_empty() {
+            log::warn!("image source: cannot load {path}");
+        }
+        Self { tex }
+    }
+}
+
+impl VideoInput for ImageSource {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
+        self.tex
+            .as_ref()
+            .map(|(t, w, h)| (t.clone(), *w, *h, false))
+    }
+}
+
+/// text_gdiplus(_v2/_v3) settings, as stored by OBS.
+#[derive(Clone, Debug)]
+pub struct TextSettings {
+    pub text: String,
+    pub face: String,
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    pub color: [f32; 4],
+    pub bk_color: [f32; 4],
+    pub outline: Option<(f32, [f32; 4])>,
+    pub align: i32,  // 0 left, 1 center, 2 right
+    pub valign: i32, // 0 top, 1 center, 2 bottom
+    pub extents: Option<(u32, u32, bool)>,
+    pub vertical: bool,
+}
+
+fn color_with_opacity(s: &Map<String, Value>, ck: &str, ok: &str, def: u32) -> [f32; 4] {
+    let mut c = rgba_from_obs(s.get(ck).and_then(|v| v.as_i64()).unwrap_or(def as i64) as u32);
+    let op = s.get(ok).and_then(|v| v.as_i64()).unwrap_or(100) as f32 / 100.0;
+    if c[3] == 0.0 {
+        c[3] = 1.0; // GDI+ text stores RGB only; alpha comes from the opacity key
+    }
+    c[3] *= op;
+    c
+}
+
+impl TextSettings {
+    pub fn from_obs(s: &Map<String, Value>) -> Self {
+        let font = s
+            .get("font")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let flags = font.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mut text = s
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if s.get("read_from_file")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            if let Some(p) = s.get("file").and_then(|v| v.as_str()) {
+                text = std::fs::read_to_string(p).unwrap_or_default();
+            }
+        }
+        let num = |k: &str, d: i64| s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+        Self {
+            text,
+            face: font
+                .get("face")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Arial")
+                .to_string(),
+            size: font.get("size").and_then(|v| v.as_i64()).unwrap_or(36) as f32,
+            bold: flags & 1 != 0,
+            italic: flags & 2 != 0,
+            underline: flags & 4 != 0,
+            strikeout: flags & 8 != 0,
+            color: color_with_opacity(s, "color", "opacity", 0xFFFFFFFF),
+            bk_color: {
+                let mut c = color_with_opacity(s, "bk_color", "bk_opacity", 0x0);
+                if num("bk_opacity", 0) == 0 {
+                    c[3] = 0.0;
+                }
+                c
+            },
+            outline: s
+                .get("outline")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                .then(|| {
+                    (
+                        num("outline_size", 2) as f32,
+                        color_with_opacity(s, "outline_color", "outline_opacity", 0xFF000000),
+                    )
+                }),
+            align: match s.get("align").and_then(|v| v.as_str()).unwrap_or("left") {
+                "center" => 1,
+                "right" => 2,
+                _ => 0,
+            },
+            valign: match s.get("valign").and_then(|v| v.as_str()).unwrap_or("top") {
+                "center" => 1,
+                "bottom" => 2,
+                _ => 0,
+            },
+            extents: s
+                .get("extents")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                .then(|| {
+                    (
+                        num("extents_cx", 100).max(1) as u32,
+                        num("extents_cy", 100).max(1) as u32,
+                        s.get("extents_wrap")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                    )
+                }),
+            vertical: s.get("vertical").and_then(|v| v.as_bool()).unwrap_or(false),
+        }
+    }
+}
+
+pub struct TextSource {
+    tex: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+impl TextSource {
+    pub fn new(dev: &Device, settings: &Map<String, Value>) -> Self {
+        let ts = TextSettings::from_obs(settings);
+        let tex = match render_text(dev, &ts) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("text source: {e}");
+                None
+            }
+        };
+        Self { tex }
+    }
+}
+
+impl VideoInput for TextSource {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
+        self.tex.as_ref().map(|(t, w, h)| (t.clone(), *w, *h, true))
+    }
+}
+
+fn d2d_color(c: [f32; 4]) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c[0],
+        g: c[1],
+        b: c[2],
+        a: c[3],
+    }
+}
+
+/// Lay out and draw the text into a new premultiplied BGRA texture.
+pub fn render_text(dev: &Device, ts: &TextSettings) -> Result<Option<(ID3D11Texture2D, u32, u32)>> {
+    let text = if ts.text.is_empty() {
+        " ".to_string()
+    } else {
+        ts.text.replace("\r\n", "\n")
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+    let format = unsafe {
+        dw.CreateTextFormat(
+            &HSTRING::from(ts.face.as_str()),
+            None,
+            if ts.bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            if ts.italic {
+                DWRITE_FONT_STYLE_ITALIC
+            } else {
+                DWRITE_FONT_STYLE_NORMAL
+            },
+            DWRITE_FONT_STRETCH_NORMAL,
+            ts.size.max(1.0),
+            &HSTRING::from("ja-jp"),
+        )?
+    };
+    unsafe {
+        let _ = format.SetTextAlignment(match ts.align {
+            1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+            2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+        });
+        let _ = format.SetParagraphAlignment(match ts.valign {
+            1 => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            2 => DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+            _ => DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        });
+        if ts.vertical {
+            let _ = format.SetReadingDirection(DWRITE_READING_DIRECTION_TOP_TO_BOTTOM);
+            let _ = format.SetFlowDirection(DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT);
+        }
+        let wrap = ts.extents.map(|e| e.2).unwrap_or(false);
+        let _ = format.SetWordWrapping(if wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        });
+    }
+    let (max_w, max_h) = ts
+        .extents
+        .map(|(w, h, _)| (w as f32, h as f32))
+        .unwrap_or((16384.0, 16384.0));
+    let layout = unsafe { dw.CreateTextLayout(&wide, &format, max_w, max_h)? };
+    let range = DWRITE_TEXT_RANGE {
+        startPosition: 0,
+        length: wide.len() as u32,
+    };
+    unsafe {
+        if ts.underline {
+            let _ = layout.SetUnderline(true, range);
+        }
+        if ts.strikeout {
+            let _ = layout.SetStrikethrough(true, range);
+        }
+    }
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m)? };
+    let pad = ts.outline.map(|(s, _)| s.ceil()).unwrap_or(0.0);
+    let (w, h) = match ts.extents {
+        Some((w, h, _)) => (w, h),
+        None => {
+            unsafe {
+                // auto-size: lay out in the measured box so alignment is relative to the text
+                let _ = layout.SetMaxWidth(m.widthIncludingTrailingWhitespace.max(1.0));
+                let _ = layout.SetMaxHeight(m.height.max(1.0));
+            }
+            (
+                (m.widthIncludingTrailingWhitespace + pad * 2.0)
+                    .ceil()
+                    .max(1.0) as u32,
+                (m.height + pad * 2.0).ceil().max(1.0) as u32,
+            )
+        }
+    };
+    let tex = dev.texture(
+        w,
+        h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
+    )?;
+    let surface: IDXGISurface = tex.cast()?;
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let rt = unsafe { factory.CreateDxgiSurfaceRenderTarget(&surface, &props)? };
+    unsafe {
+        rt.BeginDraw();
+        rt.Clear(Some(&d2d_color(ts.bk_color)));
+        let origin = |dx: f32, dy: f32| D2D_POINT_2F {
+            x: pad + dx,
+            y: pad + dy,
+        };
+        if let Some((size, col)) = ts.outline {
+            let brush = rt.CreateSolidColorBrush(&d2d_color(col), None)?;
+            // OBS draws an outline path; 16 offset copies give a close result
+            let steps = 16;
+            for k in 0..steps {
+                let a = k as f32 / steps as f32 * std::f32::consts::TAU;
+                rt.DrawTextLayout(
+                    origin(a.cos() * size, a.sin() * size),
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+        let brush = rt.CreateSolidColorBrush(&d2d_color(ts.color), None)?;
+        rt.DrawTextLayout(
+            origin(0.0, 0.0),
+            &layout,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+        rt.EndDraw(None, None)?;
+    }
+    let _ = PCWSTR::null();
+    Ok(Some((tex, w, h)))
+}

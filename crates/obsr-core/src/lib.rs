@@ -7,11 +7,13 @@
 //! Memory design differences from libobs are marked with `MEMORY:` comments.
 
 pub mod audio;
+pub mod audio_filters;
 pub mod collection;
 pub mod math;
 pub mod profile;
 pub mod scene;
 pub mod source;
+pub mod video_filters;
 pub mod video_io;
 
 pub use audio::{AudioMixer, SourceAudio};

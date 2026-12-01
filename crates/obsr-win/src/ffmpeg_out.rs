@@ -83,6 +83,14 @@ pub enum Target {
     File { path: PathBuf, format: String },
     /// rtmp://, rtmps:// or srt:// URL (key already appended for RTMP).
     Stream { url: String },
+    /// Replay buffer: rolling MPEG-TS segments on disk (see `save_replay`).
+    /// MEMORY: libobs keeps the replay in RAM (up to the configured MB);
+    /// here it lives in a temp folder, so RAM use does not grow with length.
+    Segments {
+        dir: PathBuf,
+        segment_secs: u32,
+        wrap: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +234,29 @@ impl OutputConfig {
                     fmt.to_string(),
                     path.display().to_string(),
                 ]);
+            }
+            Target::Segments {
+                dir,
+                segment_secs,
+                wrap,
+            } => {
+                a.extend(
+                    [
+                        "-f",
+                        "segment",
+                        "-segment_time",
+                        &segment_secs.to_string(),
+                        "-segment_wrap",
+                        &wrap.to_string(),
+                        "-reset_timestamps",
+                        "1",
+                        "-segment_format",
+                        "mpegts",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+                a.push(dir.join("rb%04d.ts").display().to_string());
             }
             Target::Stream { url } => {
                 let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
@@ -411,6 +442,71 @@ impl FfmpegOutput {
     }
 }
 
+/// Replay buffer save: concatenate the newest segments covering `seconds`
+/// into `out` (stream copy, no re-encode). Blocks until ffmpeg finishes.
+pub fn save_replay(
+    ffmpeg: &std::path::Path,
+    dir: &std::path::Path,
+    segment_secs: u32,
+    seconds: u32,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let mut segs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map(|x| x == "ts").unwrap_or(false))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if segs.is_empty() {
+        return Err("リプレイバッファにまだデータがありません".into());
+    }
+    segs.sort();
+    let n = (seconds.div_ceil(segment_secs.max(1)) + 1) as usize;
+    let take = &segs[segs.len().saturating_sub(n)..];
+    let list = dir.join("concat.txt");
+    let body: String = take
+        .iter()
+        .map(|(_, p)| {
+            format!(
+                "file '{}'\n",
+                p.display()
+                    .to_string()
+                    .replace('\\', "/")
+                    .replace('\'', "'\\''")
+            )
+        })
+        .collect();
+    std::fs::write(&list, body).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ])
+    .arg(&list)
+    .args(["-c", "copy"])
+    .arg(out)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let o = cmd.output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 /// Find ffmpeg: next to the executable, then PATH.
 pub fn find_ffmpeg() -> PathBuf {
     let exe = if cfg!(windows) {
@@ -458,6 +554,80 @@ mod tests {
             VideoEncoder::from_obs_id("obs_nvenc_hevc_tex"),
             VideoEncoder::NvencHevc
         );
+    }
+
+    #[test]
+    fn replay_buffer_segments_and_save() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("obsr-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = OutputConfig {
+            ffmpeg: "ffmpeg".into(),
+            target: Target::Segments {
+                dir: dir.clone(),
+                segment_secs: 1,
+                wrap: 5,
+            },
+            width: 160,
+            height: 120,
+            fps_num: 30,
+            fps_den: 1,
+            sample_rate: 48000,
+            channels: 2,
+            encoder: VideoEncoder::X264,
+            video_bitrate_kbps: 300,
+            audio_bitrate_kbps: 96,
+        };
+        let out = FfmpegOutput::start(&cfg).unwrap();
+        let y = vec![100u8; 160 * 120];
+        let uv = vec![128u8; 160 * 60];
+        let tone = vec![0.0f32; 2 * AUDIO_OUTPUT_FRAMES];
+        let o2 = out.clone();
+        let a = std::thread::spawn(move || {
+            for _ in 0..(47 * 4) {
+                o2.write_audio(&tone);
+            }
+        });
+        for _ in 0..(30 * 4) {
+            out.write_video(&[y.clone(), uv.clone()]);
+        }
+        a.join().unwrap();
+        out.stop();
+        let n = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .map(|x| x == "ts")
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(n >= 2, "segments: {n}");
+        let saved = dir.join("replay.mkv");
+        save_replay(std::path::Path::new("ffmpeg"), &dir, 1, 2, &saved).unwrap();
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&saved)
+            .output()
+            .unwrap();
+        let dur: f64 = String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0.0);
+        assert!(dur > 1.5 && dur < 4.5, "duration {dur}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// End-to-end with the real ffmpeg binary (x264), skipped if ffmpeg is missing.

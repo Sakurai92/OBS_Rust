@@ -1,19 +1,24 @@
 //! The running "obs" instance: graphics thread, audio thread and outputs.
 //! Port (by behaviour) of libobs/obs-video.c obs_graphics_thread,
-//! obs-audio.c audio thread wiring, and the frontend's output handling
-//! (frontend/utility/BasicOutputHandler.cpp, simplified).
+//! obs-audio.c audio thread wiring, obs-source-transition.c, and the
+//! frontend's output handling (frontend/utility/BasicOutputHandler.cpp).
 
+use crate::camera::Camera;
 use crate::capture::{self, CaptureTarget, WgcCapture};
 use crate::clock::{now_ns, sleep_until_ns};
-use crate::compositor::{Compositor, DrawItem, DrawSource};
+use crate::compositor::{Canvas, Compositor, DrawItem, DrawSource, TransitionKind};
 use crate::d3d::Device;
-use crate::ffmpeg_out::{find_ffmpeg, FfmpegOutput, OutputConfig, Target, VideoEncoder};
-use crate::wasapi::{Resampler, WasapiCapture};
-use obsr_core::audio::{mul_to_db, AudioMixer, SourceAudio};
+use crate::ffmpeg_out::{
+    find_ffmpeg, save_replay, FfmpegOutput, OutputConfig, Target, VideoEncoder,
+};
+use crate::sources::{ImageSource, TextSource, VideoInput};
+use crate::wasapi::{Resampler, WasapiCapture, WasapiRender};
+use obsr_core::audio::{AudioMixer, SourceAudio};
 use obsr_core::math::Affine2;
 use obsr_core::profile::Profile;
 use obsr_core::scene::{BlendType, Crop, ScaleFilter};
 use obsr_core::source::SourceKind;
+use obsr_core::video_filters::{is_video_filter, VideoFilter};
 use obsr_core::video_io::{VideoFormat, VideoOutput, VideoOutputInfo};
 use obsr_core::SceneCollection;
 use parking_lot::Mutex;
@@ -22,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 #[derive(Clone, Default)]
 pub struct PreviewFrame {
@@ -39,6 +45,7 @@ pub struct EngineStats {
     pub total_frames: u64,
     pub recording_since: Option<u64>,
     pub streaming_since: Option<u64>,
+    pub replay_since: Option<u64>,
     pub last_error: Option<String>,
     /// Bytes allocated by the core for frames/audio (for the memory display).
     pub core_bytes: usize,
@@ -48,6 +55,7 @@ pub struct EngineStats {
 pub enum OutputKind {
     Recording,
     Streaming,
+    ReplayBuffer,
 }
 
 struct ActiveOutput {
@@ -61,17 +69,26 @@ struct Transition {
     to: String,
     start: u64,
     duration: u64,
-    fade: bool,
+    kind: TransitionKind,
 }
+
+const REPLAY_SEGMENT_SECS: u32 = 2;
 
 pub struct Shared {
     pub collection: Mutex<SceneCollection>,
     pub profile: Mutex<Profile>,
+    /// Program output preview.
     pub preview: Mutex<PreviewFrame>,
+    /// Studio-mode preview (the scene being edited).
+    pub studio_preview: Mutex<PreviewFrame>,
+    pub studio_mode: AtomicBool,
     /// Per audio source: peak dB per channel.
     pub levels: Mutex<HashMap<String, Vec<f32>>>,
     pub stats: Mutex<EngineStats>,
     pub encoder: Mutex<VideoEncoder>,
+    /// Notifications for the UI (replay saved, errors...).
+    pub messages: Mutex<Vec<String>>,
+    pub monitoring_device: Mutex<String>,
     stop: AtomicBool,
     video: Mutex<Option<Arc<VideoOutput>>>,
     outputs: Mutex<HashMap<OutputKind, ActiveOutput>>,
@@ -84,6 +101,10 @@ pub struct Engine {
     threads: Vec<JoinHandle<()>>,
 }
 
+fn replay_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("obs-rust-replay-{}", std::process::id()))
+}
+
 impl Engine {
     pub fn start(collection: SceneCollection, profile: Profile) -> Self {
         let encoder = VideoEncoder::from_obs_id(&profile.stream_encoder);
@@ -91,9 +112,13 @@ impl Engine {
             collection: Mutex::new(collection),
             profile: Mutex::new(profile),
             preview: Mutex::new(PreviewFrame::default()),
+            studio_preview: Mutex::new(PreviewFrame::default()),
+            studio_mode: AtomicBool::new(false),
             levels: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             encoder: Mutex::new(encoder),
+            messages: Mutex::new(Vec::new()),
+            monitoring_device: Mutex::new("default".into()),
             stop: AtomicBool::new(false),
             video: Mutex::new(None),
             outputs: Mutex::new(HashMap::new()),
@@ -124,7 +149,7 @@ impl Engine {
         self.shared.outputs.lock().contains_key(&kind)
     }
 
-    /// Start recording or streaming.
+    /// Start recording, streaming or the replay buffer.
     pub fn start_output(&self, kind: OutputKind) -> Result<(), String> {
         if self.is_active(kind) {
             return Ok(());
@@ -138,11 +163,7 @@ impl Engine {
         let p = self.shared.profile.lock().clone();
         let (target, path) = match kind {
             OutputKind::Recording => {
-                let dir = if p.rec_path.is_empty() {
-                    default_video_dir()
-                } else {
-                    PathBuf::from(&p.rec_path)
-                };
+                let dir = rec_dir(&p);
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
                 let path = dir.join(format!(
@@ -168,6 +189,20 @@ impl Engine {
                     format!("{}/{}", p.stream_server.trim_end_matches('/'), p.stream_key)
                 };
                 (Target::Stream { url }, None)
+            }
+            OutputKind::ReplayBuffer => {
+                let dir = replay_dir();
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let wrap = p.replay_buffer_seconds.div_ceil(REPLAY_SEGMENT_SECS) + 3;
+                (
+                    Target::Segments {
+                        dir,
+                        segment_secs: REPLAY_SEGMENT_SECS,
+                        wrap,
+                    },
+                    None,
+                )
             }
         };
         let cfg = OutputConfig {
@@ -198,9 +233,11 @@ impl Engine {
             },
         );
         let mut st = self.shared.stats.lock();
+        let now = Some(now_ns());
         match kind {
-            OutputKind::Recording => st.recording_since = Some(now_ns()),
-            OutputKind::Streaming => st.streaming_since = Some(now_ns()),
+            OutputKind::Recording => st.recording_since = now,
+            OutputKind::Streaming => st.streaming_since = now,
+            OutputKind::ReplayBuffer => st.replay_since = now,
         }
         Ok(())
     }
@@ -210,6 +247,34 @@ impl Engine {
         stop_output(&self.shared, kind)
     }
 
+    /// Save the replay buffer (like OBS' "Save Replay" hotkey). Runs in the background.
+    pub fn save_replay(&self) -> Result<(), String> {
+        if !self.is_active(OutputKind::ReplayBuffer) {
+            return Err("リプレイバッファが開始されていません".into());
+        }
+        let p = self.shared.profile.lock().clone();
+        let dir = rec_dir(&p);
+        let _ = std::fs::create_dir_all(&dir);
+        let ext = OutputConfig::file_extension(&p.rec_format);
+        let ext = if ext == "flv" { "mkv" } else { ext };
+        let out = dir.join(format!("Replay {}.{}", local_timestamp(), ext));
+        let sh = self.shared.clone();
+        std::thread::spawn(move || {
+            let msg = match save_replay(
+                &find_ffmpeg(),
+                &replay_dir(),
+                REPLAY_SEGMENT_SECS,
+                p.replay_buffer_seconds,
+                &out,
+            ) {
+                Ok(()) => format!("リプレイを保存しました: {}", out.display()),
+                Err(e) => format!("リプレイの保存に失敗: {e}"),
+            };
+            sh.messages.lock().push(msg);
+        });
+        Ok(())
+    }
+
     /// Scene switch with the current transition (port of TransitionToScene).
     pub fn transition_to(&self, scene: &str) {
         let mut c = self.shared.collection.lock();
@@ -217,27 +282,51 @@ impl Engine {
             return;
         }
         let from = std::mem::replace(&mut c.current_program_scene, scene.to_string());
-        let fade = c.current_transition != "Cut" && c.transition_duration_ms > 0;
+        let tr = c
+            .transitions
+            .iter()
+            .find(|t| t.name == c.current_transition)
+            .cloned();
+        let kind = match &tr {
+            Some(t) => TransitionKind::from_obs(&t.id, &t.settings),
+            // collections without a transitions list: "Fade" is fade, "Cut" is cut
+            None => (c.current_transition != "Cut").then_some(TransitionKind::Fade),
+        };
         let dur = c.transition_duration_ms as u64 * 1_000_000;
         drop(c);
-        *self.shared.transition.lock() = Some(Transition {
+        *self.shared.transition.lock() = kind.filter(|_| dur > 0).map(|kind| Transition {
             from,
             to: scene.to_string(),
             start: now_ns(),
             duration: dur,
-            fade,
+            kind,
         });
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        stop_output(&self.shared, OutputKind::Recording);
-        stop_output(&self.shared, OutputKind::Streaming);
+        for k in [
+            OutputKind::Recording,
+            OutputKind::Streaming,
+            OutputKind::ReplayBuffer,
+        ] {
+            stop_output(&self.shared, k);
+        }
         self.shared.stop.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+fn rec_dir(p: &Profile) -> PathBuf {
+    if p.rec_path.is_empty() {
+        std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Videos"))
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        PathBuf::from(&p.rec_path)
     }
 }
 
@@ -246,29 +335,26 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     if let Some(v) = shared.video.lock().as_ref() {
         v.disconnect(o.video_input);
     }
-    {
-        let outs = shared.outputs.lock();
-        if outs.is_empty() {
-            if let Some(m) = shared.mixer.lock().as_mut() {
-                m.set_track_active(0, false);
-            }
+    if shared.outputs.lock().is_empty() {
+        if let Some(m) = shared.mixer.lock().as_mut() {
+            m.set_track_active(0, false);
         }
     }
     let mut st = shared.stats.lock();
     match kind {
         OutputKind::Recording => st.recording_since = None,
         OutputKind::Streaming => st.streaming_since = None,
+        OutputKind::ReplayBuffer => st.replay_since = None,
     }
     drop(st);
     let out = o.out;
-    std::thread::spawn(move || out.stop());
+    std::thread::spawn(move || {
+        out.stop();
+        if kind == OutputKind::ReplayBuffer {
+            let _ = std::fs::remove_dir_all(replay_dir());
+        }
+    });
     o.path
-}
-
-fn default_video_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Videos"))
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// OBS default filename format "%CCYY-%MM-%DD %hh-%mm-%ss".
@@ -293,20 +379,24 @@ struct Flat {
     blend: BlendType,
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
+    filters: Vec<VideoFilter>,
 }
 
-/// Color from OBS' 0xAABBGGRR integer.
-fn obs_color(v: i64) -> [f32; 4] {
-    let v = v as u32;
-    [
-        (v & 0xff) as f32 / 255.0,
-        ((v >> 8) & 0xff) as f32 / 255.0,
-        ((v >> 16) & 0xff) as f32 / 255.0,
-        ((v >> 24) & 0xff) as f32 / 255.0,
-    ]
+/// Raw input sizes after the video filter chain (filters can change size).
+fn filtered_size(filters: &[VideoFilter], w: u32, h: u32) -> (u32, u32) {
+    filters.iter().fold((w, h), |(w, h), f| f.output_size(w, h))
+}
+
+fn video_filters(src: &obsr_core::Source) -> Vec<VideoFilter> {
+    src.filters
+        .iter()
+        .filter(|f| f.enabled && is_video_filter(&f.id))
+        .filter_map(|f| VideoFilter::from_obs(&f.id, &f.settings))
+        .collect()
 }
 
 /// Update transforms and flatten a scene, recursing into nested scenes.
+#[allow(clippy::too_many_arguments)]
 fn flatten(
     c: &mut SceneCollection,
     scene: &str,
@@ -332,13 +422,17 @@ fn flatten(
         let Some(src) = c.source(&src_name).cloned() else {
             continue;
         };
+        let filters = video_filters(&src);
         let (w, h) = match src.kind {
             SourceKind::Scene | SourceKind::Group => canvas,
             _ if src.id.starts_with("color_source") => (
                 src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
                 src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
             ),
-            _ => sizes.get(&src_name).copied().unwrap_or((0, 0)),
+            _ => sizes
+                .get(&src_name)
+                .map(|&(w, h)| filtered_size(&filters, w, h))
+                .unwrap_or((0, 0)),
         };
         let it = &mut c.scenes[sc].items[idx];
         if it.needs_update(w, h) || it.box_scale == obsr_core::Vec2::ZERO {
@@ -370,7 +464,13 @@ fn flatten(
                     } else {
                         0xFFD1D1D1u32 as i64
                     };
-                    (obs_color(src.setting_i64("color").unwrap_or(def)), w, h)
+                    (
+                        obsr_core::video_filters::rgba_from_obs(
+                            src.setting_i64("color").unwrap_or(def) as u32,
+                        ),
+                        w,
+                        h,
+                    )
                 });
                 out.push(Flat {
                     settings_key: serde_json::to_string(&src.settings).unwrap_or_default(),
@@ -382,10 +482,101 @@ fn flatten(
                     blend,
                     opacity,
                     color,
+                    filters,
                 });
             }
         }
     }
+}
+
+/// Inputs that produce textures, by OBS source id.
+fn create_input(
+    dev: &Device,
+    id: &str,
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Box<dyn VideoInput>> {
+    match id {
+        "monitor_capture" | "window_capture" | "game_capture" => {
+            let cursor = settings
+                .get("capture_cursor")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+                && settings
+                    .get("cursor")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+            let target = if id == "monitor_capture" {
+                capture::resolve_monitor(settings).map(|m| CaptureTarget::Monitor(m.handle))
+            } else {
+                // game_capture uses the window capture path until the hook is ported
+                settings
+                    .get("window")
+                    .and_then(|v| v.as_str())
+                    .and_then(capture::find_window)
+                    .map(|w| CaptureTarget::Window(w.hwnd))
+            };
+            match WgcCapture::start(dev, target?, cursor) {
+                Ok(c) => Some(Box::new(c)),
+                Err(e) => {
+                    log::warn!("capture: {e}");
+                    None
+                }
+            }
+        }
+        "image_source" => Some(Box::new(ImageSource::new(dev, settings))),
+        id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2_source") => {
+            Some(Box::new(TextSource::new(dev, settings)))
+        }
+        "dshow_input" => Some(Box::new(Camera::start(dev, settings))),
+        _ => None,
+    }
+}
+
+fn is_input_id(id: &str) -> bool {
+    matches!(
+        id,
+        "monitor_capture" | "window_capture" | "game_capture" | "image_source" | "dshow_input"
+    ) || id.starts_with("text_gdiplus")
+        || id.starts_with("text_ft2_source")
+}
+
+type Frame = (ID3D11Texture2D, u32, u32, bool);
+
+fn draw_list<'a>(flat: &'a [Flat], frames: &'a HashMap<String, Frame>) -> Vec<DrawItem<'a>> {
+    flat.iter()
+        .filter(|f| f.opacity > 0.0)
+        .filter_map(|f| {
+            let (source, premultiplied) = if let Some((rgba, w, h)) = f.color {
+                (
+                    DrawSource::Color {
+                        rgba,
+                        width: w,
+                        height: h,
+                    },
+                    false,
+                )
+            } else {
+                let (t, w, h, pm) = frames.get(&f.source)?;
+                (
+                    DrawSource::Texture {
+                        texture: t,
+                        width: *w,
+                        height: *h,
+                    },
+                    *pm,
+                )
+            };
+            Some(DrawItem {
+                source,
+                transform: f.transform,
+                crop: f.crop,
+                filter: f.filter,
+                blend: f.blend,
+                opacity: f.opacity,
+                premultiplied,
+            })
+        })
+        .collect()
 }
 
 fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
@@ -406,7 +597,8 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     }));
     *shared.video.lock() = Some(video.clone());
     let interval = video.info().frame_time_ns();
-    let mut captures: HashMap<String, (String, Option<WgcCapture>)> = HashMap::new();
+    let mut inputs: HashMap<String, (String, Option<Box<dyn VideoInput>>)> = HashMap::new();
+    let start_time = now_ns();
     let mut next = now_ns();
     let mut frame_count = 0u64;
     let mut fps_t0 = now_ns();
@@ -425,37 +617,35 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             count += 1;
         }
         let t0 = now_ns();
+        let time_s = (t0 - start_time) as f32 / 1e9;
+        let studio = shared.studio_mode.load(Ordering::Relaxed);
+
+        // ---- current raw frames of all inputs
+        let mut raw: HashMap<String, Frame> = HashMap::new();
+        for (name, (_, inp)) in inputs.iter_mut() {
+            if let Some(f) = inp.as_mut().and_then(|i| i.frame()) {
+                raw.insert(name.clone(), f);
+            }
+        }
+        let sizes: HashMap<String, (u32, u32)> =
+            raw.iter().map(|(k, f)| (k.clone(), (f.1, f.2))).collect();
 
         // ---- snapshot scene(s) to draw
-        let sizes: HashMap<String, (u32, u32)> = captures
-            .iter()
-            .filter_map(|(k, (_, c))| {
-                c.as_ref()
-                    .and_then(|c| c.frame())
-                    .map(|(_, w, h)| (k.clone(), (w, h)))
-            })
-            .collect();
-        let mut flat = Vec::new();
+        let (mut prog, mut a, mut b, mut studio_flat) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut trans: Option<(TransitionKind, f32)> = None;
         {
             let mut c = shared.collection.lock();
             let program = c.current_program_scene.clone();
             let mut tr = shared.transition.lock();
             if let Some(t) = tr.as_ref() {
-                let p = ((now_ns() - t.start) as f64 / t.duration.max(1) as f64).min(1.0) as f32;
-                if !t.fade || p >= 1.0 {
+                let progress =
+                    ((now_ns() - t.start) as f64 / t.duration.max(1) as f64).min(1.0) as f32;
+                if progress >= 1.0 {
                     *tr = None;
-                    flatten(
-                        &mut c,
-                        &program,
-                        Affine2::IDENTITY,
-                        1.0,
-                        &sizes,
-                        canvas,
-                        0,
-                        &mut flat,
-                    );
                 } else {
                     let (from, to) = (t.from.clone(), t.to.clone());
+                    trans = Some((t.kind.clone(), progress));
                     flatten(
                         &mut c,
                         &from,
@@ -464,20 +654,21 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         &sizes,
                         canvas,
                         0,
-                        &mut flat,
+                        &mut a,
                     );
                     flatten(
                         &mut c,
                         &to,
                         Affine2::IDENTITY,
-                        p,
+                        1.0,
                         &sizes,
                         canvas,
                         0,
-                        &mut flat,
+                        &mut b,
                     );
                 }
-            } else {
+            }
+            if trans.is_none() {
                 flatten(
                     &mut c,
                     &program,
@@ -486,13 +677,11 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     &sizes,
                     canvas,
                     0,
-                    &mut flat,
+                    &mut prog,
                 );
             }
-            // also keep captures alive for the studio-mode preview scene
-            if c.current_scene != program {
+            if studio {
                 let ps = c.current_scene.clone();
-                let mut tmp = Vec::new();
                 flatten(
                     &mut c,
                     &ps,
@@ -501,113 +690,75 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     &sizes,
                     canvas,
                     0,
-                    &mut tmp,
+                    &mut studio_flat,
                 );
-                for f in tmp {
-                    if !flat.iter().any(|x| x.source == f.source) {
-                        let mut f = f;
-                        f.opacity = 0.0;
-                        flat.push(f);
-                    }
+            }
+        }
+
+        // ---- sync inputs (create/destroy as sources appear/disappear)
+        {
+            let all = prog.iter().chain(&a).chain(&b).chain(&studio_flat);
+            let wanted: HashMap<&str, &Flat> = all
+                .filter(|f| is_input_id(&f.source_id))
+                .map(|f| (f.source.as_str(), f))
+                .collect();
+            inputs.retain(|k, _| wanted.contains_key(k.as_str()));
+            for (name, f) in &wanted {
+                if inputs
+                    .get(*name)
+                    .map(|(key, _)| key != &f.settings_key)
+                    .unwrap_or(true)
+                {
+                    let settings: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&f.settings_key).unwrap_or_default();
+                    inputs.insert(
+                        name.to_string(),
+                        (
+                            f.settings_key.clone(),
+                            create_input(&dev, &f.source_id, &settings),
+                        ),
+                    );
                 }
             }
         }
 
-        // ---- sync capture instances (create/destroy as sources appear/disappear)
-        let wanted: HashMap<&str, &Flat> = flat
-            .iter()
-            .filter(|f| {
-                f.source_id == "monitor_capture"
-                    || f.source_id == "window_capture"
-                    || f.source_id == "game_capture"
-            })
-            .map(|f| (f.source.as_str(), f))
-            .collect();
-        captures.retain(|k, _| wanted.contains_key(k.as_str()));
-        for (name, f) in &wanted {
-            let needs = captures
-                .get(*name)
-                .map(|(key, _)| key != &f.settings_key)
-                .unwrap_or(true);
-            if needs {
-                let settings: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_str(&f.settings_key).unwrap_or_default();
-                let cursor = settings
-                    .get("capture_cursor")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
-                    && settings
-                        .get("cursor")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                let target = if f.source_id == "monitor_capture" {
-                    capture::resolve_monitor(&settings).map(|m| CaptureTarget::Monitor(m.handle))
-                } else {
-                    // game_capture falls back to window capture of its window until the hook is ported
-                    settings
-                        .get("window")
-                        .and_then(|v| v.as_str())
-                        .and_then(capture::find_window)
-                        .map(|w| CaptureTarget::Window(w.hwnd))
-                };
-                let cap = target.and_then(|t| match WgcCapture::start(&dev, t, cursor) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        log::warn!("capture {name}: {e}");
-                        None
-                    }
-                });
-                captures.insert(name.to_string(), (f.settings_key.clone(), cap));
+        // ---- video filters (once per source per frame)
+        let mut frames: HashMap<String, Frame> = HashMap::new();
+        for f in prog.iter().chain(&a).chain(&b).chain(&studio_flat) {
+            if frames.contains_key(&f.source) {
+                continue;
+            }
+            let Some((t, w, h, pm)) = raw.get(&f.source) else {
+                continue;
+            };
+            if f.filters.is_empty() {
+                frames.insert(f.source.clone(), (t.clone(), *w, *h, *pm));
+            } else {
+                let (ft, fw, fh) = comp.apply_filters(&f.source, t, *w, *h, &f.filters, time_s)?;
+                frames.insert(f.source.clone(), (ft, fw, fh, *pm));
             }
         }
 
-        // ---- draw
-        let frames: HashMap<
-            &str,
-            (
-                windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-                u32,
-                u32,
-            ),
-        > = captures
-            .iter()
-            .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
-            .collect();
-        let items: Vec<DrawItem> = flat
-            .iter()
-            .filter(|f| f.opacity > 0.0)
-            .filter_map(|f| {
-                let source = if let Some((rgba, w, h)) = f.color {
-                    DrawSource::Color {
-                        rgba,
-                        width: w,
-                        height: h,
-                    }
-                } else {
-                    let (t, w, h) = frames.get(f.source.as_str())?;
-                    DrawSource::Texture {
-                        texture: t,
-                        width: *w,
-                        height: *h,
-                    }
-                };
-                Some(DrawItem {
-                    source,
-                    transform: f.transform,
-                    crop: f.crop,
-                    filter: f.filter,
-                    blend: f.blend,
-                    opacity: f.opacity,
-                })
-            })
-            .collect();
-        comp.render_scene(&items)?;
-        drop(items);
-        let live: Vec<_> = frames.values().map(|(t, _, _)| t.clone()).collect();
+        // ---- draw program (with transition) and studio preview
+        if let Some((kind, t)) = &trans {
+            comp.render_scene(Canvas::TransA, &draw_list(&a, &frames))?;
+            comp.render_scene(Canvas::TransB, &draw_list(&b, &frames))?;
+            comp.transition(kind, *t)?;
+        } else {
+            comp.render_scene(Canvas::Program, &draw_list(&prog, &frames))?;
+            comp.release_transition();
+        }
+        if studio {
+            comp.render_scene(Canvas::Studio, &draw_list(&studio_flat, &frames))?;
+        } else {
+            comp.release_studio();
+        }
+        let live: Vec<ID3D11Texture2D> = raw.values().map(|f| f.0.clone()).collect();
+        drop(frames);
         comp.trim_cache(&live);
         comp.convert_output();
-        let raw = video.raw_active();
-        comp.download(raw, |y, uv| {
+        let rawactive = video.raw_active();
+        comp.download(rawactive, |y, uv| {
             if let Some(l) = video.lock_frame(count, frame_ts) {
                 {
                     let mut f = l.frame();
@@ -618,17 +769,26 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             }
         })?;
 
-        // ---- preview (<= 30 fps)
+        // ---- previews (<= 30 fps)
         if now_ns() - last_preview >= 33_000_000 {
             last_preview = now_ns();
-            let (w, h, rgba) = comp.preview(960)?;
             preview_serial += 1;
+            let (w, h, rgba) = comp.preview(Canvas::Program, 960)?;
             *shared.preview.lock() = PreviewFrame {
                 width: w,
                 height: h,
                 rgba,
                 serial: preview_serial,
             };
+            if studio {
+                let (w, h, rgba) = comp.preview(Canvas::Studio, 960)?;
+                *shared.studio_preview.lock() = PreviewFrame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    serial: preview_serial,
+                };
+            }
         }
 
         // ---- stats
@@ -664,6 +824,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             shared.stats.lock().last_error = Some(match k {
                 OutputKind::Recording => "録画が停止しました（ffmpegが終了）".into(),
                 OutputKind::Streaming => "配信が切断されました（ffmpegが終了）".into(),
+                OutputKind::ReplayBuffer => "リプレイバッファが停止しました（ffmpegが終了）".into(),
             });
         }
     }
@@ -674,7 +835,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
 // ------------------------------------------------------------------ audio
 
 /// Audio sources that should be captured now: global devices always, scene
-/// sources when they are in the program scene (OBS: "active" sources).
+/// sources when they are in the program scene.
 fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
     let mut out: Vec<obsr_core::Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
     fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<obsr_core::Source>) {
@@ -711,6 +872,7 @@ fn audio_thread(shared: &Arc<Shared>) {
     let tick = shared.mixer.lock().as_ref().unwrap().tick_duration_ns();
     let mut tick_end = now_ns().saturating_sub(LATENCY_NS) + tick;
     let mut caps: HashMap<String, (String, WasapiCapture)> = HashMap::new();
+    let mut monitor: Option<(String, WasapiRender)> = None;
     let mut sync_counter = 0u32;
     let rate = p.sample_rate;
 
@@ -718,7 +880,7 @@ fn audio_thread(shared: &Arc<Shared>) {
         sleep_until_ns(tick_end + LATENCY_NS);
         tick_end += tick;
 
-        // every ~100 ms: sync capture set and per-source volume/mute/mixers
+        // every ~100 ms: sync capture set and per-source settings
         sync_counter += 1;
         if sync_counter % 5 == 1 {
             let wanted = active_audio_sources(&shared.collection.lock());
@@ -768,10 +930,18 @@ fn audio_thread(shared: &Arc<Shared>) {
                 a.mixers = s.mixers;
                 a.balance = s.balance;
                 a.sync_offset = s.sync;
+                a.monitoring = s.monitoring_type.clamp(0, 2) as u8;
+                let list: Vec<(String, bool, serde_json::Map<String, serde_json::Value>)> = s
+                    .filters
+                    .iter()
+                    .filter(|f| obsr_core::audio_filters::is_audio_filter(&f.id))
+                    .map(|f| (f.id.clone(), f.enabled, f.settings.clone()))
+                    .collect();
+                a.filters.sync(&list, rate, p.channels);
             }
         }
 
-        // mix one tick and feed outputs
+        // mix one tick and feed outputs / monitoring
         let mut levels = HashMap::new();
         {
             let mut mguard = shared.mixer.lock();
@@ -782,11 +952,24 @@ fn audio_thread(shared: &Arc<Shared>) {
                 .values()
                 .map(|o| o.out.clone())
                 .collect();
+            let channels = m.channels;
             let mix = m.tick();
             if let Some(track) = mix.tracks[0] {
                 for o in &outs {
                     o.write_audio(track);
                 }
+            }
+            match mix.monitor {
+                Some(mon) => {
+                    let dev = shared.monitoring_device.lock().clone();
+                    if monitor.as_ref().map(|(d, _)| d != &dev).unwrap_or(true) {
+                        monitor = Some((dev.clone(), WasapiRender::start(dev)));
+                    }
+                    if let Some((_, r)) = &monitor {
+                        r.push(mon, channels, rate);
+                    }
+                }
+                None => monitor = None, // MEMORY: close the device when nothing is monitored
             }
             for s in &m.sources {
                 levels.insert(s.name.clone(), s.levels.peak_db.clone());
@@ -794,7 +977,6 @@ fn audio_thread(shared: &Arc<Shared>) {
         }
         *shared.levels.lock() = levels;
     }
-    let _ = mul_to_db(1.0);
 }
 
 /// Working set of this process in bytes (what Task Manager shows as memory).

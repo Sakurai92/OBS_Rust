@@ -184,6 +184,10 @@ pub struct SourceAudio {
     out_valid: bool,
     out_start: usize,
     pub levels: Levels,
+    /// Audio filters, applied when samples are pushed (like libobs' filter_async_audio).
+    pub filters: crate::audio_filters::FilterChain,
+    /// OBS monitoring_type: 0 = off, 1 = monitor only, 2 = monitor and output.
+    pub monitoring: u8,
 }
 
 /// Max samples kept per channel before dropping old audio (1 s @ 48k), mirrors MAX_BUF_SIZE intent.
@@ -206,12 +210,25 @@ impl SourceAudio {
             out_valid: false,
             out_start: 0,
             levels: Levels::default(),
+            filters: Default::default(),
+            monitoring: 0,
         }
     }
 
     /// Push planar samples captured at `ts` (ns). Port of source_output_audio_data
     /// simplified: gaps are filled with silence, overlaps are trimmed.
     pub fn push(&mut self, sample_rate: u32, ts: u64, planes: &[&[f32]]) {
+        if self.filters.is_empty() {
+            return self.push_raw(sample_rate, ts, planes);
+        }
+        let mut chain = std::mem::take(&mut self.filters);
+        let out = chain.run(planes);
+        let refs: Vec<&[f32]> = out.iter().map(|p| p.as_slice()).collect();
+        self.push_raw(sample_rate, ts, &refs);
+        self.filters = chain;
+    }
+
+    fn push_raw(&mut self, sample_rate: u32, ts: u64, planes: &[&[f32]]) {
         let ts = (ts as i64 + self.sync_offset).max(0) as u64;
         let frames = planes.first().map(|p| p.len()).unwrap_or(0);
         if frames == 0 {
@@ -338,6 +355,8 @@ fn balance_gains(bal: f32) -> (f32, f32) {
 pub struct MixOutput<'a> {
     pub timestamp: u64,
     pub tracks: [Option<&'a [f32]>; MAX_AUDIO_MIXES],
+    /// Mix of monitored sources (for the monitoring device), if any.
+    pub monitor: Option<&'a [f32]>,
 }
 
 /// Tick-based mixer (port of audio_callback in obs-audio.c, without the
@@ -349,6 +368,7 @@ pub struct AudioMixer {
     /// Bit mask of tracks that have consumers. Only these get buffers.
     active_tracks: u32,
     mixes: [Vec<f32>; MAX_AUDIO_MIXES],
+    monitor: Vec<f32>,
     next_ts: u64,
 }
 
@@ -360,6 +380,7 @@ impl AudioMixer {
             sources: Vec::new(),
             active_tracks: 0,
             mixes: Default::default(),
+            monitor: Vec::new(),
             next_ts: 0,
         }
     }
@@ -403,32 +424,51 @@ impl AudioMixer {
             }
         }
 
+        let monitoring = self.sources.iter().any(|s| s.monitoring > 0);
+        if monitoring {
+            if self.monitor.len() != size {
+                self.monitor = vec![0.0; size];
+            } else {
+                self.monitor.fill(0.0);
+            }
+        } else {
+            self.monitor = Vec::new(); // MEMORY: no buffer without monitored sources
+        }
+        let channels = self.channels;
+        let add = |dst: &mut [f32], src: &SourceAudio| {
+            for ch in 0..channels {
+                // mono sources are upmixed to every output channel
+                let sch = if src.channels == 1 {
+                    0
+                } else if ch < src.channels {
+                    ch
+                } else {
+                    continue;
+                };
+                let a = &src.output[sch * AUDIO_OUTPUT_FRAMES..(sch + 1) * AUDIO_OUTPUT_FRAMES];
+                let m = &mut dst[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
+                for (o, s) in m[src.out_start..].iter_mut().zip(&a[src.out_start..]) {
+                    *o += *s;
+                }
+            }
+        };
         for src in &mut self.sources {
             src.render(self.sample_rate, start, end);
             if !src.out_valid {
                 continue;
+            }
+            if src.monitoring > 0 {
+                add(&mut self.monitor, src);
+            }
+            if src.monitoring == 1 {
+                continue; // monitor only: not in the output tracks
             }
             for t in 0..MAX_AUDIO_MIXES {
                 let bit = 1 << t;
                 if self.active_tracks & bit == 0 || src.mixers & bit == 0 {
                     continue;
                 }
-                let mix = &mut self.mixes[t];
-                for ch in 0..self.channels {
-                    // mono sources are upmixed to every output channel
-                    let sch = if src.channels == 1 {
-                        0
-                    } else if ch < src.channels {
-                        ch
-                    } else {
-                        continue;
-                    };
-                    let a = &src.output[sch * AUDIO_OUTPUT_FRAMES..(sch + 1) * AUDIO_OUTPUT_FRAMES];
-                    let m = &mut mix[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
-                    for (o, s) in m[src.out_start..].iter_mut().zip(&a[src.out_start..]) {
-                        *o += *s;
-                    }
-                }
+                add(&mut self.mixes[t], src);
             }
         }
 
@@ -446,9 +486,11 @@ impl AudioMixer {
                 tracks[t] = Some(m.as_slice());
             }
         }
+        let monitor = (!self.monitor.is_empty()).then_some(self.monitor.as_slice());
         MixOutput {
             timestamp: start,
             tracks,
+            monitor,
         }
     }
 
@@ -559,6 +601,19 @@ mod tests {
         assert!((t0[AUDIO_OUTPUT_FRAMES] - 0.375).abs() < 1e-6); // mono upmixed to R
         assert!((t1[0] - 0.125).abs() < 1e-6); // mic not on track 2
         assert!(out.tracks[2].is_none());
+    }
+
+    #[test]
+    fn monitor_only_is_not_in_tracks() {
+        let mut m = AudioMixer::new(48_000, 1);
+        m.set_track_active(0, true);
+        let mut a = SourceAudio::new("a", 1);
+        a.monitoring = 1;
+        a.push(48_000, 0, &[&vec![0.5f32; 2048]]);
+        m.sources.push(a);
+        let out = m.tick();
+        assert_eq!(out.tracks[0].unwrap()[10], 0.0);
+        assert_eq!(out.monitor.unwrap()[10], 0.5);
     }
 
     #[test]
