@@ -995,3 +995,98 @@ pub fn process_memory_bytes() -> u64 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use obsr_core::Source;
+
+    /// Whole-engine smoke test: graphics + audio threads with a colour, text and
+    /// filtered source, a transition, studio mode and a recording through ffmpeg.
+    #[test]
+    fn engine_runs_scene_and_records() {
+        if crate::d3d::Device::new().is_err() && std::env::var_os("OBSR_REQUIRE_D3D").is_none() {
+            return;
+        }
+        let mut c = SceneCollection::new_default("test");
+        let mut color = Source::new("color_source_v3", "bg");
+        color
+            .settings
+            .insert("color".into(), (0xFF3060C0u32 as i64).into());
+        color.settings.insert("width".into(), 320.into());
+        color.settings.insert("height".into(), 180.into());
+        let mut text = Source::new("text_gdiplus_v3", "label");
+        text.settings.insert("text".into(), "テスト".into());
+        text.settings.insert(
+            "font".into(),
+            serde_json::json!({"face": "Arial", "size": 48, "flags": 1}),
+        );
+        text.filters.push(obsr_core::source::Filter {
+            id: "color_filter_v2".into(),
+            name: "cc".into(),
+            enabled: true,
+            settings: serde_json::json!({"saturation": -1.0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        });
+        c.sources.push(color);
+        c.sources.push(text);
+        c.scene_mut("Scene").unwrap().add("bg");
+        c.scene_mut("Scene").unwrap().add("label");
+        c.add_scene("Two");
+        c.scene_mut("Two").unwrap().add("bg");
+        let p = Profile {
+            base_width: 320,
+            base_height: 180,
+            output_width: 320,
+            output_height: 180,
+            fps_num: 30,
+            rec_path: std::env::temp_dir()
+                .join(format!("obsr-eng-{}", std::process::id()))
+                .display()
+                .to_string(),
+            stream_encoder: "x264".into(),
+            ..Default::default()
+        };
+        let rec_dir = PathBuf::from(&p.rec_path);
+        let engine = Engine::start(c, p);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(
+            engine.shared.stats.lock().last_error.is_none(),
+            "{:?}",
+            engine.shared.stats.lock().last_error
+        );
+        let pf = engine.shared.preview.lock().clone();
+        assert!(
+            pf.serial > 0 && pf.width == 320,
+            "preview {} {}",
+            pf.serial,
+            pf.width
+        );
+        // colour source is drawn at (0,0)
+        let px = &pf.rgba[(10 * 320 + 300) * 4..(10 * 320 + 300) * 4 + 4];
+        assert!(px[2] > 150 && px[0] < 80, "bg pixel {px:?}");
+        // studio mode + transition
+        engine.shared.studio_mode.store(true, Ordering::Relaxed);
+        engine.transition_to("Two");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(engine.shared.studio_preview.lock().serial > 0);
+        let has_ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok();
+        if has_ffmpeg {
+            engine
+                .start_output(OutputKind::Recording)
+                .expect("recording starts");
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let path = engine.stop_output(OutputKind::Recording).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            assert!(len > 1000, "recording size {len}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(rec_dir);
+    }
+}
