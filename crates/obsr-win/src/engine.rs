@@ -515,7 +515,11 @@ fn create_input(
                     .and_then(capture::find_window)
                     .map(|w| CaptureTarget::Window(w.hwnd))
             };
-            match WgcCapture::start(dev, target?, cursor) {
+            let Some(target) = target else {
+                log::warn!("capture: no monitor/window matches the settings of {id}");
+                return None;
+            };
+            match WgcCapture::start(dev, target, cursor) {
                 Ok(c) => Some(Box::new(c)),
                 Err(e) => {
                     log::warn!("capture: {e}");

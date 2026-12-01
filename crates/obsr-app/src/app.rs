@@ -279,7 +279,10 @@ impl App {
     fn toggle_output(&mut self, kind: OutputKind) {
         if self.engine.is_active(kind) {
             if let Some(p) = self.engine.stop_output(kind) {
-                self.msg(format!("録画を保存しました: {}", p.display()));
+                self.msg(format!(
+                    "録画を停止しました（数秒で保存が完了します）: {}",
+                    p.display()
+                ));
                 self.last_rec_path = Some(p);
             }
         } else if let Err(e) = self.engine.start_output(kind) {

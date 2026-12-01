@@ -260,9 +260,13 @@ impl WgcCapture {
                     .CopySubresourceRegion(dst, 0, 0, 0, 0, &src, 0, Some(&bx))
             };
             l.serial += 1;
+            if l.serial == 1 {
+                log::info!("capture: first frame {w}x{h}");
+            }
             Ok(())
         }))?;
         session.StartCapture()?;
+        log::info!("capture: started ({}x{})", size.Width, size.Height);
         Ok(Self {
             _item: item,
             pool,
