@@ -14,15 +14,15 @@
 | media-io/audio-io.c, obs-audio.c | `obsr-core/audio.rs` | 🟡 | ミックス・トラック・遅延開始は移植。適応バッファリングは簡略化 |
 | obs-audio-controls.c（フェーダー曲線・dB） | `obsr-core/audio.rs` | ✅ | 3次 / IEC / 対数 |
 | obs-source.c（音量・ミュート・バランス・同期オフセット・トラック） | `obsr-core/audio.rs` | ✅ | **省メモリ**: ソースごとの出力バッファを1本化（192KB→8KB） |
-| obs-source.c（モニタリング） | — | ⬜ | |
+| obs-source.c（モニタリング） | `obsr-core/audio.rs`, `obsr-win/wasapi.rs` | ✅ | モニターのみ／モニターと出力。**省メモリ**: 監視対象が無い時はデバイスを閉じる |
 | obs-source.c（プッシュ・トゥ・トーク/ミュート） | — | ⬜ | |
 | obs-source-deinterlace.c | — | ⬜ | |
-| obs-source-transition.c | `engine.rs` | 🟡 | フェード/カットのみ |
+| obs-source-transition.c | `engine.rs`, `compositor.rs` | ✅ | **省メモリ**: 遷移用キャンバス2枚は遷移中だけ確保 |
 | obs-video.c（描画ループ・NV12変換・ダウンロード） | `obsr-win/compositor.rs`, `engine.rs` | ✅ | **省メモリ**: ステージング面は録画/配信中のみ |
 | obs-video-gpu-encode.c（テクスチャエンコード） | — | ⬜ | フェーズ2でNVENC直結にする |
 | obs-data.c / シーンコレクションJSON | `obsr-core/collection.rs` | ✅ | OBSのJSONをそのまま読み書き。未知のキーも保持 |
 | util/config-file.c（basic.ini） | `obsr-core/profile.rs` | 🟡 | 出力/映像/音声の主要キー |
-| obs-hotkey.c | — | ⬜ | |
+| obs-hotkey.c | `obsr-win/hotkeys.rs` | 🟡 | グローバルホットキー（録画/配信/リプレイ/保存/トランジション/シーン切替）。ソースごとのミュート等は未対応 |
 | obs-output.c / obs-encoder.c | `obsr-win/ffmpeg_out.rs` | 🟡 | フェーズ1はffmpeg.exe経由 |
 | obs-output-delay.c（配信遅延） | — | ⬜ | |
 | obs-canvas.c / obs-view.c（複数キャンバス） | — | ⬜ | |
@@ -40,16 +40,17 @@
 | win-capture: 画面キャプチャ（DXGI複製） | ⬜ | |
 | win-capture: ウィンドウキャプチャ（WGC） | ✅ | `title:class:exe` 形式で互換 |
 | win-capture: ウィンドウキャプチャ（BitBlt） | ⬜ | |
-| win-capture: ゲームキャプチャ（フック） | 🟡 | いまはウィンドウキャプチャで代替 |
+| win-capture: ゲームキャプチャ（フック） | 🟡 | いまはウィンドウキャプチャ（WGC）で代替 |
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ⬜ | |
-| win-dshow: 映像キャプチャデバイス（キャプボ/カメラ） | ⬜ | 次の優先候補 |
+| win-dshow: 映像キャプチャデバイス（キャプボ/カメラ） | 🟡 | Media Foundation で実装（映像のみ。音声は音声入力キャプチャで） |
 | win-asio | ⬜ | |
-| image-source: 画像 / 画像スライドショー / 色ソース | 🟡 | 色ソースのみ |
-| obs-text（GDI+テキスト） / text-freetype2 | ⬜ | |
+| image-source: 画像 / 色ソース | ✅ | 画像は静止画（GIFは1枚目） |
+| image-source: 画像スライドショー | ⬜ | |
+| obs-text（GDI+テキスト） / text-freetype2 | ✅ | DirectWrite で描画（同じ設定キー）。輪郭は近似 |
 | obs-ffmpeg: メディアソース | ⬜ | |
 | obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe で代替 |
-| obs-ffmpeg: リプレイバッファ | ⬜ | |
+| obs-ffmpeg: リプレイバッファ | ✅ | **省メモリ**: RAMではなく一時フォルダにセグメント保存 |
 | obs-nvenc | 🟡 | ffmpeg の h264/hevc/av1_nvenc で代替 |
 | obs-qsv11 | 🟡 | ffmpeg の h264_qsv で代替 |
 | AMF（obs-ffmpeg内） | 🟡 | ffmpeg の h264_amf で代替 |
@@ -58,11 +59,14 @@
 | obs-outputs: SRT/RIST（obs-ffmpeg） | 🟡 | SRTは ffmpeg 経由 |
 | obs-webrtc（WHIP） | ⬜ | |
 | rtmp-services（サービス一覧） | ⬜ | 現在はサーバーURL直接入力 |
-| obs-filters（映像）: crop / scale / color / color_key / chroma_key / luma_key / mask / sharpness / scroll / clut / gpu_delay / hdr_tonemap / sdr_on_hdr | ⬜ | 設定はJSONに保持される |
-| obs-filters（音声）: gain / noise_gate / noise_suppress（RNNoise） / compressor / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ⬜ | |
+| obs-filters（映像）: 色補正 / クロマキー / カラーキー / ルマキー / クロップ・パッド / スケーリング / スクロール / シャープ / イメージマスク | ✅ | スケーリングはバイリニア、マスクは引き伸ばしのみ |
+| obs-filters（映像）: LUT / GPU遅延 / HDRトーンマップ / 描画遅延 | ⬜ | 設定はJSONに保持される |
+| obs-filters（音声）: ゲイン / ノイズゲート / ノイズ抑制（RNNoise） / コンプレッサー / アップワードコンプ / エキスパンダー / リミッター / 極性反転 / 3バンドEQ | ✅ | サイドチェーン、Speex方式は未対応 |
+| obs-filters（音声）: 映像の遅延（async_delay） | ⬜ | |
 | nv-filters（NVIDIA背景除去など） | ⬜ | |
 | obs-transitions: fade / cut | ✅ | |
-| obs-transitions: swipe / slide / fade_to_color / wipe（ルマ） / stinger | ⬜ | |
+| obs-transitions: スワイプ / スライド / 色へフェード / ルマワイプ | ✅ | ルマ画像はOBSのものを同梱 |
+| obs-transitions: スティンガー | ⬜ | |
 | obs-browser（CEF） | ⬜ | メモリ最大の部品。軽量化方針を検討 |
 | obs-websocket | ⬜ | |
 | obs-vst / obs-vst3 | ⬜ | |
@@ -81,11 +85,12 @@
 | 変換メニュー（リセット/画面に合わせる/引き伸ばす/中央/回転/反転） | ✅ |
 | 変換の編集ダイアログ | ⬜ |
 | ソースのプロパティ（対応ソースのみ） | ✅ |
-| フィルター画面 | ⬜ |
-| 詳細オーディオプロパティ | 🟡 同期オフセットのみ |
+| フィルター画面 | ✅ |
+| 詳細オーディオプロパティ | 🟡 同期オフセット・モニタリング |
 | 設定（配信/出力/映像） | 🟡 主要項目のみ |
-| 設定（一般/音声/ホットキー/アクセシビリティ/詳細） | ⬜ |
-| スタジオモード | ⬜ |
+| 設定（音声のモニタリングデバイス / ホットキー） | ✅ |
+| 設定（一般/アクセシビリティ/詳細） | ⬜ |
+| スタジオモード | ✅（クイックトランジションは未対応） |
 | マルチビュー / プロジェクター | ⬜ |
 | シーンコレクション・プロファイルの切替/複製 | ⬜（初回起動時にOBSから自動取り込み） |
 | 統計ドック・ログビューア | 🟡 ステータスバーのみ |
