@@ -294,7 +294,9 @@ impl FfmpegOutput {
         let mut child = cmd
             .spawn()
             .map_err(|e| OutputError::Spawn(cfg.ffmpeg.display().to_string(), e))?;
+        let log_lines = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         if let Some(stderr) = child.stderr.take() {
+            let ll = log_lines.clone();
             std::thread::spawn(move || {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(stderr)
@@ -302,6 +304,10 @@ impl FfmpegOutput {
                     .map_while(Result::ok)
                 {
                     log::warn!("ffmpeg: {line}");
+                    let mut l = ll.lock();
+                    if l.len() < 20 {
+                        l.push(line);
+                    }
                 }
             });
         }
