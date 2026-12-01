@@ -477,7 +477,13 @@ fn flatten(
         if it.needs_update(w, h) || it.box_scale == obsr_core::Vec2::ZERO {
             it.update_transform(w, h);
         }
-        if !visible || !src.enabled || w == 0 || h == 0 {
+        if !visible || !src.enabled {
+            continue;
+        }
+        // An input that has not produced a frame yet has size 0. It must still be
+        // listed so the graphics thread creates it (otherwise captures, cameras,
+        // images and text never start); it is simply not drawn until it has a frame.
+        if (w == 0 || h == 0) && !is_input_id(&src.id) {
             continue;
         }
         let transform = it.draw_transform.then(parent);
@@ -1183,6 +1189,15 @@ mod tests {
         let px = &pf.rgba[(10 * 320 + 300) * 4..(10 * 320 + 300) * 4 + 4];
         // 0xFF3060C0 is ABGR: R=0xC0 G=0x60 B=0x30
         assert!(px[0] > 180 && px[2] < 70, "bg pixel {px:?}");
+        // the text input must have been created and drawn (white glyphs top-left)
+        let white = (0..60usize)
+            .flat_map(|y| (0..200usize).map(move |x| (y, x)))
+            .filter(|&(y, x)| {
+                let i = (y * 320 + x) * 4;
+                pf.rgba[i] > 200 && pf.rgba[i + 1] > 200 && pf.rgba[i + 2] > 200
+            })
+            .count();
+        assert!(white > 50, "text not drawn ({white} white pixels)");
         // studio mode + transition
         engine.shared.studio_mode.store(true, Ordering::Relaxed);
         engine.transition_to("Two");

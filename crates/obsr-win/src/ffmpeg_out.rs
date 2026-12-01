@@ -9,10 +9,11 @@
 
 use obsr_core::audio::AUDIO_OUTPUT_FRAMES;
 use std::io::{BufWriter, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -331,13 +332,17 @@ pub enum OutputError {
 }
 
 /// A running ffmpeg output. Feed it with `write_video` / `write_audio`.
+/// Data is handed to ffmpeg by two writer threads through bounded queues, so
+/// the video, audio and UI threads never block on a slow or stuck ffmpeg
+/// (that blocking used to freeze the app when stopping a recording).
 pub struct FfmpegOutput {
     child: Child,
-    stdin: parking_lot::Mutex<Option<ChildStdin>>,
-    audio: parking_lot::Mutex<Option<BufWriter<TcpStream>>>,
-    interleave: parking_lot::Mutex<Vec<u8>>,
+    video_tx: parking_lot::Mutex<Option<SyncSender<Vec<u8>>>>,
+    audio_tx: parking_lot::Mutex<Option<SyncSender<Vec<u8>>>>,
+    writers: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
     channels: usize,
-    failed: AtomicBool,
+    failed: Arc<AtomicBool>,
+    pub dropped_frames: AtomicU64,
     log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
@@ -401,13 +406,48 @@ impl FfmpegOutput {
         };
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
+        let failed = Arc::new(AtomicBool::new(false));
+        // raw frames are large: keep only 2 queued; encoded packets are small
+        let vcap = if cfg.encoded.is_some() { 240 } else { 2 };
+        let (vtx, vrx) = sync_channel::<Vec<u8>>(vcap);
+        let (atx, arx) = sync_channel::<Vec<u8>>(256);
+        let mut writers = Vec::new();
+        if let Some(mut stdin) = stdin {
+            let f = failed.clone();
+            writers.push(std::thread::spawn(move || {
+                for buf in vrx {
+                    if stdin.write_all(&buf).is_err() {
+                        f.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                // dropping stdin = EOF for ffmpeg
+            }));
+        }
+        {
+            let f = failed.clone();
+            let mut w = BufWriter::with_capacity(64 * 1024, stream);
+            writers.push(std::thread::spawn(move || {
+                for buf in arx {
+                    if w.write_all(&buf).is_err() {
+                        f.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                let _ = w.flush();
+                if let Ok(s) = w.into_inner() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }));
+        }
         Ok(Arc::new(Self {
             child,
-            stdin: parking_lot::Mutex::new(stdin),
-            audio: parking_lot::Mutex::new(Some(BufWriter::with_capacity(64 * 1024, stream))),
-            interleave: parking_lot::Mutex::new(Vec::new()),
+            video_tx: parking_lot::Mutex::new(Some(vtx)),
+            audio_tx: parking_lot::Mutex::new(Some(atx)),
+            writers: parking_lot::Mutex::new(writers),
             channels: cfg.channels,
-            failed: AtomicBool::new(false),
+            failed,
+            dropped_frames: AtomicU64::new(0),
             log_lines: log_lines.clone(),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -436,66 +476,75 @@ impl FfmpegOutput {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// Write one NV12 frame (planes tightly packed).
+    /// Queue one raw NV12 frame (planes tightly packed). Never blocks: if
+    /// ffmpeg falls behind the frame is dropped (counted in `dropped_frames`).
     pub fn write_video(&self, planes: &[Vec<u8>]) {
-        let mut g = self.stdin.lock();
-        let Some(w) = g.as_mut() else { return };
-        for p in planes {
-            if w.write_all(p).is_err() {
-                self.failed.store(true, Ordering::Relaxed);
-                *g = None;
-                return;
-            }
-            self.bytes_written
-                .fetch_add(p.len() as u64, Ordering::Relaxed);
-        }
-        self.frames_written.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Write one encoded access unit (NVENC texture path).
-    pub fn write_encoded(&self, data: &[u8]) {
-        let mut g = self.stdin.lock();
-        let Some(w) = g.as_mut() else { return };
-        if w.write_all(data).is_err() {
-            self.failed.store(true, Ordering::Relaxed);
-            *g = None;
+        let Some(tx) = self.video_tx.lock().clone() else {
             return;
+        };
+        let mut buf = Vec::with_capacity(planes.iter().map(|p| p.len()).sum());
+        for p in planes {
+            buf.extend_from_slice(p);
         }
-        self.bytes_written
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.frames_written.fetch_add(1, Ordering::Relaxed);
+        let n = buf.len() as u64;
+        match tx.try_send(buf) {
+            Ok(()) => {
+                self.bytes_written.fetch_add(n, Ordering::Relaxed);
+                self.frames_written.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => self.failed.store(true, Ordering::Relaxed),
+        }
     }
 
-    /// Write one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
+    /// Queue one encoded access unit (NVENC texture path). Packets cannot be
+    /// dropped without corrupting the stream, so a full queue fails the output.
+    pub fn write_encoded(&self, data: &[u8]) {
+        let Some(tx) = self.video_tx.lock().clone() else {
+            return;
+        };
+        match tx.try_send(data.to_vec()) {
+            Ok(()) => {
+                self.bytes_written
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                self.frames_written.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.fail("ffmpeg の書き込みが追いつきません（ディスクが遅い/回線が細い可能性）")
+            }
+            Err(TrySendError::Disconnected(_)) => self.failed.store(true, Ordering::Relaxed),
+        }
+    }
+
+    /// Queue one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
     pub fn write_audio(&self, planar: &[f32]) {
-        let mut buf = self.interleave.lock();
-        buf.clear();
-        buf.reserve(planar.len() * 4);
+        let Some(tx) = self.audio_tx.lock().clone() else {
+            return;
+        };
+        let mut buf = Vec::with_capacity(planar.len() * 4);
         for i in 0..AUDIO_OUTPUT_FRAMES {
             for ch in 0..self.channels {
                 buf.extend_from_slice(&planar[ch * AUDIO_OUTPUT_FRAMES + i].to_le_bytes());
             }
         }
-        let mut g = self.audio.lock();
-        if let Some(w) = g.as_mut() {
-            if w.write_all(&buf).is_err() {
-                self.failed.store(true, Ordering::Relaxed);
-                *g = None;
-            }
+        if let Err(TrySendError::Disconnected(_)) = tx.try_send(buf) {
+            self.failed.store(true, Ordering::Relaxed);
         }
     }
 
     /// Close inputs and wait for ffmpeg to finalize the file (up to 15 s).
+    /// Call from a background thread.
     pub fn stop(mut self: Arc<Self>) {
-        *self.stdin.lock() = None;
-        if let Some(mut w) = self.audio.lock().take() {
-            let _ = w.flush();
-            if let Ok(s) = w.into_inner() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
+        self.video_tx.lock().take();
+        self.audio_tx.lock().take();
+        let writers: Vec<_> = std::mem::take(&mut *self.writers.lock());
+        for w in writers {
+            let _ = w.join();
         }
-        // wait for other Arc holders (video/audio callbacks) to drop
-        for _ in 0..200 {
+        // wait for other Arc holders (callbacks) to drop
+        for _ in 0..500 {
             if let Some(me) = Arc::get_mut(&mut self) {
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 loop {
@@ -513,6 +562,7 @@ impl FfmpegOutput {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        log::warn!("ffmpeg output still referenced; not waiting for it");
     }
 }
 
@@ -752,8 +802,10 @@ mod tests {
                 o2.write_audio(&tone);
             }
         });
+        // real-time pacing: raw frames are dropped (not queued) when ffmpeg is behind
         for _ in 0..(30 * 4) {
             out.write_video(&[y.clone(), uv.clone()]);
+            std::thread::sleep(Duration::from_millis(30));
         }
         a.join().unwrap();
         out.stop();
@@ -832,6 +884,7 @@ mod tests {
         });
         for _ in 0..30 {
             out.write_video(&[y.clone(), uv.clone()]);
+            std::thread::sleep(Duration::from_millis(20));
         }
         a.join().unwrap();
         assert!(!out.failed());
