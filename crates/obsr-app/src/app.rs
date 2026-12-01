@@ -22,9 +22,52 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+/// Log to %APPDATA%\obs-rust\logs\obs-rust.log (previous run kept as .prev.log)
+/// and show a dialog on crash, so problems on real machines can be diagnosed.
+fn init_logging() {
+    let dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into()))
+        .join("obs-rust")
+        .join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let log = dir.join("obs-rust.log");
+    let _ = std::fs::rename(&log, dir.join("obs-rust.prev.log"));
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    b.format_timestamp_millis();
+    if let Ok(f) = std::fs::File::create(&log) {
+        b.target(env_logger::Target::Pipe(Box::new(f)));
+    }
+    let _ = b.try_init();
+    log::info!("OBS_Rust {} starting", env!("CARGO_PKG_VERSION"));
+    let log_path = log.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        log::error!("PANIC in thread '{thread}': {info}\n{bt}");
+        log::logger().flush();
+        error_box(&format!(
+            "OBS_Rust でエラーが発生しました（スレッド: {thread}）\n\n{info}\n\nログ: {}",
+            log_path.display()
+        ));
+    }));
+}
+
+pub fn error_box(text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let t: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let c: Vec<u16> = "OBS_Rust".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(t.as_ptr()),
+            PCWSTR(c.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 pub fn run() -> eframe::Result {
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    init_logging();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OBS_Rust")
@@ -32,7 +75,13 @@ pub fn run() -> eframe::Result {
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("OBS_Rust", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let r = eframe::run_native("OBS_Rust", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    if let Err(e) = &r {
+        log::error!("window/OpenGL init failed: {e}");
+        error_box(&format!("ウィンドウを作成できませんでした: {e}"));
+    }
+    log::info!("exit");
+    r
 }
 
 /// Source types offered in the "+" menu (OBS id, label as in OBS' ja-JP locale).
