@@ -20,14 +20,14 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SHADERS: &str = r#"
-cbuffer Item : register(b0) {
+cbuffer ItemParams : register(b0) {
     float4 xform0;   // a, b, c, d
     float4 xform1;   // tx, ty, quad_w, quad_h
     float4 uvrect;   // u0, v0, u1, v1
     float4 canvas;   // canvas_w, canvas_h, mode, opacity
     float4 color;    // solid color (mode 1)
 };
-cbuffer Pass : register(b1) {
+cbuffer PassParams : register(b1) {
     float4 fp0; float4 fp1; float4 fp2; float4 fp3;
     float4 uvx;      // uv mul.xy, uv add.zw
     row_major float4x4 fm;
