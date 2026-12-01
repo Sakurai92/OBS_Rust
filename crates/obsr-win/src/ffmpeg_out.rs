@@ -299,6 +299,7 @@ pub struct FfmpegOutput {
     interleave: parking_lot::Mutex<Vec<u8>>,
     channels: usize,
     failed: AtomicBool,
+    log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
 }
@@ -332,8 +333,9 @@ impl FfmpegOutput {
                 {
                     log::warn!("ffmpeg: {line}");
                     let mut l = ll.lock();
-                    if l.len() < 20 {
-                        l.push(line);
+                    l.push(line);
+                    if l.len() > 20 {
+                        l.remove(0);
                     }
                 }
             });
@@ -367,9 +369,21 @@ impl FfmpegOutput {
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
             failed: AtomicBool::new(false),
+            log_lines: log_lines.clone(),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
         }))
+    }
+
+    /// Last lines ffmpeg printed (its error message when it failed).
+    pub fn error_text(&self) -> String {
+        let l = self.log_lines.lock();
+        let tail: Vec<&String> = l.iter().rev().take(3).collect();
+        tail.into_iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" / ")
     }
 
     pub fn failed(&self) -> bool {

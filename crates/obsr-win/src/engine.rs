@@ -6,7 +6,7 @@
 use crate::camera::Camera;
 use crate::capture::{self, CaptureTarget, WgcCapture};
 use crate::clock::{now_ns, sleep_until_ns};
-use crate::compositor::{Canvas, Compositor, DrawItem, DrawSource, TransitionKind};
+use crate::compositor::{AlphaMode, Canvas, Compositor, DrawItem, DrawSource, TransitionKind};
 use crate::d3d::Device;
 use crate::ffmpeg_out::{
     find_ffmpeg, save_replay, FfmpegOutput, OutputConfig, Target, VideoEncoder,
@@ -540,20 +540,20 @@ fn is_input_id(id: &str) -> bool {
         || id.starts_with("text_ft2_source")
 }
 
-type Frame = (ID3D11Texture2D, u32, u32, bool);
+type Frame = (ID3D11Texture2D, u32, u32, AlphaMode);
 
 fn draw_list<'a>(flat: &'a [Flat], frames: &'a HashMap<String, Frame>) -> Vec<DrawItem<'a>> {
     flat.iter()
         .filter(|f| f.opacity > 0.0)
         .filter_map(|f| {
-            let (source, premultiplied) = if let Some((rgba, w, h)) = f.color {
+            let (source, alpha) = if let Some((rgba, w, h)) = f.color {
                 (
                     DrawSource::Color {
                         rgba,
                         width: w,
                         height: h,
                     },
-                    false,
+                    AlphaMode::Straight,
                 )
             } else {
                 let (t, w, h, pm) = frames.get(&f.source)?;
@@ -573,7 +573,7 @@ fn draw_list<'a>(flat: &'a [Flat], frames: &'a HashMap<String, Frame>) -> Vec<Dr
                 filter: f.filter,
                 blend: f.blend,
                 opacity: f.opacity,
-                premultiplied,
+                alpha,
             })
         })
         .collect()
@@ -796,18 +796,19 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         let render_ms = (now_ns() - t0) as f64 / 1e6;
         let el = now_ns() - fps_t0;
         if el >= 1_000_000_000 {
+            // never hold the stats lock while taking the mixer lock (deadlock with the UI)
+            let mixer_bytes = shared
+                .mixer
+                .lock()
+                .as_ref()
+                .map(|m| m.allocated_bytes())
+                .unwrap_or(0);
             let mut st = shared.stats.lock();
             st.fps = frame_count as f64 * 1e9 / el as f64;
             st.render_ms = render_ms;
             st.skipped_frames = video.skipped_frames();
             st.total_frames = video.total_frames();
-            st.core_bytes = video.allocated_bytes()
-                + shared
-                    .mixer
-                    .lock()
-                    .as_ref()
-                    .map(|m| m.allocated_bytes())
-                    .unwrap_or(0);
+            st.core_bytes = video.allocated_bytes() + mixer_bytes;
             frame_count = 0;
             fps_t0 = now_ns();
         }
@@ -820,12 +821,21 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
+            let detail = shared
+                .outputs
+                .lock()
+                .get(&k)
+                .map(|o| o.out.error_text())
+                .unwrap_or_default();
             stop_output(shared, k);
-            shared.stats.lock().last_error = Some(match k {
-                OutputKind::Recording => "録画が停止しました（ffmpegが終了）".into(),
-                OutputKind::Streaming => "配信が切断されました（ffmpegが終了）".into(),
-                OutputKind::ReplayBuffer => "リプレイバッファが停止しました（ffmpegが終了）".into(),
-            });
+            let what = match k {
+                OutputKind::Recording => "録画が停止しました",
+                OutputKind::Streaming => "配信が切断されました",
+                OutputKind::ReplayBuffer => "リプレイバッファが停止しました",
+            };
+            log::error!("{what}: {detail}");
+            shared.stats.lock().last_error = Some(format!("{what}（ffmpeg）: {detail}"));
+            shared.messages.lock().push(format!("{what}: {detail}"));
         }
     }
     *shared.video.lock() = None;
@@ -885,6 +895,10 @@ fn audio_thread(shared: &Arc<Shared>) {
         if sync_counter % 5 == 1 {
             let wanted = active_audio_sources(&shared.collection.lock());
             caps.retain(|name, _| wanted.iter().any(|s| &s.name == name));
+            // Captures being replaced are dropped only after the mixer lock is
+            // released: their threads take that lock, so joining them while
+            // holding it would deadlock (the UI froze when changing a device).
+            let mut retired: Vec<WasapiCapture> = Vec::new();
             let mut mguard = shared.mixer.lock();
             let m = mguard.as_mut().unwrap();
             m.sources
@@ -919,7 +933,9 @@ fn audio_thread(shared: &Arc<Shared>) {
                             }
                         }),
                     );
-                    caps.insert(s.name.clone(), (key, cap));
+                    if let Some((_, old)) = caps.insert(s.name.clone(), (key, cap)) {
+                        retired.push(old);
+                    }
                 }
                 if m.source_mut(&s.name).is_none() {
                     m.sources.push(SourceAudio::new(s.name.clone(), p.channels));
@@ -939,6 +955,8 @@ fn audio_thread(shared: &Arc<Shared>) {
                     .collect();
                 a.filters.sync(&list, rate, p.channels);
             }
+            drop(mguard);
+            drop(retired);
         }
 
         // mix one tick and feed outputs / monitoring

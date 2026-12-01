@@ -323,7 +323,7 @@ fn read_loop(
 }
 
 impl VideoInput for Camera {
-    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, crate::compositor::AlphaMode)> {
         let f = self.frame.lock();
         if f.serial != self.uploaded && f.w > 0 {
             if self
@@ -355,7 +355,7 @@ impl VideoInput for Camera {
         }
         self.tex
             .as_ref()
-            .map(|(t, w, h)| (t.clone(), *w, *h, false))
+            .map(|(t, w, h)| (t.clone(), *w, *h, crate::compositor::AlphaMode::Opaque))
     }
 }
 

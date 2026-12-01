@@ -4,7 +4,7 @@
 //! Direct2D instead of GDI+ (same settings keys).
 
 use crate::capture::WgcCapture;
-use crate::compositor::load_image_texture;
+use crate::compositor::{load_image_texture, AlphaMode};
 use crate::d3d::Device;
 use obsr_core::video_filters::rgba_from_obs;
 use serde_json::{Map, Value};
@@ -21,12 +21,12 @@ use windows::Win32::Graphics::Dxgi::IDXGISurface;
 /// Anything that produces a texture for a scene item.
 pub trait VideoInput {
     /// (texture, width, height, premultiplied alpha)
-    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)>;
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)>;
 }
 
 impl VideoInput for WgcCapture {
-    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
-        WgcCapture::frame(self).map(|(t, w, h)| (t, w, h, false))
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
+        WgcCapture::frame(self).map(|(t, w, h)| (t, w, h, AlphaMode::Opaque))
     }
 }
 
@@ -50,10 +50,10 @@ impl ImageSource {
 }
 
 impl VideoInput for ImageSource {
-    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
         self.tex
             .as_ref()
-            .map(|(t, w, h)| (t.clone(), *w, *h, false))
+            .map(|(t, w, h)| (t.clone(), *w, *h, AlphaMode::Straight))
     }
 }
 
@@ -185,8 +185,10 @@ impl TextSource {
 }
 
 impl VideoInput for TextSource {
-    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, bool)> {
-        self.tex.as_ref().map(|(t, w, h)| (t.clone(), *w, *h, true))
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
+        self.tex
+            .as_ref()
+            .map(|(t, w, h)| (t.clone(), *w, *h, AlphaMode::Premultiplied))
     }
 }
 

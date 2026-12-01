@@ -52,7 +52,8 @@ VOut vs_item(uint id : SV_VertexID) {
 }
 
 float4 ps_item(VOut i) : SV_Target {
-    float4 c = canvas.z > 0.5 ? color : tex.Sample(samp, i.uv);
+    float4 c = (canvas.z > 0.5 && canvas.z < 1.5) ? color : tex.Sample(samp, i.uv);
+    if (canvas.z > 1.5) c.a = 1.0; // opaque source
     c.a *= canvas.w;
     return c;
 }
@@ -259,8 +260,17 @@ pub struct DrawItem<'a> {
     pub filter: ScaleFilter,
     pub blend: BlendType,
     pub opacity: f32,
-    /// Texture has premultiplied alpha (Direct2D text).
-    pub premultiplied: bool,
+    pub alpha: AlphaMode,
+}
+
+/// How a source texture's alpha channel is interpreted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaMode {
+    Straight,
+    /// Direct2D output (text)
+    Premultiplied,
+    /// Captures: alpha is ignored (WGC can return alpha 0 for desktop pixels)
+    Opaque,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -669,7 +679,20 @@ impl Compositor {
                     texture,
                     width,
                     height,
-                } => (*width, *height, Some(self.srv_for(texture)?), 0.0, [0.0; 4]),
+                } => {
+                    let mode = if it.alpha == AlphaMode::Opaque {
+                        2.0
+                    } else {
+                        0.0
+                    };
+                    (
+                        *width,
+                        *height,
+                        Some(self.srv_for(texture)?),
+                        mode,
+                        [0.0; 4],
+                    )
+                }
                 DrawSource::Color {
                     rgba,
                     width,
@@ -702,7 +725,7 @@ impl Compositor {
                 canvas: [self.canvas.0 as f32, self.canvas.1 as f32, mode, it.opacity],
                 color,
             };
-            let blend = self.blend_state(it.blend, it.premultiplied)?;
+            let blend = self.blend_state(it.blend, it.alpha == AlphaMode::Premultiplied)?;
             let samp = if it.filter == ScaleFilter::Point {
                 &self.point
             } else {
@@ -1241,7 +1264,7 @@ mod tests {
             filter: ScaleFilter::Disable,
             blend: BlendType::Normal,
             opacity: 1.0,
-            premultiplied: false,
+            alpha: AlphaMode::Straight,
         }
     }
 
