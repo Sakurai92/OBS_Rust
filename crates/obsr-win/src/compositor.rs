@@ -535,3 +535,62 @@ fn make_blend(d: &ID3D11Device, b: Option<BlendType>) -> Result<ID3D11BlendState
     unsafe { d.CreateBlendState(&desc, Some(&mut s))? };
     Ok(s.unwrap())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GPU smoke test: compile shaders, draw a red item over half the canvas,
+    /// convert to NV12 and read it back. Skipped when no D3D11 device exists.
+    #[test]
+    fn renders_and_converts() {
+        let Ok(dev) = Device::new() else {
+            eprintln!("no D3D11 device, skipping");
+            return;
+        };
+        let mut comp = Compositor::new(&dev, (64, 32), (64, 32)).expect("shaders compile");
+        let item = DrawItem {
+            source: DrawSource::Color {
+                rgba: [1.0, 0.0, 0.0, 1.0],
+                width: 32,
+                height: 32,
+            },
+            transform: Affine2::IDENTITY,
+            crop: Crop::default(),
+            filter: ScaleFilter::Disable,
+            blend: BlendType::Normal,
+            opacity: 1.0,
+        };
+        let mut got = None;
+        for _ in 0..2 {
+            comp.render_scene(std::slice::from_ref(&item)).unwrap();
+            comp.convert_output();
+            comp.download(true, |y, uv| got = Some((y.to_vec(), uv.to_vec())))
+                .unwrap();
+        }
+        let (y, uv) = got.expect("frame downloaded");
+        assert_eq!(y.len(), 64 * 32);
+        assert_eq!(uv.len(), 64 * 16);
+        // left half red: Y = 16 + 219*0.2126 = 62.6, right half black: Y = 16
+        assert!(
+            (y[5 * 64 + 4] as i32 - 63).abs() <= 2,
+            "red Y {}",
+            y[5 * 64 + 4]
+        );
+        assert!(
+            (y[5 * 64 + 60] as i32 - 16).abs() <= 2,
+            "black Y {}",
+            y[5 * 64 + 60]
+        );
+        // Cb = 128 - 224*0.1146 = 102.3, Cr = 128 + 112 = 240
+        let (u, v) = (uv[2 * 64 + 4] as i32, uv[2 * 64 + 5] as i32);
+        assert!((u - 102).abs() <= 3 && (v - 240).abs() <= 3, "uv {u} {v}");
+        let (pw, ph, rgba) = comp.preview(32).unwrap();
+        assert_eq!((pw, ph), (32, 16));
+        assert!(
+            rgba[0] > 240 && rgba[1] < 15 && rgba[2] < 15,
+            "preview {:?}",
+            &rgba[..4]
+        );
+    }
+}
