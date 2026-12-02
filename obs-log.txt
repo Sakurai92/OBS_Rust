@@ -1,139 +1,139 @@
-07:19:13.361: Command Line Arguments: --disable-updater --disable-shutdown-check --multi
-07:19:13.409: CPU Name: AMD EPYC 9V74 80-Core Processor                
-07:19:13.409: CPU Speed: 2596MHz
-07:19:13.409: Physical Cores: 1, Logical Cores: 2
-07:19:13.409: Physical Memory: 8186MB Total, 5643MB Free
-07:19:13.409: Windows Version: 10.0 Build 26100 (release: 24H2; revision: 33828; 64-bit)
-07:19:13.409: Running as administrator: true
-07:19:13.409: Windows 10/11 Gaming Features:
-07:19:13.409: 	Game Mode: Probably On (no reg key set)
-07:19:13.411: Current Date/Time: 2026-12-02, 07:19:13
-07:19:13.419: Browser Hardware Acceleration: true
-07:19:13.419: Hide OBS windows from screen capture: false
-07:19:13.419: Qt Version: 6.11.1 (runtime), 6.11.1 (compiled)
-07:19:13.419: Portable mode: false
-07:19:16.697: OBS 33.0.3 (64-bit, windows)
-07:19:16.697: ---------------------------------
-07:19:16.712: ---------------------------------
-07:19:16.712: audio settings reset:
-07:19:16.712: 	samples per sec: 48000
-07:19:16.712: 	speakers:        2
-07:19:16.712: 	max buffering:   960 milliseconds
-07:19:16.712: 	buffering type:  dynamically increasing
-07:19:16.715: ---------------------------------
-07:19:16.715: Initializing D3D11...
-07:19:16.715: Available Video Adapters: 
-07:19:16.719: Loading up D3D11 on adapter Microsoft Basic Render Driver (0)
-07:19:16.722: D3D11 loaded successfully, feature level used: b000
-07:19:16.722: DXGI increase maximum frame latency success
-07:19:16.722: D3D11 GPU priority setup success
-07:19:18.007: ---------------------------------
-07:19:18.007: video settings reset:
-07:19:18.007: 	base resolution:   1600x900
-07:19:18.007: 	output resolution: 1280x720
-07:19:18.007: 	downscale filter:  Bicubic
-07:19:18.007: 	fps:               30/1
-07:19:18.007: 	format:            NV12
-07:19:18.007: 	YUV mode:          Rec. 709/Partial
-07:19:18.007: NV12 texture support not available
-07:19:18.007: P010 texture support not available
-07:19:18.007: Audio monitoring device:
-07:19:18.007: 	name: 既定
-07:19:18.007: 	id: default
-07:19:18.017: No AJA devices found, skipping loading AJA plugin
-07:19:18.017: Failed to initialize module 'aja.dll'
-07:19:18.019: No AJA devices found, skipping loading AJA UI plugin
-07:19:18.019: Failed to initialize module 'aja-output-ui.dll'
-07:19:18.020: [CoreAudio encoder]: CoreAudio AAC encoder not installed on the system or couldn't be loaded
-07:19:18.023: A DeckLink iterator could not be created.  The DeckLink drivers may not be installed
-07:19:18.023: Failed to initialize module 'decklink.dll'
-07:19:18.024: Failed to load 'en-US' text for module: 'decklink-captions.dll'
-07:19:18.025: Failed to load 'en-US' text for module: 'decklink-output-ui.dll'
-07:19:18.037: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK\NVAudioEffects.dll version info size
-07:19:18.037: [NVIDIA Audio Effects:] NVIDIA denoiser disabled, redistributable not found or could not be loaded.
-07:19:18.037: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Video Effects\NVVideoEffects.dll version info size
-07:19:18.037: [NVIDIA VIDEO FX]: FX disabled, redistributable not found or could not be loaded.
-07:19:20.817: [obs-browser]: Version 2.27.6
-07:19:20.817: [obs-browser]: CEF Version 150.0.7871.287 (runtime), 150.0.30-7871_obsproject.3563+gabc1ece+chromium-150.0.7871.287 (compiled)
-07:19:20.817: [obs-browser]: Blacklisted device detected, disabling browser source hardware acceleration.
-07:19:20.851: LoadLibrary failed for 'nvEncodeAPI64.dll': The specified module could not be found.
-07:19:20.851:  (126)
-07:19:20.851: NVENC not supported
-07:19:20.851: Failed to initialize module 'obs-nvenc.dll'
-07:19:20.971: [obs-websocket] [obs_module_load] you can haz websockets (Version: 5.7.6 | RPC Version: 1)
-07:19:20.971: [obs-websocket] [obs_module_load] Qt version (compile-time): 6.11.1 | Qt version (run-time): 6.11.1
-07:19:20.971: [obs-websocket] [obs_module_load] Linked ASIO Version: 103200
-07:19:20.972: [obs-websocket] [Config::Load] Existing configuration not found, using defaults.
-07:19:20.972: [obs-websocket] [Config::Load] (FirstLoad) Generating new server password.
-07:19:20.993: [obs-websocket] [obs_module_load] Module loaded.
-07:19:21.002: [vlc-video]: Couldn't find VLC installation, VLC video source disabled
-07:19:21.020: ---------------------------------
-07:19:21.020: ---------------------------------
-07:19:21.020:   Loaded Modules:
-07:19:21.020:     win-wasapi.dll
-07:19:21.020:     win-dshow.dll
-07:19:21.020:     win-capture.dll
-07:19:21.020:     vlc-video.dll
-07:19:21.020:     text-freetype2.dll
-07:19:21.020:     rtmp-services.dll
-07:19:21.020:     obs-x264.dll
-07:19:21.020:     obs-websocket.dll
-07:19:21.020:     obs-webrtc.dll
-07:19:21.020:     obs-vst.dll
-07:19:21.020:     obs-transitions.dll
-07:19:21.020:     obs-text.dll
-07:19:21.020:     obs-qsv11.dll
-07:19:21.020:     obs-outputs.dll
-07:19:21.020:     obs-filters.dll
-07:19:21.020:     obs-ffmpeg.dll
-07:19:21.020:     obs-browser.dll
-07:19:21.020:     nv-filters.dll
-07:19:21.020:     image-source.dll
-07:19:21.020:     frontend-tools.dll
-07:19:21.020:     decklink-output-ui.dll
-07:19:21.020:     decklink-captions.dll
-07:19:21.020:     coreaudio-encoder.dll
-07:19:21.020: ---------------------------------
-07:19:21.025: ---------------------------------
-07:19:21.025: Available Encoders:
-07:19:21.025:   Video Encoders:
-07:19:21.025: 	- ffmpeg_svt_av1 (SVT-AV1)
-07:19:21.025: 	- ffmpeg_aom_av1 (AOM AV1)
-07:19:21.025: 	- obs_x264 (x264)
-07:19:21.025:   Audio Encoders:
-07:19:21.025: 	- ffmpeg_aac (FFmpeg AAC)
-07:19:21.025: 	- ffmpeg_opus (FFmpeg Opus)
-07:19:21.025: 	- ffmpeg_pcm_s16le (FFmpeg PCM (16-bit))
-07:19:21.025: 	- ffmpeg_pcm_s24le (FFmpeg PCM (24-bit))
-07:19:21.025: 	- ffmpeg_pcm_f32le (FFmpeg PCM (32-bit float))
-07:19:21.025: 	- ffmpeg_alac (FFmpeg ALAC (24-bit))
-07:19:21.025: 	- ffmpeg_flac (FFmpeg FLAC (16-bit))
-07:19:21.025: ==== Startup complete ===============================================
-07:19:21.217: All scene data cleared
-07:19:21.217: ------------------------------------------------
-07:19:21.230: Device for 'Audio Output Capture' source デスクトップ音声 is also used for audio monitoring.
-07:19:21.230: Deduplication logic is being applied to all monitored sources.
-07:19:21.230: [win-wasapi: 'デスクトップ音声'] update settings:
-07:19:21.230: 	device id: default
-07:19:21.230: 	use device timing: 1
-07:19:21.230: [Loaded global audio device]: 'デスクトップ音声'
-07:19:21.231: [win-wasapi: 'マイク'] update settings:
-07:19:21.231: 	device id: default
-07:19:21.231: 	use device timing: 0
-07:19:21.231: [WASAPISource::TryInitialize]:[default] Failed GetDefaultAudioEndpoint: 80070490
-07:19:21.231: WASAPI: Device 'default' failed to start (source: デスクトップ音声)
-07:19:21.231: [Loaded global audio device]: 'マイク'
-07:19:21.231: [WASAPISource::TryInitialize]:[default] Failed GetDefaultAudioEndpoint: 80070490
-07:19:21.231: WASAPI: Device 'default' failed to start (source: マイク)
-07:19:21.234: Switched to scene 'シーン'
-07:19:21.234: ------------------------------------------------
-07:19:21.234: Loaded scenes:
-07:19:21.234: - scene 'シーン':
-07:19:21.234:     - source: '背景' (color_source_v3)
-07:19:21.234:     - source: 'テキスト' (text_gdiplus_v3)
-07:19:21.234: - scene 'シーン 2':
-07:19:21.234: - scene 'シーン 3':
-07:19:21.234: ------------------------------------------------
-07:19:21.248: Device for 'Audio Output Capture' source デスクトップ音声 is also used for audio monitoring.
-07:19:21.248: Deduplication logic is being applied to all monitored sources.
-07:19:41.641: Loading branches from file failed: Opening file failed.
+07:21:09.850: Command Line Arguments: --disable-updater --disable-shutdown-check --multi
+07:21:09.869: CPU Name: AMD EPYC 7763 64-Core Processor                
+07:21:09.869: CPU Speed: 2445MHz
+07:21:09.869: Physical Cores: 1, Logical Cores: 2
+07:21:09.869: Physical Memory: 8186MB Total, 5649MB Free
+07:21:09.869: Windows Version: 10.0 Build 26100 (release: 24H2; revision: 33828; 64-bit)
+07:21:09.869: Running as administrator: true
+07:21:09.869: Windows 10/11 Gaming Features:
+07:21:09.869: 	Game Mode: Probably On (no reg key set)
+07:21:09.870: Current Date/Time: 2026-12-02, 07:21:09
+07:21:09.872: Browser Hardware Acceleration: true
+07:21:09.872: Hide OBS windows from screen capture: false
+07:21:09.872: Qt Version: 6.11.1 (runtime), 6.11.1 (compiled)
+07:21:09.872: Portable mode: false
+07:21:12.931: OBS 33.0.3 (64-bit, windows)
+07:21:12.931: ---------------------------------
+07:21:12.950: ---------------------------------
+07:21:12.950: audio settings reset:
+07:21:12.950: 	samples per sec: 48000
+07:21:12.950: 	speakers:        2
+07:21:12.950: 	max buffering:   960 milliseconds
+07:21:12.950: 	buffering type:  dynamically increasing
+07:21:12.954: ---------------------------------
+07:21:12.954: Initializing D3D11...
+07:21:12.954: Available Video Adapters: 
+07:21:12.960: Loading up D3D11 on adapter Microsoft Basic Render Driver (0)
+07:21:12.962: D3D11 loaded successfully, feature level used: b000
+07:21:12.962: DXGI increase maximum frame latency success
+07:21:12.963: D3D11 GPU priority setup success
+07:21:14.703: ---------------------------------
+07:21:14.703: video settings reset:
+07:21:14.703: 	base resolution:   1600x900
+07:21:14.703: 	output resolution: 1280x720
+07:21:14.703: 	downscale filter:  Bicubic
+07:21:14.703: 	fps:               30/1
+07:21:14.703: 	format:            NV12
+07:21:14.703: 	YUV mode:          Rec. 709/Partial
+07:21:14.704: NV12 texture support not available
+07:21:14.704: P010 texture support not available
+07:21:14.704: Audio monitoring device:
+07:21:14.704: 	name: 既定
+07:21:14.704: 	id: default
+07:21:14.717: No AJA devices found, skipping loading AJA plugin
+07:21:14.717: Failed to initialize module 'aja.dll'
+07:21:14.719: No AJA devices found, skipping loading AJA UI plugin
+07:21:14.719: Failed to initialize module 'aja-output-ui.dll'
+07:21:14.721: [CoreAudio encoder]: CoreAudio AAC encoder not installed on the system or couldn't be loaded
+07:21:14.725: A DeckLink iterator could not be created.  The DeckLink drivers may not be installed
+07:21:14.725: Failed to initialize module 'decklink.dll'
+07:21:14.726: Failed to load 'en-US' text for module: 'decklink-captions.dll'
+07:21:14.727: Failed to load 'en-US' text for module: 'decklink-output-ui.dll'
+07:21:14.743: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK\NVAudioEffects.dll version info size
+07:21:14.743: [NVIDIA Audio Effects:] NVIDIA denoiser disabled, redistributable not found or could not be loaded.
+07:21:14.743: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Video Effects\NVVideoEffects.dll version info size
+07:21:14.743: [NVIDIA VIDEO FX]: FX disabled, redistributable not found or could not be loaded.
+07:21:15.417: [obs-browser]: Version 2.27.6
+07:21:15.417: [obs-browser]: CEF Version 150.0.7871.287 (runtime), 150.0.30-7871_obsproject.3563+gabc1ece+chromium-150.0.7871.287 (compiled)
+07:21:15.417: [obs-browser]: Blacklisted device detected, disabling browser source hardware acceleration.
+07:21:15.498: LoadLibrary failed for 'nvEncodeAPI64.dll': The specified module could not be found.
+07:21:15.498:  (126)
+07:21:15.498: NVENC not supported
+07:21:15.498: Failed to initialize module 'obs-nvenc.dll'
+07:21:15.629: [obs-websocket] [obs_module_load] you can haz websockets (Version: 5.7.6 | RPC Version: 1)
+07:21:15.629: [obs-websocket] [obs_module_load] Qt version (compile-time): 6.11.1 | Qt version (run-time): 6.11.1
+07:21:15.629: [obs-websocket] [obs_module_load] Linked ASIO Version: 103200
+07:21:15.631: [obs-websocket] [Config::Load] Existing configuration not found, using defaults.
+07:21:15.631: [obs-websocket] [Config::Load] (FirstLoad) Generating new server password.
+07:21:15.658: [obs-websocket] [obs_module_load] Module loaded.
+07:21:15.692: [vlc-video]: Couldn't find VLC installation, VLC video source disabled
+07:21:15.789: ---------------------------------
+07:21:15.789: ---------------------------------
+07:21:15.789:   Loaded Modules:
+07:21:15.789:     win-wasapi.dll
+07:21:15.789:     win-dshow.dll
+07:21:15.789:     win-capture.dll
+07:21:15.789:     vlc-video.dll
+07:21:15.789:     text-freetype2.dll
+07:21:15.789:     rtmp-services.dll
+07:21:15.789:     obs-x264.dll
+07:21:15.789:     obs-websocket.dll
+07:21:15.789:     obs-webrtc.dll
+07:21:15.789:     obs-vst.dll
+07:21:15.789:     obs-transitions.dll
+07:21:15.789:     obs-text.dll
+07:21:15.789:     obs-qsv11.dll
+07:21:15.789:     obs-outputs.dll
+07:21:15.789:     obs-filters.dll
+07:21:15.789:     obs-ffmpeg.dll
+07:21:15.789:     obs-browser.dll
+07:21:15.789:     nv-filters.dll
+07:21:15.789:     image-source.dll
+07:21:15.789:     frontend-tools.dll
+07:21:15.789:     decklink-output-ui.dll
+07:21:15.789:     decklink-captions.dll
+07:21:15.789:     coreaudio-encoder.dll
+07:21:15.789: ---------------------------------
+07:21:15.795: ---------------------------------
+07:21:15.795: Available Encoders:
+07:21:15.795:   Video Encoders:
+07:21:15.795: 	- ffmpeg_svt_av1 (SVT-AV1)
+07:21:15.795: 	- ffmpeg_aom_av1 (AOM AV1)
+07:21:15.795: 	- obs_x264 (x264)
+07:21:15.795:   Audio Encoders:
+07:21:15.795: 	- ffmpeg_aac (FFmpeg AAC)
+07:21:15.795: 	- ffmpeg_opus (FFmpeg Opus)
+07:21:15.795: 	- ffmpeg_pcm_s16le (FFmpeg PCM (16-bit))
+07:21:15.795: 	- ffmpeg_pcm_s24le (FFmpeg PCM (24-bit))
+07:21:15.795: 	- ffmpeg_pcm_f32le (FFmpeg PCM (32-bit float))
+07:21:15.795: 	- ffmpeg_alac (FFmpeg ALAC (24-bit))
+07:21:15.795: 	- ffmpeg_flac (FFmpeg FLAC (16-bit))
+07:21:15.795: ==== Startup complete ===============================================
+07:21:15.964: All scene data cleared
+07:21:15.964: ------------------------------------------------
+07:21:15.984: Device for 'Audio Output Capture' source デスクトップ音声 is also used for audio monitoring.
+07:21:15.984: Deduplication logic is being applied to all monitored sources.
+07:21:15.984: [win-wasapi: 'デスクトップ音声'] update settings:
+07:21:15.984: 	device id: default
+07:21:15.984: 	use device timing: 1
+07:21:15.985: [WASAPISource::TryInitialize]:[default] Failed GetDefaultAudioEndpoint: 80070490
+07:21:15.985: WASAPI: Device 'default' failed to start (source: デスクトップ音声)
+07:21:15.985: [Loaded global audio device]: 'デスクトップ音声'
+07:21:15.985: [win-wasapi: 'マイク'] update settings:
+07:21:15.985: 	device id: default
+07:21:15.985: 	use device timing: 0
+07:21:15.986: [WASAPISource::TryInitialize]:[default] Failed GetDefaultAudioEndpoint: 80070490
+07:21:15.986: WASAPI: Device 'default' failed to start (source: マイク)
+07:21:15.986: [Loaded global audio device]: 'マイク'
+07:21:15.986: Device for 'Audio Output Capture' source デスクトップ音声 is also used for audio monitoring.
+07:21:15.986: Deduplication logic is being applied to all monitored sources.
+07:21:15.989: Switched to scene 'シーン'
+07:21:15.990: ------------------------------------------------
+07:21:15.990: Loaded scenes:
+07:21:15.990: - scene 'シーン':
+07:21:15.990:     - source: '背景' (color_source_v3)
+07:21:15.990:     - source: 'テキスト' (text_gdiplus_v3)
+07:21:15.990: - scene 'シーン 2':
+07:21:15.990: - scene 'シーン 3':
+07:21:15.990: ------------------------------------------------
+07:21:37.834: Loading branches from file failed: Opening file failed.
