@@ -161,10 +161,10 @@ float4 ps_lut(VOut i) : SV_Target {
 
 // deinterlace: fp0 = (mode, field (0 top / 1 bottom), 1/h, h)
 float4 ps_deinterlace(VOut i) : SV_Target {
-    float line = floor(i.uv.y * fp0.w);
+    float ln = floor(i.uv.y * fp0.w);
     float px = fp0.z;
     float4 c = tex.Sample(samp, i.uv);
-    bool mine = fmod(line, 2.0) == fp0.y;
+    bool mine = fmod(ln, 2.0) == fp0.y;
     float4 up = tex.Sample(samp, i.uv - float2(0, px));
     float4 dn = tex.Sample(samp, i.uv + float2(0, px));
     if (fp0.x < 1.5) {
