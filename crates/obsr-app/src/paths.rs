@@ -160,6 +160,17 @@ impl Paths {
             if p.rec.encoder != "none" {
                 p.rec.encoder = hevc(&p.rec.encoder, true);
             }
+        } else {
+            // no NVIDIA GPU: HDR needs a HEVC/AV1 encoder, stay SDR with x264
+            p.color_space = "709".into();
+            p.color_format = "NV12".into();
+            for e in [&mut p.stream_encoder, &mut p.rec_encoder] {
+                if e.starts_with("nvenc") {
+                    *e = "x264".into();
+                } else if e.starts_with("obs_nvenc") {
+                    *e = "obs_x264".into();
+                }
+            }
         }
         let _ = self.save_profile(p);
     }

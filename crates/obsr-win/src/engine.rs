@@ -2562,6 +2562,9 @@ mod tests {
                 .display()
                 .to_string(),
             stream_encoder: "x264".into(),
+            rec_encoder: "x264".into(),
+            color_space: "709".into(),
+            color_format: "NV12".into(),
             ..Default::default()
         };
         let rec_dir = PathBuf::from(&p.rec_path);
