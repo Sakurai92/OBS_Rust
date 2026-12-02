@@ -169,6 +169,13 @@ pub enum VideoFilter {
     Delay {
         ms: u32,
     },
+    /// Source deinterlacing (obs-source-deinterlace.c). mode = OBS
+    /// obs_deinterlace_mode: 1 discard, 2 retro, 3 blend, 4 blend 2x,
+    /// 5 linear, 6 linear 2x, 7 yadif, 8 yadif 2x. `top` = top field first.
+    Deinterlace {
+        mode: u32,
+        top: bool,
+    },
 }
 
 type M4 = [[f32; 4]; 4];

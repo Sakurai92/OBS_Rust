@@ -611,10 +611,28 @@ fn filtered_size(filters: &[VideoFilter], w: u32, h: u32) -> (u32, u32) {
 }
 
 fn video_filters(src: &obsr_core::Source) -> Vec<VideoFilter> {
-    src.filters
-        .iter()
-        .filter(|f| f.enabled && is_video_filter(&f.id))
-        .filter_map(|f| VideoFilter::from_obs(&f.id, &f.settings))
+    // deinterlacing runs before the filters, like libobs
+    let mode = src
+        .extra
+        .get("deinterlace_mode")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let di = (mode > 0).then(|| VideoFilter::Deinterlace {
+        mode,
+        top: src
+            .extra
+            .get("deinterlace_field_order")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            == 0,
+    });
+    di.into_iter()
+        .chain(
+            src.filters
+                .iter()
+                .filter(|f| f.enabled && is_video_filter(&f.id))
+                .filter_map(|f| VideoFilter::from_obs(&f.id, &f.settings)),
+        )
         .collect()
 }
 
@@ -1286,6 +1304,49 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
 
 /// Audio sources that should be captured now: global devices always, scene
 /// sources when they are in the program scene.
+/// Audio endpoint for a video capture device (dshow_input). Cached: the
+/// audio thread asks every sync tick and enumerating endpoints is slow.
+fn dshow_audio_endpoint(s: &obsr_core::Source) -> Option<String> {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<String>)>>> = OnceLock::new();
+    if s.settings.get("audio_output_mode").and_then(|v| v.as_i64()) == Some(2) {
+        return None;
+    }
+    if s.settings
+        .get("use_custom_audio_device")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return s
+            .setting_str("audio_device_id")
+            .filter(|v| !v.is_empty())
+            .map(String::from);
+    }
+    let video = s.setting_str("video_device_id").unwrap_or("").to_string();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((t, r)) = cache.lock().get(&video) {
+        if t.elapsed() < Duration::from_secs(10) {
+            return r.clone();
+        }
+    }
+    let name = video.split(':').next().unwrap_or("").trim().to_lowercase();
+    let key: String = name.split_whitespace().next().unwrap_or("").to_string();
+    let r = if name.len() < 3 {
+        None
+    } else {
+        crate::wasapi::devices(false)
+            .into_iter()
+            .find(|d| {
+                let n = d.name.to_lowercase();
+                n.contains(&name) || (key.len() >= 4 && n.contains(&key))
+            })
+            .map(|d| d.id)
+    };
+    cache.lock().insert(video, (Instant::now(), r.clone()));
+    r
+}
+
 fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
     let mut out: Vec<obsr_core::Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
     fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<obsr_core::Source>) {
@@ -1364,6 +1425,11 @@ fn audio_thread(shared: &Arc<Shared>) {
                         };
                         crate::wasapi::CaptureSource::Process(pid)
                     })
+                } else if s.id == "dshow_input" {
+                    // capture card / camera audio: the chosen endpoint, or the input
+                    // endpoint named like the video device (how capture cards expose
+                    // their audio to Windows)
+                    dshow_audio_endpoint(s).map(|d| crate::wasapi::CaptureSource::Device(d, false))
                 } else {
                     Some(crate::wasapi::CaptureSource::Device(
                         device.clone(),
@@ -1371,7 +1437,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                     ))
                 };
                 let key = format!("{}|{:?}", s.id, target);
-                if s.id.starts_with("wasapi_")
+                if (s.id.starts_with("wasapi_") || s.id == "dshow_input")
                     && target.is_some()
                     && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
                 {

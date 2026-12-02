@@ -159,6 +159,34 @@ float4 ps_lut(VOut i) : SV_Target {
     return c;
 }
 
+// deinterlace: fp0 = (mode, field (0 top / 1 bottom), 1/h, h)
+float4 ps_deinterlace(VOut i) : SV_Target {
+    float line = floor(i.uv.y * fp0.w);
+    float px = fp0.z;
+    float4 c = tex.Sample(samp, i.uv);
+    bool mine = fmod(line, 2.0) == fp0.y;
+    float4 up = tex.Sample(samp, i.uv - float2(0, px));
+    float4 dn = tex.Sample(samp, i.uv + float2(0, px));
+    if (fp0.x < 1.5) {
+        return mine ? c : (fp0.y < 0.5 ? up : dn);
+    } else if (fp0.x < 2.5) {
+        return mine ? c : up;
+    } else if (fp0.x < 4.5) {
+        return (c + (mine ? dn : up)) * 0.5;
+    }
+    if (mine) return c;
+    if (fp0.x > 6.5) {
+        float4 up2 = tex.Sample(samp, i.uv - float2(0, px * 3.0));
+        float4 dn2 = tex.Sample(samp, i.uv + float2(0, px * 3.0));
+        float4 lin = (up + dn) * 0.5;
+        float4 temporal = (c + lin) * 0.5;
+        float diff = length(up.rgb - dn.rgb);
+        float spatial = length(up2.rgb - dn2.rgb);
+        return diff > spatial ? lin : temporal;
+    }
+    return (up + dn) * 0.5;
+}
+
 float4 ps_sharp(VOut i) : SV_Target {
     float2 px = fp0.yz;
     float4 E = tex.Sample(samp, i.uv);
@@ -463,6 +491,7 @@ struct Shaders {
     ps_color_key: ID3D11PixelShader,
     ps_luma_key: ID3D11PixelShader,
     ps_lut: ID3D11PixelShader,
+    ps_deinterlace: ID3D11PixelShader,
     ps_sharp: ID3D11PixelShader,
     ps_mask: ID3D11PixelShader,
     ps_transition: ID3D11PixelShader,
@@ -579,6 +608,7 @@ impl Compositor {
             ps_color_key: ps("ps_color_key")?,
             ps_luma_key: ps("ps_luma_key")?,
             ps_lut: ps("ps_lut")?,
+            ps_deinterlace: ps("ps_deinterlace")?,
             ps_sharp: ps("ps_sharp")?,
             ps_mask: ps("ps_mask")?,
             ps_transition: ps("ps_transition")?,
@@ -1007,6 +1037,15 @@ impl Compositor {
                 VideoFilter::Crop { .. }
                 | VideoFilter::Scroll { .. }
                 | VideoFilter::Scale { .. } => self.sh.ps_copy_a.clone(),
+                VideoFilter::Deinterlace { mode, top } => {
+                    cb.fp[0] = [
+                        *mode as f32,
+                        if *top { 0.0 } else { 1.0 },
+                        1.0 / ih as f32,
+                        ih as f32,
+                    ];
+                    self.sh.ps_deinterlace.clone()
+                }
                 VideoFilter::Lut { image, amount } => {
                     second = self.lut(image);
                     cb.fp[0] = [*amount, 0.0, 0.0, 0.0];

@@ -1463,6 +1463,63 @@ impl App {
                 }
             }
         });
+        // asynchronous video sources get OBS' deinterlacing menu
+        let async_src = self
+            .selected_source_name()
+            .and_then(|n| self.find_source(&n))
+            .filter(|s| matches!(s.id.as_str(), "dshow_input" | "ffmpeg_source"));
+        if let Some(src) = async_src {
+            let mode = src
+                .extra
+                .get("deinterlace_mode")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let order = src
+                .extra
+                .get("deinterlace_field_order")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let name = src.name.clone();
+            ui.menu_button(tr("Deinterlacing"), |ui| {
+                let modes = [
+                    (0u64, tr("Disable")),
+                    (1, tr("Deinterlacing.Discard")),
+                    (2, "Retro"),
+                    (3, "Blend"),
+                    (4, "Blend 2x"),
+                    (5, "Linear"),
+                    (6, "Linear 2x"),
+                    (7, "Yadif"),
+                    (8, "Yadif 2x"),
+                ];
+                for (m, l) in modes {
+                    if ui.radio(mode == m, l).clicked() {
+                        let n = name.clone();
+                        self.with_coll(|c| {
+                            if let Some(x) = source_any_mut(c, &n) {
+                                x.extra.insert("deinterlace_mode".into(), m.into());
+                            }
+                        });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for (o, k) in [
+                    (0u64, "Deinterlacing.TopFieldFirst"),
+                    (1, "Deinterlacing.BottomFieldFirst"),
+                ] {
+                    if ui.radio(order == o, tr(k)).clicked() {
+                        let n = name.clone();
+                        self.with_coll(|c| {
+                            if let Some(x) = source_any_mut(c, &n) {
+                                x.extra.insert("deinterlace_field_order".into(), o.into());
+                            }
+                        });
+                        ui.close();
+                    }
+                }
+            });
+        }
         ui.menu_button(tr("BlendingMode"), |ui| {
             use obsr_core::scene::BlendType as B;
             for (b, k) in [
@@ -1863,6 +1920,50 @@ impl App {
                         }
                     }
                     "dshow_input" => {
+                        // audio of the capture device (dshow "音声出力モード" / custom audio device)
+                        {
+                            let mut custom = s
+                                .get("use_custom_audio_device")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if ui
+                                .checkbox(&mut custom, "カスタム音声デバイスを使用する")
+                                .changed()
+                            {
+                                s.insert("use_custom_audio_device".into(), custom.into());
+                            }
+                            if custom {
+                                if self.in_devices.is_empty() {
+                                    self.in_devices = wasapi::devices(false);
+                                }
+                                let cur = s
+                                    .get("audio_device_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let label = self
+                                    .in_devices
+                                    .iter()
+                                    .find(|d| d.id == cur)
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| "（未選択）".into());
+                                egui::ComboBox::from_label("音声デバイス")
+                                    .selected_text(label)
+                                    .width(320.0)
+                                    .show_ui(ui, |ui| {
+                                        for d in &self.in_devices {
+                                            if ui.selectable_label(d.id == cur, &d.name).clicked() {
+                                                s.insert(
+                                                    "audio_device_id".into(),
+                                                    d.id.clone().into(),
+                                                );
+                                            }
+                                        }
+                                    });
+                            } else {
+                                ui.label(egui::RichText::new("音声は、映像デバイスと同じ名前の録音デバイスから自動で取り込みます").color(crate::theme::TEXT_MUTED));
+                            }
+                        }
                         let cur = s
                             .get("video_device_id")
                             .and_then(|v| v.as_str())
