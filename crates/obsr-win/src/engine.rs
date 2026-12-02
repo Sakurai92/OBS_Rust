@@ -745,7 +745,10 @@ fn create_input(
     settings: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<Box<dyn VideoInput>> {
     match id {
-        "monitor_capture" | "window_capture" | "game_capture" => {
+        "game_capture" => Some(Box::new(crate::game_capture::GameCapture::new(
+            dev, settings, 60, 1,
+        ))),
+        "monitor_capture" | "window_capture" => {
             let cursor = settings
                 .get("capture_cursor")
                 .and_then(|v| v.as_bool())
@@ -757,7 +760,6 @@ fn create_input(
             let target = if id == "monitor_capture" {
                 capture::resolve_monitor(settings).map(|m| CaptureTarget::Monitor(m.handle))
             } else {
-                // game_capture uses the window capture path until the hook is ported
                 settings
                     .get("window")
                     .and_then(|v| v.as_str())

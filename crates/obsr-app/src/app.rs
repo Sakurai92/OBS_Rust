@@ -1894,7 +1894,63 @@ impl App {
                             );
                         }
                         if src.id == "game_capture" {
-                            ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
+                            let mode = s
+                                .get("capture_mode")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("any_fullscreen")
+                                .to_string();
+                            egui::ComboBox::from_label("モード")
+                                .width(300.0)
+                                .selected_text(if mode == "window" {
+                                    "特定のウィンドウをキャプチャ"
+                                } else {
+                                    "フルスクリーンアプリケーションをキャプチャ"
+                                })
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in [
+                                        (
+                                            "any_fullscreen",
+                                            "フルスクリーンアプリケーションをキャプチャ",
+                                        ),
+                                        ("window", "特定のウィンドウをキャプチャ"),
+                                    ] {
+                                        if ui.selectable_label(mode == v, l).clicked() {
+                                            s.insert("capture_mode".into(), v.into());
+                                        }
+                                    }
+                                });
+                            for (k, l, d) in [
+                                ("capture_cursor", "カーソルをキャプチャする", true),
+                                ("allow_transparency", "透過を許可", false),
+                                (
+                                    "limit_framerate",
+                                    "キャプチャのフレームレートを制限する",
+                                    false,
+                                ),
+                                (
+                                    "capture_overlays",
+                                    "サードパーティ製のオーバーレイ (Steamなど) をキャプチャする",
+                                    false,
+                                ),
+                                (
+                                    "anti_cheat_hook",
+                                    "アンチチート互換性フックを使用する",
+                                    true,
+                                ),
+                                (
+                                    "sli_compatibility",
+                                    "SLI/Crossfire キャプチャモード (遅い)",
+                                    false,
+                                ),
+                            ] {
+                                let mut b = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                                if ui.checkbox(&mut b, l).changed() {
+                                    s.insert(k.into(), b.into());
+                                }
+                            }
+                            if obsr_win::game_capture::hook_dir().is_none() {
+                                ui.colored_label(Color32::YELLOW, "OBS Studio のゲームキャプチャフックが見つからないため、ウィンドウキャプチャ（WGC）で取り込みます。フック方式を使うには OBS Studio をインストールしてください。");
+                            }
                         }
                         let cur = s
                             .get("window")
