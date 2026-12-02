@@ -281,6 +281,17 @@ impl Engine {
             } else {
                 0
             },
+            split_secs: if kind == OutputKind::Recording && p.split_file {
+                if p.split_by_size {
+                    // size → time with the configured bitrates (ffmpeg's segmenter splits by time)
+                    let kbps = (p.video_bitrate_kbps + p.audio_bitrate_kbps).max(100) as u64;
+                    ((p.split_mb as u64 * 8 * 1024) / kbps).max(10) as u32
+                } else {
+                    p.split_minutes * 60
+                }
+            } else {
+                0
+            },
             ffmpeg: find_ffmpeg(),
             target,
             width: p.output_width,

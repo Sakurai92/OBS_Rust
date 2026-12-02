@@ -116,6 +116,8 @@ pub struct OutputConfig {
     pub encoded: Option<String>,
     /// Stream delay in seconds (OBS [Output] DelaySec); 0 = off.
     pub delay_secs: u32,
+    /// Recording: start a new file every N seconds (0 = one file).
+    pub split_secs: u32,
 }
 
 impl OutputConfig {
@@ -310,12 +312,42 @@ impl OutputConfig {
                     "ts" | "mpegts" => ("mpegts", &[]),
                     _ => ("matroska", &[]),
                 };
-                a.extend(extra.iter().map(|s| s.to_string()));
-                a.extend([
-                    "-f".to_string(),
-                    fmt.to_string(),
-                    path.display().to_string(),
-                ]);
+                if self.split_secs > 0 {
+                    // OBS names every part with its own start time; the segment
+                    // muxer's strftime pattern gives the same "%CCYY-%MM-%DD %hh-%mm-%ss" names.
+                    let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                    let ext = path
+                        .extension()
+                        .map(|e| e.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "mkv".into());
+                    let pattern = dir.join(format!("%Y-%m-%d %H-%M-%S.{ext}"));
+                    let mut fmt_opts = Vec::new();
+                    if fmt == "mp4" || fmt == "mov" {
+                        fmt_opts.push("-segment_format_options".to_string());
+                        fmt_opts.push("movflags=+faststart".to_string());
+                    }
+                    a.extend([
+                        "-f".to_string(),
+                        "segment".to_string(),
+                        "-segment_time".to_string(),
+                        self.split_secs.to_string(),
+                        "-segment_format".to_string(),
+                        fmt.to_string(),
+                        "-reset_timestamps".to_string(),
+                        "1".to_string(),
+                        "-strftime".to_string(),
+                        "1".to_string(),
+                    ]);
+                    a.extend(fmt_opts);
+                    a.push(pattern.display().to_string());
+                } else {
+                    a.extend(extra.iter().map(|s| s.to_string()));
+                    a.extend([
+                        "-f".to_string(),
+                        fmt.to_string(),
+                        path.display().to_string(),
+                    ]);
+                }
             }
             Target::Segments {
                 dir,
@@ -964,6 +996,7 @@ mod tests {
             audio_bitrate_kbps: 160,
             encoded: None,
             delay_secs: 0,
+            split_secs: 0,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1032,6 +1065,7 @@ mod tests {
             audio_bitrate_kbps: 128,
             encoded: Some("H264".into()),
             delay_secs: 0,
+            split_secs: 0,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let o2 = out.clone();
@@ -1108,6 +1142,7 @@ mod tests {
             audio_bitrate_kbps: 96,
             encoded: None,
             delay_secs: 3,
+            split_secs: 0,
         };
         assert!(cfg.args(1).join(" ").ends_with("-f mpegts pipe:1"));
         let out = FfmpegOutput::start(&cfg).unwrap();
@@ -1164,6 +1199,7 @@ mod tests {
             audio_bitrate_kbps: 96,
             encoded: None,
             delay_secs: 0,
+            split_secs: 0,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![100u8; 160 * 120];
@@ -1242,6 +1278,7 @@ mod tests {
             audio_bitrate_kbps: 128,
             encoded: None,
             delay_secs: 0,
+            split_secs: 0,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];

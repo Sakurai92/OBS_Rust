@@ -504,6 +504,41 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                             }
                         });
                 });
+                ui.checkbox(
+                    &mut p.split_file,
+                    tr("Basic.Settings.Output.EnableSplitFile"),
+                );
+                if p.split_file {
+                    form_row(ui, "", |ui| {
+                        ui.radio_value(
+                            &mut p.split_by_size,
+                            false,
+                            tr("Basic.Settings.Output.SplitFile.TypeTime"),
+                        );
+                        ui.radio_value(
+                            &mut p.split_by_size,
+                            true,
+                            tr("Basic.Settings.Output.SplitFile.TypeSize"),
+                        );
+                    });
+                    if p.split_by_size {
+                        form_row(ui, tr("Basic.Settings.Output.SplitFile.Size"), |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut p.split_mb)
+                                    .range(20..=1048576)
+                                    .suffix(" MB"),
+                            );
+                        });
+                    } else {
+                        form_row(ui, tr("Basic.Settings.Output.SplitFile.Time"), |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut p.split_minutes)
+                                    .range(1..=525600)
+                                    .suffix(" min"),
+                            );
+                        });
+                    }
+                }
             });
             group(ui, "リプレイバッファ", |ui| {
                 ui.checkbox(

@@ -82,6 +82,12 @@ pub struct Profile {
     pub replay_buffer_enabled: bool,
     /// Advanced → Stream Delay ([Output] DelayEnable / DelaySec).
     pub delay_enabled: bool,
+    /// Automatic file splitting ([AdvOut] RecSplitFile, RecSplitFileType
+    /// "Time"/"Size", RecSplitFileTime minutes, RecSplitFileSize MB).
+    pub split_file: bool,
+    pub split_by_size: bool,
+    pub split_minutes: u32,
+    pub split_mb: u32,
     pub delay_secs: u32,
     pub stream_server: String,
     pub stream_key: String,
@@ -110,6 +116,10 @@ impl Default for Profile {
             replay_buffer_seconds: 20,
             replay_buffer_enabled: false,
             delay_enabled: false,
+            split_file: false,
+            split_by_size: false,
+            split_minutes: 15,
+            split_mb: 2048,
             delay_secs: 20,
             stream_server: String::new(),
             stream_key: String::new(),
@@ -124,6 +134,16 @@ impl Profile {
         let mut p = Profile::default();
         p.delay_enabled = ini.get("Output", "DelayEnable") == Some("true");
         p.delay_secs = ini.get_u32("Output", "DelaySec").unwrap_or(20);
+        p.split_file = ini.get("AdvOut", "RecSplitFile") == Some("true");
+        p.split_by_size = ini.get("AdvOut", "RecSplitFileType") == Some("Size");
+        p.split_minutes = ini
+            .get_u32("AdvOut", "RecSplitFileTime")
+            .unwrap_or(15)
+            .max(1);
+        p.split_mb = ini
+            .get_u32("AdvOut", "RecSplitFileSize")
+            .unwrap_or(2048)
+            .max(20);
         let v = "Video";
         p.base_width = ini.get_u32(v, "BaseCX").unwrap_or(p.base_width);
         p.base_height = ini.get_u32(v, "BaseCY").unwrap_or(p.base_height);
@@ -254,6 +274,18 @@ impl Profile {
             if self.delay_enabled { "true" } else { "false" },
         );
         ini.set("Output", "DelaySec", self.delay_secs);
+        ini.set(
+            "AdvOut",
+            "RecSplitFile",
+            if self.split_file { "true" } else { "false" },
+        );
+        ini.set(
+            "AdvOut",
+            "RecSplitFileType",
+            if self.split_by_size { "Size" } else { "Time" },
+        );
+        ini.set("AdvOut", "RecSplitFileTime", self.split_minutes);
+        ini.set("AdvOut", "RecSplitFileSize", self.split_mb);
         ini.set(
             "SimpleOutput",
             "RecRB",
