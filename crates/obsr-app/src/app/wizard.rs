@@ -1,5 +1,5 @@
-//! ツール → 自動構成ウィザード (OBS' AutoConfig, without the bandwidth test:
-//! the bitrate comes from the service's recommended maximum), and
+//! ツール → 自動構成ウィザード (OBS' AutoConfig with the bandwidth test:
+//! a short test stream to each server measures the usable bitrate), and
 //! ヘルプ → 更新を確認 (GitHub releases of OBS_Rust).
 
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,142 @@ pub(super) struct Wizard {
     key: String,
     hardware: bool,
     result: Option<Plan>,
+    /// "帯域幅のテストでビットレートを推定する"
+    bwtest: bool,
+    bw: Option<Arc<Mutex<BwTest>>>,
+}
+
+/// Bandwidth test state (AutoConfigTestPage::TestBandwidthThread).
+#[derive(Default)]
+pub(super) struct BwTest {
+    pub status: String,
+    /// (server name, kbps, connect ms)
+    pub results: Vec<(String, u32, u32)>,
+    pub done: bool,
+    pub failed: bool,
+}
+
+/// Stream a test pattern to each server for 10 s and measure what got through,
+/// like OBS: below 75 % of the starting bitrate → 70 % of the measured value.
+fn run_bandwidth_test(
+    servers: Vec<(String, String)>,
+    key: String,
+    service: String,
+    start_kbps: u32,
+    st: Arc<Mutex<BwTest>>,
+) {
+    use std::io::BufRead;
+    let mut key = key.trim().to_string();
+    if service.starts_with("Twitch") || service.starts_with("Amazon IVS") {
+        key.push_str("?bandwidthtest");
+    } else if service.starts_with("Restream.io") {
+        key.push_str("?test=true");
+    }
+    let ffmpeg = obsr_win::ffmpeg_out::find_ffmpeg();
+    for (name, url) in servers {
+        st.lock().unwrap().status = crate::locale::trf(
+            "Basic.AutoConfig.TestPage.TestingBandwidth.Connecting",
+            &[&name],
+        );
+        let dest = if key.is_empty() {
+            url.clone()
+        } else {
+            format!("{}/{}", url.trim_end_matches('/'), key)
+        };
+        let b = format!("{start_kbps}k");
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "zerolatency",
+            "-b:v",
+            &b,
+            "-maxrate",
+            &b,
+            "-bufsize",
+            &b,
+            "-x264-params",
+            "nal-hrd=cbr",
+            "-g",
+            "60",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-t",
+            "10",
+            "-progress",
+            "pipe:1",
+            "-f",
+            "flv",
+            &dest,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let t0 = std::time::Instant::now();
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let mut first: Option<std::time::Instant> = None;
+        let mut bytes = 0u64;
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(v) = line.strip_prefix("total_size=") {
+                    bytes = v.trim().parse().unwrap_or(bytes);
+                    if bytes > 0 && first.is_none() {
+                        first = Some(std::time::Instant::now());
+                        st.lock().unwrap().status = crate::locale::trf(
+                            "Basic.AutoConfig.TestPage.TestingBandwidth.Server",
+                            &[&name],
+                        );
+                    }
+                }
+                if t0.elapsed().as_secs() > 25 {
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        if let (true, Some(f)) = (ok, first) {
+            let secs = f.elapsed().as_secs_f64().max(1.0);
+            let kbps = (bytes as f64 * 8.0 / 1000.0 / secs) as u32;
+            let bitrate = if kbps < start_kbps * 75 / 100 {
+                kbps * 70 / 100
+            } else {
+                start_kbps
+            };
+            let ms = f.duration_since(t0).as_millis() as u32;
+            st.lock().unwrap().results.push((name, bitrate, ms));
+        }
+    }
+    let mut s = st.lock().unwrap();
+    s.failed = s.results.is_empty();
+    if s.failed {
+        s.status = tr("Basic.AutoConfig.TestPage.TestingBandwidth.ConnectFailed").to_string();
+    }
+    s.done = true;
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -167,6 +303,7 @@ impl App {
             w.key = p.stream_key.clone();
             w.hardware = hw_ok;
             w.use_display = true;
+            w.bwtest = true;
         }
         let (mut apply, mut cancel) = (false, false);
         let (closed, _, _) = dialog(
@@ -359,6 +496,10 @@ impl App {
                                 ui.end_row();
                             });
                         ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut w.bwtest,
+                            tr("Basic.AutoConfig.StreamPage.PerformBandwidthTest"),
+                        );
                         ui.add_enabled(
                             hw_ok,
                             egui::Checkbox::new(
@@ -370,15 +511,92 @@ impl App {
                             "Basic.AutoConfig.StreamPage.PreferHardwareEncoding.ToolTip",
                         ));
                     }
-                    _ => {
+                    _ => 'res: {
                         let base = if w.use_display {
                             disp
                         } else {
                             (p.base_width, p.base_height)
                         };
-                        let max = crate::services::find(&w.service)
-                            .and_then(|s| s.max_video_bitrate)
-                            .unwrap_or(6000);
+                        let svc = crate::services::find(&w.service);
+                        let mut max = svc.and_then(|s| s.max_video_bitrate).unwrap_or(6000);
+                        // bandwidth test (streaming only)
+                        if w.usage == Usage::Stream && w.bwtest && !w.server.is_empty() {
+                            let st =
+                                w.bw.get_or_insert_with(|| {
+                                    let st = Arc::new(Mutex::new(BwTest::default()));
+                                    // the chosen server first, then two more of the service
+                                    let mut servers: Vec<(String, String)> = Vec::new();
+                                    let cur_name = svc
+                                        .and_then(|s| {
+                                            s.servers
+                                                .iter()
+                                                .find(|x| x.1 == w.server)
+                                                .map(|x| x.0.clone())
+                                        })
+                                        .unwrap_or_else(|| w.server.clone());
+                                    servers.push((cur_name, w.server.clone()));
+                                    if let Some(s) = svc {
+                                        for (n, u) in s.servers.iter().filter(|x| x.1 != "auto") {
+                                            if servers.len() >= 3 {
+                                                break;
+                                            }
+                                            if *u != w.server {
+                                                servers.push((n.clone(), u.clone()));
+                                            }
+                                        }
+                                    }
+                                    let (k, sv, st2) =
+                                        (w.key.clone(), w.service.clone(), st.clone());
+                                    let start = max.max(1000);
+                                    std::thread::spawn(move || {
+                                        run_bandwidth_test(servers, k, sv, start, st2)
+                                    });
+                                    st
+                                })
+                                .clone();
+                            let g = st.lock().unwrap();
+                            if !g.done {
+                                title(
+                                    ui,
+                                    tr("Basic.AutoConfig.TestPage"),
+                                    tr("Basic.AutoConfig.TestPage.SubTitle.Testing"),
+                                );
+                                ui.label(tr("Basic.AutoConfig.TestPage.TestingBandwidth"));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(&g.status);
+                                });
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(200));
+                                break 'res;
+                            }
+                            // best: highest bitrate; within 400 kbps the faster connection
+                            let mut best: Option<&(String, u32, u32)> = None;
+                            for r in &g.results {
+                                best = match best {
+                                    None => Some(r),
+                                    Some(b) => {
+                                        let close = (r.1 as i64 - b.1 as i64).abs() < 400;
+                                        if (!close && r.1 > b.1) || (close && r.2 < b.2) {
+                                            Some(r)
+                                        } else {
+                                            Some(b)
+                                        }
+                                    }
+                                };
+                            }
+                            if let Some(b) = best {
+                                max = max.min(b.1).max(500);
+                                if let Some(s) = svc {
+                                    if let Some((_, u)) = s.servers.iter().find(|x| x.0 == b.0) {
+                                        w.server = u.clone();
+                                    }
+                                }
+                            } else if g.failed {
+                                ui.label(RichText::new(&g.status).color(crate::theme::RED2));
+                            }
+                        }
                         let r = plan(base, w.fps, cur_fps, max, w.hardware && hw_ok, w.usage);
                         title(
                             ui,
@@ -452,6 +670,7 @@ impl App {
                         }
                         if w.page > 0 && ui.button(tr("Back")).clicked() {
                             w.page -= 1;
+                            w.bw = None;
                             if w.page == 2 && w.usage != Usage::Stream {
                                 w.page = 1;
                             }
@@ -499,40 +718,231 @@ impl App {
         }
     }
 
-    /// ヘルプ → 更新を確認: latest GitHub release vs this build.
-    pub(super) fn check_updates(&mut self) {
-        let out: Arc<Mutex<Option<String>>> = self.update_result.clone();
+    /// ヘルプ → 更新を確認 / 起動時の自動確認 (EnableAutoUpdates): latest GitHub
+    /// release (pre-releases too on the beta channel) vs this build.
+    pub(super) fn check_updates_with(&mut self, manual: bool) {
+        let out = self.update_result.clone();
+        let found = self.update_found.clone();
+        let beta = self.general.update_branch == "beta";
+        let skip = self.paths.skipped_update();
         std::thread::spawn(move || {
+            let url = if beta {
+                "https://api.github.com/repos/Sakurai92/OBS_Rust/releases?per_page=5"
+            } else {
+                "https://api.github.com/repos/Sakurai92/OBS_Rust/releases/latest"
+            };
             let r = std::process::Command::new("curl.exe")
-                .args([
-                    "-s",
-                    "-L",
-                    "-H",
-                    "User-Agent: OBS_Rust",
-                    "https://api.github.com/repos/Sakurai92/OBS_Rust/releases/latest",
-                ])
+                .args(["-s", "-L", "-H", "User-Agent: OBS_Rust", url])
                 .output();
             let msg = match r {
                 Ok(o) => {
                     let v: serde_json::Value =
                         serde_json::from_slice(&o.stdout).unwrap_or_default();
-                    match v.get("tag_name").and_then(|t| t.as_str()) {
+                    let rel = if beta {
+                        v.get(0).cloned().unwrap_or_default()
+                    } else {
+                        v
+                    };
+                    match rel.get("tag_name").and_then(|t| t.as_str()) {
                         Some(tag) => {
                             let latest = tag.trim_start_matches('v');
-                            if version_newer(latest, env!("CARGO_PKG_VERSION")) {
-                                format!("新しいバージョン {tag} があります（現在 {}）。\nhttps://github.com/Sakurai92/OBS_Rust/releases/latest からダウンロードできます。", env!("CARGO_PKG_VERSION"))
+                            if version_newer(latest, env!("CARGO_PKG_VERSION"))
+                                && (manual || skip.as_deref() != Some(tag))
+                            {
+                                let zip = rel
+                                    .get("assets")
+                                    .and_then(|a| a.as_array())
+                                    .and_then(|a| {
+                                        a.iter().find_map(|x| {
+                                            let n = x.get("name")?.as_str()?;
+                                            n.ends_with(".zip").then(|| {
+                                                x.get("browser_download_url")?.as_str().map(String::from)
+                                            })?
+                                        })
+                                    });
+                                let notes = rel
+                                    .get("body")
+                                    .and_then(|b| b.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                *found.lock().unwrap() = Some(UpdateInfo {
+                                    tag: tag.to_string(),
+                                    zip,
+                                    notes,
+                                    state: String::new(),
+                                });
+                                None
+                            } else if manual {
+                                Some(format!(
+                                    "{}（{}）",
+                                    tr("Updater.NoUpdatesAvailable.Text"),
+                                    env!("CARGO_PKG_VERSION")
+                                ))
                             } else {
-                                format!("最新版です（{}）", env!("CARGO_PKG_VERSION"))
+                                None
                             }
                         }
-                        None => "公開されているリリースが見つかりませんでした（GitHub Actions のビルド成果物をご利用ください）".into(),
+                        None if manual => Some(
+                            "公開されているリリースが見つかりませんでした（GitHub Actions のビルド成果物をご利用ください）".into(),
+                        ),
+                        None => None,
                     }
                 }
-                Err(e) => format!("更新を確認できませんでした: {e}"),
+                Err(e) if manual => Some(format!("更新を確認できませんでした: {e}")),
+                Err(_) => None,
             };
-            *out.lock().unwrap() = Some(msg);
+            if let Some(m) = msg {
+                *out.lock().unwrap() = Some(m);
+            }
         });
     }
+
+    pub(super) fn check_updates(&mut self) {
+        self.check_updates_with(true);
+    }
+
+    /// OBSUpdate dialog: 今すぐ更新 / 後で通知 / バージョンをスキップする.
+    pub(super) fn update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update_found.lock().unwrap().clone() else {
+            return;
+        };
+        let mut answer = 0;
+        egui::Modal::new(egui::Id::new("obs-update")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(tr("Updater.Title")).strong());
+            ui.add_space(6.0);
+            ui.label(format!("{} OBS_Rust {}", tr("Updater.Text"), info.tag));
+            if !info.notes.is_empty() {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&info.notes).color(crate::theme::TEXT_MUTED()));
+                    });
+            }
+            if !info.state.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(&info.state);
+                });
+                return;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        info.zip.is_some(),
+                        egui::Button::new(tr("Updater.UpdateNow")),
+                    )
+                    .clicked()
+                {
+                    answer = 1;
+                }
+                if ui.button(tr("Updater.RemindMeLater")).clicked() {
+                    answer = 2;
+                }
+                if ui.button(tr("Updater.Skip")).clicked() {
+                    answer = 3;
+                }
+            });
+        });
+        match answer {
+            1 => {
+                let zip = info.zip.clone().unwrap_or_default();
+                let found = self.update_found.clone();
+                if let Some(i) = found.lock().unwrap().as_mut() {
+                    i.state = "ダウンロード中…".into();
+                }
+                std::thread::spawn(move || {
+                    let r = install_update(&zip);
+                    let mut f = found.lock().unwrap();
+                    match r {
+                        Ok(()) => {
+                            if let Some(i) = f.as_mut() {
+                                i.state = "更新を適用するため再起動します…".into();
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            if let Some(i) = f.as_mut() {
+                                i.state.clear();
+                                i.notes = format!("更新に失敗しました: {e}");
+                            }
+                        }
+                    }
+                });
+            }
+            2 => *self.update_found.lock().unwrap() = None,
+            3 => {
+                self.paths.skip_update(&info.tag);
+                *self.update_found.lock().unwrap() = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct UpdateInfo {
+    tag: String,
+    zip: Option<String>,
+    notes: String,
+    state: String,
+}
+
+/// Download the release zip, unpack it next to this exe after we exit
+/// (a small script waits for the process, copies the files and restarts).
+fn install_update(url: &str) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("obs-rust-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let zip = dir.join("update.zip");
+    let ok = std::process::Command::new("curl.exe")
+        .args(["-s", "-L", "-f", "-o"])
+        .arg(&zip)
+        .arg(url)
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if !ok {
+        return Err("ダウンロードできませんでした".into());
+    }
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
+    let ok = std::process::Command::new("tar.exe")
+        .arg("-xf")
+        .arg(&zip)
+        .arg("-C")
+        .arg(&files)
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if !ok || !files.join("obs-rust.exe").exists() {
+        return Err("更新ファイルを展開できませんでした".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app_dir = exe.parent().ok_or("exe のフォルダが不明です")?;
+    let script = dir.join("apply.cmd");
+    let pid = std::process::id();
+    std::fs::write(
+        &script,
+        format!(
+            "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" | find \"{pid}\" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\nrobocopy \"{}\" \"{}\" /E /NFL /NDL /NJH /NJS >nul\r\nstart \"\" \"{}\"\r\n",
+            files.display(),
+            app_dir.display(),
+            exe.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.arg("/C").arg(&script);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    }
+    cmd.spawn().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub(super) fn version_newer(a: &str, b: &str) -> bool {

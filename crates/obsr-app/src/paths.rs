@@ -190,6 +190,20 @@ impl Paths {
         )
     }
 
+    /// Updater: release tag the user chose to skip ([General] SkipUpdateVersion)
+    pub fn skipped_update(&self) -> Option<String> {
+        Ini::load(&self.global_ini)
+            .ok()
+            .and_then(|i| i.get("General", "SkipUpdateVersion").map(String::from))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn skip_update(&self, tag: &str) {
+        let mut ini = Ini::load(&self.global_ini).unwrap_or_default();
+        ini.set("General", "SkipUpdateVersion", tag);
+        let _ = std::fs::write(&self.global_ini, ini.to_string());
+    }
+
     /// [Video] AdapterIdx (user config in OBS 31+)
     pub fn load_adapter(&self) -> u32 {
         Ini::load(&self.global_ini)

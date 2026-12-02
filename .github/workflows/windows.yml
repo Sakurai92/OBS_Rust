@@ -13,6 +13,9 @@ concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -44,3 +47,17 @@ jobs:
         with:
           name: obs-rust-windows
           path: dist
+      # tag v*: publish a GitHub release (the in-app updater installs its zip)
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive -Path dist/* -DestinationPath obs-rust-windows.zip
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match "-(beta|rc)") {
+            gh release create $tag obs-rust-windows.zip --title "OBS_Rust $tag" --generate-notes --prerelease
+          } else {
+            gh release create $tag obs-rust-windows.zip --title "OBS_Rust $tag" --generate-notes
+          }

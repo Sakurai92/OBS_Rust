@@ -445,6 +445,7 @@ struct App {
     /// カスタムブラウザドック dialog: (title, url) rows being edited
     browser_docks_edit: Option<Vec<(String, String, String)>>,
     update_result: Arc<std::sync::Mutex<Option<String>>>,
+    update_found: Arc<std::sync::Mutex<Option<wizard::UpdateInfo>>>,
     profile_name: String,
     transform_dialog: bool,
     prompt: Option<(collections::Prompt, String)>,
@@ -569,6 +570,7 @@ impl App {
             browser_docks: Default::default(),
             browser_docks_edit: None,
             update_result: Default::default(),
+            update_found: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
             prompt: None,
@@ -591,6 +593,9 @@ impl App {
         app.general = app.paths.load_general();
         crate::theme::set_appearance(app.general.font_scale, app.general.density);
         app.open_saved_projectors();
+        if app.general.auto_updates {
+            app.check_updates_with(false);
+        }
         app.install_browser_api();
         crate::theme::request(&app.general.theme);
         if app.general.priority != "Normal" {
@@ -4676,6 +4681,7 @@ impl eframe::App for App {
         self.scripts_tick();
         self.scripts_dialog(&ctx);
         self.wizard_dialog(&ctx);
+        self.update_dialog(&ctx);
         self.remux_dialog(&ctx);
         self.log_viewer_dialog(&ctx);
         self.browser_docks_dialog(&ctx);
