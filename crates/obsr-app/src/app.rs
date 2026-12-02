@@ -2636,6 +2636,18 @@ impl App {
             return;
         };
         let mut list = src.filters.clone();
+        let audio_names: Vec<String> = {
+            let c = self.engine.shared.collection.lock();
+            c.global_audio
+                .iter()
+                .map(|g| &g.1)
+                .chain(c.sources.iter().filter(|s| {
+                    s.id.starts_with("wasapi") || s.id == "dshow_input" || s.id == "ffmpeg_source"
+                }))
+                .map(|s| s.name.clone())
+                .filter(|n| *n != name)
+                .collect()
+        };
         let title = crate::locale::trf("Basic.Filters.Title", &[&name]);
         let mut opened = std::mem::take(&mut self.opened_dialogs);
         let (closed, _, _) = dialog(
@@ -2712,6 +2724,29 @@ impl App {
                         } else {
                             let salt = format!("f{}", f.name);
                             props::edit(ui, &salt, &params, &mut f.settings);
+                            if f.id == "compressor_filter" {
+                                let cur = f
+                                    .settings
+                                    .get("sidechain_source")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("none")
+                                    .to_string();
+                                ui.horizontal(|ui| {
+                                    ui.label("サイドチェーン/ダッキングソース");
+                                    egui::ComboBox::from_id_salt(("side", &f.name))
+                                        .selected_text(if cur == "none" { "なし".to_string() } else { cur.clone() })
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(cur == "none", "なし").clicked() {
+                                                f.settings.insert("sidechain_source".into(), "none".into());
+                                            }
+                                            for n in &audio_names {
+                                                if ui.selectable_label(&cur == n, n).clicked() {
+                                                    f.settings.insert("sidechain_source".into(), n.clone().into());
+                                                }
+                                            }
+                                        });
+                                });
+                            }
                         }
                     } else {
                         ui.label("フィルタを選択するか、＋で追加してください。");

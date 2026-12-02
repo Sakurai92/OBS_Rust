@@ -222,11 +222,13 @@ impl SourceAudio {
     /// simplified: gaps are filled with silence, overlaps are trimmed.
     pub fn push(&mut self, sample_rate: u32, ts: u64, planes: &[&[f32]]) {
         if self.filters.is_empty() {
+            crate::audio_filters::publish_sidechain(&self.name, planes);
             return self.push_raw(sample_rate, ts, planes);
         }
         let mut chain = std::mem::take(&mut self.filters);
         let out = chain.run(planes);
         let refs: Vec<&[f32]> = out.iter().map(|p| p.as_slice()).collect();
+        crate::audio_filters::publish_sidechain(&self.name, &refs);
         self.push_raw(sample_rate, ts, &refs);
         self.filters = chain;
     }

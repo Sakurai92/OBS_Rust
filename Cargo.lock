@@ -1785,6 +1785,7 @@ dependencies = [
  "log",
  "nnnoiseless",
  "parking_lot",
+ "realfft",
  "serde",
  "serde_json",
  "sha2",

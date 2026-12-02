@@ -54,6 +54,10 @@ const MASK_TYPES: &[(&str, &str)] = &[
     ("blend_add_filter.effect", "加算"),
     ("blend_sub_filter.effect", "減算"),
 ];
+const NS_METHODS: &[(&str, &str)] = &[
+    ("speex", "Speex (低品質、CPU使用率低)"),
+    ("rnnoise", "RNNoise (高品質、CPU使用率高)"),
+];
 const DETECTORS: &[(&str, &str)] = &[("RMS", "RMS"), ("peak", "ピーク")];
 const PRESETS: &[(&str, &str)] = &[("expander", "エキスパンダー"), ("gate", "ゲート")];
 const SAMPLING: &[(&str, &str)] = &[
@@ -149,7 +153,11 @@ pub fn params(id: &str) -> Vec<Param> {
             p("mid", "中 (dB)", Float(-20.0, 20.0, 0.0)),
             p("low", "低 (dB)", Float(-20.0, 20.0, 0.0)),
         ],
-        "noise_suppress_filter" | "noise_suppress_filter_v2" | "invert_polarity_filter" => vec![],
+        "noise_suppress_filter" | "noise_suppress_filter_v2" => vec![
+            p("method", "方式", Choice(NS_METHODS, "rnnoise")),
+            p("suppress_level", "抑制レベル (Speex, dB)", Int(-60, 0, -30)),
+        ],
+        "invert_polarity_filter" => vec![],
         "color_filter_v2" => vec![
             p("gamma", "ガンマ", Float(-3.0, 3.0, 0.0)),
             p("contrast", "コントラスト", Float(-4.0, 4.0, 0.0)),

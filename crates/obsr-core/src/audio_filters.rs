@@ -65,14 +65,26 @@ pub fn create(
         }),
         "invert_polarity_filter" => Box::new(Invert),
         "noise_gate_filter" => Box::new(NoiseGate::new(s, sr)),
-        "compressor_filter" => Box::new(Compressor::new(
-            sr,
-            f(s, "ratio", 10.0),
-            f(s, "threshold", -18.0),
-            f(s, "attack_time", 6.0),
-            f(s, "release_time", 60.0),
-            f(s, "output_gain", 0.0),
-        )),
+        "compressor_filter" => {
+            let mut c = Compressor::new(
+                sr,
+                f(s, "ratio", 10.0),
+                f(s, "threshold", -18.0),
+                f(s, "attack_time", 6.0),
+                f(s, "release_time", 60.0),
+                f(s, "output_gain", 0.0),
+            );
+            let side = st(s, "sidechain_source", "none");
+            if !side.is_empty() && side != "none" {
+                sidechains()
+                    .lock()
+                    .unwrap()
+                    .entry(side.to_string())
+                    .or_default();
+                c.sidechain = Some(side.to_string());
+            }
+            Box::new(c)
+        }
         // limiter = compressor with slope 1 and 1 µs attack (ATK_TIME 0.001 ms)
         "limiter_filter" => {
             let mut c = Compressor::new(
@@ -90,9 +102,16 @@ pub fn create(
         "upward_compressor_filter" => Box::new(Expander::new(s, sr, channels, true)),
         "basic_eq_filter" => Box::new(Eq::new(s, sr, channels)),
         "noise_suppress_filter" | "noise_suppress_filter_v2" => {
-            // Speex is not ported; RNNoise (OBS' default on 64-bit) is used for both methods.
-            let _ = st(s, "method", "rnnoise");
-            Box::new(NoiseSuppress::new(sample_rate, channels))
+            if st(s, "method", "rnnoise") == "speex" {
+                // OBS' Speex method: spectral suppression down to suppress_level dB
+                Box::new(SpectralSuppress::new(
+                    sample_rate,
+                    channels,
+                    f(s, "suppress_level", -30.0),
+                ))
+            } else {
+                Box::new(NoiseSuppress::new(sample_rate, channels))
+            }
         }
         _ => return EXTERNAL.get().and_then(|f| f(id, s, sample_rate, channels)),
     })
@@ -187,7 +206,31 @@ fn gain_coefficient(sr: f32, time_s: f32) -> f32 {
     (-1.0 / (sr * time_s)).exp()
 }
 
+// ---- compressor sidechain (OBS "サイドチェーン/ダッキングソース")
+fn sidechains() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<f32>>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<f32>>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Called by the mixer with every source's filtered audio; only sources used
+/// as a sidechain are kept (peak of all channels per sample, last block).
+pub fn publish_sidechain(name: &str, planes: &[&[f32]]) {
+    let mut s = sidechains().lock().unwrap();
+    if let Some(buf) = s.get_mut(name) {
+        let n = planes.first().map(|p| p.len()).unwrap_or(0);
+        buf.clear();
+        buf.resize(n, 0.0);
+        for p in planes {
+            for (d, x) in buf.iter_mut().zip(p.iter()) {
+                *d = d.max(x.abs());
+            }
+        }
+    }
+}
+
 struct Compressor {
+    sidechain: Option<String>,
     threshold: f32,
     slope: f32,
     attack: f32,
@@ -206,6 +249,7 @@ impl Compressor {
         out_db: f32,
     ) -> Self {
         Self {
+            sidechain: None,
             threshold,
             slope: 1.0 - 1.0 / ratio.max(1.0),
             attack: gain_coefficient(sr, attack_ms / 1000.0),
@@ -224,7 +268,18 @@ impl AudioFilter for Compressor {
         }
         self.env_buf.clear();
         self.env_buf.resize(n, 0.0);
-        for p in planes.iter() {
+        // sidechain: the envelope follows the other source's audio
+        let side: Option<Vec<f32>> = self.sidechain.as_ref().and_then(|s| {
+            let m = sidechains().lock().unwrap();
+            let b = m.get(s)?;
+            (!b.is_empty()).then(|| (0..n).map(|i| b[i * b.len() / n]).collect())
+        });
+        let side_planes = side.map(|v| vec![v]);
+        let det: &[Vec<f32>] = match &side_planes {
+            Some(s) => s,
+            None => planes,
+        };
+        for p in det.iter() {
             let mut env = self.envelope;
             for (i, &x) in p.iter().enumerate() {
                 let e = x.abs();
@@ -413,6 +468,106 @@ impl AudioFilter for Eq {
 
 /// RNNoise works on 480-sample frames at 48 kHz; samples are buffered so any
 /// packet size works (adds 10 ms latency, like OBS).
+/// Speex-style noise suppression (speex_preprocess: denoise with a maximum
+/// attenuation): STFT with 50% overlapped sqrt-Hann windows, noise power
+/// tracked by minimum statistics, Wiener gain floored at `suppress_level`.
+struct SpectralSuppress {
+    n: usize,
+    fwd: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    inv: std::sync::Arc<dyn realfft::ComplexToReal<f32>>,
+    win: Vec<f32>,
+    floor: f32,
+    ch: Vec<SpecState>,
+}
+struct SpecState {
+    inq: std::collections::VecDeque<f32>,
+    outq: std::collections::VecDeque<f32>,
+    overlap: Vec<f32>,
+    smooth: Vec<f32>,
+    noise: Vec<f32>,
+    min_cur: Vec<f32>,
+    /// decision-directed a priori SNR state (|G|^2 * post SNR of the last frame)
+    prev: Vec<f32>,
+    frames: u32,
+}
+impl SpectralSuppress {
+    fn new(sample_rate: u32, channels: usize, level_db: f32) -> Self {
+        // ~20 ms frames like speex_preprocess at 48 kHz (power of two for the FFT)
+        let n = if sample_rate >= 32000 { 1024 } else { 512 };
+        let mut p = realfft::RealFftPlanner::<f32>::new();
+        let win = (0..n)
+            .map(|i| (std::f32::consts::PI * (i as f32 + 0.5) / n as f32).sin())
+            .collect();
+        let bins = n / 2 + 1;
+        Self {
+            n,
+            fwd: p.plan_fft_forward(n),
+            inv: p.plan_fft_inverse(n),
+            win,
+            floor: db_to_mul(level_db.min(0.0)),
+            ch: (0..channels)
+                .map(|_| SpecState {
+                    inq: std::collections::VecDeque::new(),
+                    // one hop of latency, like the RNNoise path
+                    outq: std::iter::repeat_n(0.0, n / 2).collect(),
+                    overlap: vec![0.0; n / 2],
+                    smooth: vec![0.0; bins],
+                    noise: vec![1e-9; bins],
+                    min_cur: vec![f32::MAX; bins],
+                    prev: vec![0.0; bins],
+                    frames: 0,
+                })
+                .collect(),
+        }
+    }
+}
+impl AudioFilter for SpectralSuppress {
+    fn process(&mut self, planes: &mut [Vec<f32>]) {
+        let (n, hop) = (self.n, self.n / 2);
+        let mut buf = vec![0.0f32; n];
+        let mut spec = self.fwd.make_output_vec();
+        for (p, st) in planes.iter_mut().zip(self.ch.iter_mut()) {
+            st.inq.extend(p.iter().copied());
+            while st.inq.len() >= n {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = st.inq[i] * self.win[i];
+                }
+                st.inq.drain(..hop);
+                let _ = self.fwd.process(&mut buf, &mut spec);
+                st.frames += 1;
+                for (k, c) in spec.iter_mut().enumerate() {
+                    let pw = c.norm_sqr();
+                    st.smooth[k] = 0.7 * st.smooth[k] + 0.3 * pw;
+                    st.min_cur[k] = st.min_cur[k].min(st.smooth[k]);
+                    // minimum statistics over ~1.5 s windows
+                    if st.frames < 8 {
+                        st.noise[k] = st.smooth[k].max(1e-9);
+                    }
+                    let post = pw / st.noise[k].max(1e-12);
+                    let xi = 0.98 * st.prev[k] + 0.02 * (post - 1.0).max(0.0);
+                    let g = (xi / (1.0 + xi)).max(self.floor);
+                    st.prev[k] = g * g * post;
+                    *c *= g / n as f32;
+                }
+                if st.frames % 72 == 0 {
+                    for k in 0..st.noise.len() {
+                        st.noise[k] = (st.min_cur[k] * 2.0).max(1e-9);
+                        st.min_cur[k] = f32::MAX;
+                    }
+                }
+                let _ = self.inv.process(&mut spec, &mut buf);
+                for i in 0..hop {
+                    st.outq.push_back(st.overlap[i] + buf[i] * self.win[i]);
+                    st.overlap[i] = buf[hop + i] * self.win[hop + i];
+                }
+            }
+            for x in p.iter_mut() {
+                *x = st.outq.pop_front().unwrap_or(0.0);
+            }
+        }
+    }
+}
+
 struct NoiseSuppress {
     states: Vec<Box<nnnoiseless::DenoiseState<'static>>>,
     inbuf: Vec<Vec<f32>>,
@@ -518,6 +673,46 @@ impl FilterChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speex_method_attenuates_stationary_noise() {
+        let mut f = SpectralSuppress::new(48000, 1, -30.0);
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.1
+        };
+        let mut in_e = 0.0;
+        let mut out_e = 0.0;
+        for blk in 0..300 {
+            let mut p = vec![(0..480).map(|_| noise()).collect::<Vec<f32>>()];
+            let e: f32 = p[0].iter().map(|x| x * x).sum();
+            f.process(&mut p);
+            if blk > 200 {
+                in_e += e;
+                out_e += p[0].iter().map(|x| x * x).sum::<f32>();
+            }
+        }
+        // white noise only: strongly attenuated
+        assert!(out_e < in_e * 0.1, "{out_e} vs {in_e}");
+        // a tone well above the noise passes
+        let (mut te, mut oe) = (0.0, 0.0);
+        let mut ph = 0.0f32;
+        for blk in 0..100 {
+            let mut p = vec![(0..480)
+                .map(|_| {
+                    ph += 2.0 * std::f32::consts::PI * 440.0 / 48000.0;
+                    0.3 * ph.sin() + noise()
+                })
+                .collect::<Vec<f32>>()];
+            f.process(&mut p);
+            if blk > 20 {
+                te += 480.0 * 0.045;
+                oe += p[0].iter().map(|x| x * x).sum::<f32>();
+            }
+        }
+        assert!(oe > te * 0.7 && oe < te * 1.3, "{oe} vs {te}");
+    }
     use serde_json::json;
 
     fn obj(v: Value) -> Map<String, Value> {
