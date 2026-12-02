@@ -316,7 +316,7 @@ impl Default for GeneralSettings {
             warn_stop_stream: false,
             warn_stop_record: false,
             record_when_streaming: false,
-            keep_recording: true,
+            keep_recording: false,
             replay_when_streaming: false,
             keep_replay: false,
             snapping: true,

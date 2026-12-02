@@ -273,6 +273,7 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                 indent(ui, &mut g.snapping, "Enable", true);
                 let on = g.snapping;
                 form_row(ui, tr("Basic.Settings.General.SnapDistance"), |ui| {
+                    ui.spacing_mut().interact_size = EVec2::new(ui.available_width() - 10.0, 28.0);
                     ui.add_enabled(
                         on,
                         egui::DragValue::new(&mut g.snap_distance)
