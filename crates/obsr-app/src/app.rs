@@ -135,6 +135,7 @@ struct SettingsDraft {
     monitoring: String,
     hotkeys: Vec<(String, String)>,
     websocket: crate::paths::WebSocketConfig,
+    general: crate::paths::GeneralSettings,
     tab: u8,
 }
 
@@ -199,6 +200,12 @@ struct App {
     opened_dialogs: std::collections::HashSet<String>,
     profile_name: String,
     transform_dialog: bool,
+    general: crate::paths::GeneralSettings,
+    /// Pending confirmation (OBS' "配信開始？" etc.): (output, starting).
+    confirm: Option<(OutputKind, bool)>,
+    hidden_from_capture: Option<bool>,
+    /// Outputs started automatically with the stream.
+    auto_started: Vec<OutputKind>,
     /// Source as it was when its properties opened (キャンセル restores it).
     props_orig: Option<Source>,
 }
@@ -285,9 +292,17 @@ impl App {
             opened_dialogs: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
+            general: Default::default(),
+            confirm: None,
+            hidden_from_capture: None,
+            auto_started: Vec::new(),
             props_orig: None,
         };
         app.profile_name = app.paths.profile_name();
+        app.general = app.paths.load_general();
+        if app.general.open_stats_on_startup {
+            app.stats_window = true;
+        }
         let wsc = app.paths.load_websocket();
         app.apply_websocket(&wsc);
         // used by the UI screenshot CI job
@@ -406,7 +421,56 @@ impl App {
         self.engine.shared.studio_mode.load(Ordering::Relaxed)
     }
 
+    /// Start/stop button: asks first when the General settings say so.
     fn toggle_output(&mut self, kind: OutputKind) {
+        let active = self.engine.is_active(kind);
+        let warn = match (kind, active) {
+            (OutputKind::Streaming, false) => self.general.warn_start_stream,
+            (OutputKind::Streaming, true) => self.general.warn_stop_stream,
+            (OutputKind::Recording, true) => self.general.warn_stop_record,
+            _ => false,
+        };
+        if warn {
+            self.confirm = Some((kind, !active));
+        } else {
+            self.toggle_output_now(kind);
+        }
+    }
+
+    fn toggle_output_now(&mut self, kind: OutputKind) {
+        let was = self.engine.is_active(kind);
+        self.toggle_output_inner(kind);
+        if kind != OutputKind::Streaming {
+            return;
+        }
+        let g = self.general.clone();
+        let now = self.engine.is_active(kind);
+        if !was && now {
+            // 配信時に自動的に録画する / リプレイバッファを開始する
+            self.auto_started.clear();
+            if g.record_when_streaming && !self.engine.is_active(OutputKind::Recording) {
+                self.toggle_output_inner(OutputKind::Recording);
+                self.auto_started.push(OutputKind::Recording);
+            }
+            let rb = self.engine.shared.profile.lock().replay_buffer_enabled;
+            if rb && g.replay_when_streaming && !self.engine.is_active(OutputKind::ReplayBuffer) {
+                self.toggle_output_inner(OutputKind::ReplayBuffer);
+                self.auto_started.push(OutputKind::ReplayBuffer);
+            }
+        } else if was && !now {
+            for k in std::mem::take(&mut self.auto_started) {
+                let keep = match k {
+                    OutputKind::Recording => g.keep_recording,
+                    _ => g.keep_replay,
+                };
+                if !keep && self.engine.is_active(k) {
+                    self.toggle_output_inner(k);
+                }
+            }
+        }
+    }
+
+    fn toggle_output_inner(&mut self, kind: OutputKind) {
         if self.engine.is_active(kind) {
             if let Some(p) = self.engine.stop_output(kind) {
                 self.msg(format!(
@@ -466,6 +530,7 @@ impl App {
             monitoring: self.engine.shared.monitoring_device.lock().clone(),
             hotkeys,
             websocket: self.paths.load_websocket(),
+            general: self.general.clone(),
             tab: 0,
         });
     }
@@ -612,15 +677,78 @@ impl App {
                 }
             }
         }
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
         if resp.dragged() {
             if let (Some(d), Some(p)) = (&self.drag, resp.interact_pointer_pos()) {
                 let cp = to_canvas(p);
                 let (id, sp, sc) = (d.item, d.start_pos, d.start_canvas);
+                let g = self.general.clone();
+                let snap_px = g.snap_distance / scale.max(0.01);
+                let (cw, ch) = (cw, ch);
                 self.with_coll(|c| {
                     let cur = c.current_scene.clone();
+                    // other items' boxes for source snapping
+                    let others: Vec<(Vec2, Vec2)> = c
+                        .scene(&cur)
+                        .map(|s| {
+                            s.items
+                                .iter()
+                                .filter(|i| i.id != id && i.visible)
+                                .map(|i| item_box(i))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                        it.pos =
-                            Vec2::new((sp.x + cp.x - sc.x).round(), (sp.y + cp.y - sc.y).round());
+                        let mut pos = Vec2::new(sp.x + cp.x - sc.x, sp.y + cp.y - sc.y);
+                        if g.snapping && !ctrl {
+                            // box of the item at the new position
+                            let (bmin, bmax) = item_box(it);
+                            let off = Vec2::new(pos.x - it.pos.x, pos.y - it.pos.y);
+                            let (lo, hi) = (
+                                Vec2::new(bmin.x + off.x, bmin.y + off.y),
+                                Vec2::new(bmax.x + off.x, bmax.y + off.y),
+                            );
+                            let mut xs: Vec<f32> = Vec::new();
+                            let mut ys: Vec<f32> = Vec::new();
+                            if g.screen_snapping {
+                                xs.extend([0.0, cw]);
+                                ys.extend([0.0, ch]);
+                            }
+                            if g.center_snapping {
+                                xs.push(cw / 2.0);
+                                ys.push(ch / 2.0);
+                            }
+                            if g.source_snapping {
+                                for (a, b) in &others {
+                                    xs.extend([a.x, b.x]);
+                                    ys.extend([a.y, b.y]);
+                                }
+                            }
+                            let best = |edges: [f32; 3], targets: &[f32]| -> Option<f32> {
+                                let mut best: Option<f32> = None;
+                                for e in edges {
+                                    for t in targets {
+                                        let d = t - e;
+                                        if d.abs() <= snap_px
+                                            && best.map(|b| d.abs() < b.abs()).unwrap_or(true)
+                                        {
+                                            best = Some(d);
+                                        }
+                                    }
+                                }
+                                best
+                            };
+                            let mid = Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+                            let cx = if g.center_snapping { mid.x } else { lo.x };
+                            let cy = if g.center_snapping { mid.y } else { lo.y };
+                            if let Some(d) = best([lo.x, hi.x, cx], &xs) {
+                                pos.x += d;
+                            }
+                            if let Some(d) = best([lo.y, hi.y, cy], &ys) {
+                                pos.y += d;
+                            }
+                        }
+                        it.pos = Vec2::new(pos.x.round(), pos.y.round());
                         it.last_width = u32::MAX;
                     }
                 });
@@ -1126,6 +1254,42 @@ impl App {
                 }
             } else if open {
                 self.rename = Some((old, new));
+            }
+        }
+        if let Some((kind, start)) = self.confirm {
+            use crate::locale::tr;
+            let (t, x) = match (kind, start) {
+                (OutputKind::Streaming, true) => ("ConfirmStart.Title", "ConfirmStart.Text"),
+                (OutputKind::Streaming, false) => ("ConfirmStop.Title", "ConfirmStop.Text"),
+                _ => ("ConfirmStopRecord.Title", "ConfirmStopRecord.Text"),
+            };
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("obs-confirm")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(egui::RichText::new(tr(t)).strong());
+                ui.add_space(6.0);
+                ui.label(tr(x));
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(tr("No")).min_size(EVec2::new(80.0, 26.0)))
+                        .clicked()
+                    {
+                        answer = Some(false);
+                    }
+                    if ui
+                        .add(egui::Button::new(tr("Yes")).min_size(EVec2::new(80.0, 26.0)))
+                        .clicked()
+                    {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                self.confirm = None;
+                if a {
+                    self.toggle_output_now(kind);
+                }
             }
         }
         self.props_window(ctx);
@@ -2050,6 +2214,42 @@ fn run_action(engine: &Engine, action: &str) {
     }
 }
 
+/// Bounding box of a scene item on the canvas (min, max).
+fn item_box(it: &obsr_core::SceneItem) -> (Vec2, Vec2) {
+    let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        .map(|(x, y)| it.box_transform.apply(Vec2::new(x, y)));
+    let mut lo = pts[0];
+    let mut hi = pts[0];
+    for p in &pts[1..] {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    (lo, hi)
+}
+
+/// "スクリーンキャプチャからOBSウィンドウを非表示にする":
+/// SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE), as OBS does.
+fn set_capture_exclusion(frame: &eframe::Frame, hide: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let Ok(h) = frame.window_handle() else { return };
+    if let RawWindowHandle::Win32(w) = h.as_raw() {
+        let hwnd = windows::Win32::Foundation::HWND(w.hwnd.get() as _);
+        unsafe {
+            let _ = SetWindowDisplayAffinity(
+                hwnd,
+                if hide {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            );
+        }
+    }
+}
+
 /// A dialog in its own OS window (like OBS' Qt dialogs), centred over the
 /// main window and brought to the front when it opens. Returns
 /// (close requested, OK, cancel) when `buttons` is set.
@@ -2070,6 +2270,7 @@ fn dialog(
         .with_inner_size(size)
         .with_min_inner_size([size[0] * 0.6, size[1] * 0.5])
         .with_minimize_button(false)
+        .with_maximize_button(false)
         .with_taskbar(false)
         .with_active(true);
     if let Some(m) = main {
@@ -2136,7 +2337,11 @@ fn move_in(v: &mut [String], name: &str, delta: i32) {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.hidden_from_capture != Some(self.general.hide_from_capture) {
+            self.hidden_from_capture = Some(self.general.hide_from_capture);
+            set_capture_exclusion(frame, self.general.hide_from_capture);
+        }
         use crate::theme::{BG_WINDOW, BORDER};
         let ctx = ui.ctx().clone();
         let msgs: Vec<String> = std::mem::take(&mut *self.engine.shared.messages.lock());
@@ -2252,6 +2457,8 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.projectors(&ctx);
         self.transform_window(&ctx);
+        self.stats_dialog(&ctx);
+        self.adv_audio_dialog(&ctx);
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) {
             self.save_now();
         }

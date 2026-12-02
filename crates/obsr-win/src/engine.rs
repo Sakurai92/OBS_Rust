@@ -1299,6 +1299,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 a.muted = s.muted;
                 a.mixers = s.mixers;
                 a.balance = s.balance;
+                a.mono = s.flags & 1 != 0;
                 a.sync_offset = s.sync;
                 a.monitoring = s.monitoring_type.clamp(0, 2) as u8;
                 let list: Vec<(String, bool, serde_json::Map<String, serde_json::Value>)> = s

@@ -124,6 +124,7 @@ const SOURCE_KEYS: &[&str] = &[
     "muted",
     "mixers",
     "balance",
+    "flags",
     "sync",
     "monitoring_type",
     "enabled",
@@ -153,6 +154,7 @@ fn load_source(v: &Value) -> Source {
     src.muted = b(v, "muted", false);
     src.mixers = i(v, "mixers", 0x3F) as u32;
     src.balance = f(v, "balance", 0.5) as f32;
+    src.flags = i(v, "flags", 0) as u32;
     src.sync = i(v, "sync", 0);
     src.monitoring_type = i(v, "monitoring_type", 0);
     src.enabled = b(v, "enabled", true);
@@ -338,6 +340,7 @@ impl SceneCollection {
         o.insert("muted".into(), json!(src.muted));
         o.insert("mixers".into(), json!(src.mixers));
         o.insert("balance".into(), json!(src.balance));
+        o.insert("flags".into(), json!(src.flags));
         o.insert("sync".into(), json!(src.sync));
         o.insert("monitoring_type".into(), json!(src.monitoring_type));
         o.insert("enabled".into(), json!(src.enabled));

@@ -75,6 +75,8 @@ pub struct Source {
     pub muted: bool,
     pub mixers: u32,
     pub balance: f32,
+    /// OBS source flags (1 = force mono).
+    pub flags: u32,
     /// ns
     pub sync: i64,
     /// 0 = none, 1 = monitor only, 2 = monitor and output
@@ -100,6 +102,7 @@ impl Source {
             muted: false,
             mixers: 0x3F,
             balance: 0.5,
+            flags: 0,
             sync: 0,
             monitoring_type: 0,
             enabled: true,

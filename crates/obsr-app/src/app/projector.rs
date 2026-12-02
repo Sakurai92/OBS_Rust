@@ -241,3 +241,233 @@ impl App {
         }
     }
 }
+
+impl App {
+    /// View → 統計 (OBSBasicStats): CPU, memory, render time, frames, outputs.
+    pub(super) fn stats_dialog(&mut self, ctx: &egui::Context) {
+        if !self.stats_window {
+            return;
+        }
+        let st = self.engine.shared.stats.lock().clone();
+        let cpu = self.cpu.sample();
+        let mem = obsr_win::engine::process_memory_bytes() as f64 / 1048576.0;
+        let rec = self.engine.output_bytes(OutputKind::Recording);
+        let strm = self.engine.output_bytes(OutputKind::Streaming);
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, _, _) = dialog(
+            ctx,
+            "stats",
+            tr("Basic.Stats"),
+            [640.0, 420.0],
+            &mut opened,
+            false,
+            |ui| {
+                egui::Grid::new("stats-grid")
+                    .num_columns(4)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        let pct = |a: u64, b: u64| {
+                            if b > 0 {
+                                a as f64 * 100.0 / b as f64
+                            } else {
+                                0.0
+                            }
+                        };
+                        ui.label(tr("Basic.Stats.CPUUsage"));
+                        ui.label(format!("{cpu:.1}%"));
+                        ui.label(tr("Basic.Stats.MemoryUsage"));
+                        ui.label(format!("{mem:.1} MB"));
+                        ui.end_row();
+                        ui.label("FPS");
+                        ui.label(format!("{:.2}", st.fps));
+                        ui.label(tr("Basic.Stats.AverageTimeToRender"));
+                        ui.label(format!("{:.1} ms", st.render_ms));
+                        ui.end_row();
+                        ui.label(tr("Basic.Stats.MissedFrames"));
+                        ui.label(format!(
+                            "{} / {} ({:.1}%)",
+                            st.skipped_frames,
+                            st.total_frames,
+                            pct(st.skipped_frames, st.total_frames)
+                        ));
+                        ui.end_row();
+                    });
+                ui.add_space(10.0);
+                ui.separator();
+                egui::Grid::new("stats-out")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for h in [
+                            "",
+                            "Basic.Stats.Status",
+                            "Basic.Stats.MegabytesSent",
+                            "Basic.Stats.Bitrate",
+                        ] {
+                            ui.strong(if h.is_empty() { "" } else { tr(h) });
+                        }
+                        ui.end_row();
+                        ui.label(tr("Basic.Stats.Output.Stream"));
+                        ui.label(tr(if st.streaming_since.is_some() {
+                            "Basic.Stats.Status.Live"
+                        } else {
+                            "Basic.Stats.Status.Inactive"
+                        }));
+                        ui.label(format!("{:.1} MB", strm as f64 / 1048576.0));
+                        ui.label(format!("{} kb/s", st.stream_kbps));
+                        ui.end_row();
+                        ui.label(tr("Basic.Stats.Output.Recording"));
+                        ui.label(tr(if st.recording_since.is_some() {
+                            "Basic.Stats.Status.Recording"
+                        } else {
+                            "Basic.Stats.Status.Inactive"
+                        }));
+                        ui.label(format!("{:.1} MB", rec as f64 / 1048576.0));
+                        ui.label("");
+                        ui.end_row();
+                    });
+            },
+        );
+        self.opened_dialogs = opened;
+        if closed {
+            self.stats_window = false;
+        }
+    }
+}
+
+impl App {
+    /// オーディオの詳細プロパティ (OBSAdvAudio): volume, balance, sync
+    /// offset, monitoring and tracks of every audio source.
+    pub(super) fn adv_audio_dialog(&mut self, ctx: &egui::Context) {
+        if !self.adv_audio {
+            return;
+        }
+        let list: Vec<Source> = {
+            let c = self.engine.shared.collection.lock();
+            c.global_audio
+                .iter()
+                .map(|(_, s)| s.clone())
+                .chain(c.sources.iter().filter(|s| s.has_audio()).cloned())
+                .collect()
+        };
+        let mut edited: Vec<Source> = Vec::new();
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, _, _) = dialog(
+            ctx,
+            "advaudio",
+            tr("Basic.AdvAudio"),
+            [1060.0, 420.0],
+            &mut opened,
+            false,
+            |ui| {
+                egui::Grid::new("adv-audio")
+                    .num_columns(7)
+                    .striped(true)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for h in [
+                            "Basic.AdvAudio.Name",
+                            "Basic.AdvAudio.Volume",
+                            "Basic.AdvAudio.Mono",
+                            "Basic.AdvAudio.Balance",
+                            "Basic.AdvAudio.SyncOffset",
+                            "Basic.AdvAudio.Monitoring",
+                            "Basic.AdvAudio.AudioTracks",
+                        ] {
+                            ui.strong(tr(h));
+                        }
+                        ui.end_row();
+                        for src in &list {
+                            let mut s = src.clone();
+                            ui.label(&s.name);
+                            let mut db = obsr_core::audio::mul_to_db(s.volume).max(-100.0);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut db)
+                                        .range(-100.0..=26.0)
+                                        .speed(0.1)
+                                        .suffix(" dB")
+                                        .fixed_decimals(1),
+                                )
+                                .changed()
+                            {
+                                s.volume = obsr_core::audio::db_to_mul(db);
+                            }
+                            let mut mono = s.flags & 1 != 0; // OBS_SOURCE_FLAG_FORCE_MONO
+                            if ui.checkbox(&mut mono, "").changed() {
+                                s.flags = if mono { s.flags | 1 } else { s.flags & !1 };
+                            }
+                            ui.add(egui::Slider::new(&mut s.balance, 0.0..=1.0).show_value(false));
+                            let mut ms = s.sync / 1_000_000;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ms)
+                                        .range(-950..=20000)
+                                        .suffix(" ms"),
+                                )
+                                .changed()
+                            {
+                                s.sync = ms * 1_000_000;
+                            }
+                            let names = [
+                                "Basic.AdvAudio.Monitoring.None",
+                                "Basic.AdvAudio.Monitoring.MonitorOnly",
+                                "Basic.AdvAudio.Monitoring.Both",
+                            ];
+                            egui::ComboBox::from_id_salt(("mon", &s.name))
+                                .width(170.0)
+                                .selected_text(tr(names[s.monitoring_type.clamp(0, 2) as usize]))
+                                .show_ui(ui, |ui| {
+                                    for (i, n) in names.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut s.monitoring_type,
+                                            i as i64,
+                                            tr(n),
+                                        );
+                                    }
+                                });
+                            ui.horizontal(|ui| {
+                                for t in 0..6 {
+                                    let mut on = s.mixers & (1 << t) != 0;
+                                    if ui.checkbox(&mut on, format!("{}", t + 1)).changed() {
+                                        s.mixers = if on {
+                                            s.mixers | (1 << t)
+                                        } else {
+                                            s.mixers & !(1 << t)
+                                        };
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            if s.volume != src.volume
+                                || s.flags != src.flags
+                                || s.balance != src.balance
+                                || s.sync != src.sync
+                                || s.monitoring_type != src.monitoring_type
+                                || s.mixers != src.mixers
+                            {
+                                edited.push(s);
+                            }
+                        }
+                    });
+            },
+        );
+        self.opened_dialogs = opened;
+        for s in edited {
+            self.with_coll(|c| {
+                if let Some(x) = source_any_mut(c, &s.name) {
+                    x.volume = s.volume;
+                    x.flags = s.flags;
+                    x.balance = s.balance;
+                    x.sync = s.sync;
+                    x.monitoring_type = s.monitoring_type;
+                    x.mixers = s.mixers;
+                }
+            });
+        }
+        if closed {
+            self.adv_audio = false;
+        }
+    }
+}

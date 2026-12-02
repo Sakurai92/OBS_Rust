@@ -208,6 +208,56 @@ impl Paths {
         let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
+    /// Settings → General, stored in global.ini [BasicWindow] with OBS' keys.
+    pub fn load_general(&self) -> GeneralSettings {
+        let ini = Ini::load(&self.global_ini).unwrap_or_default();
+        let mut g = GeneralSettings::default();
+        let b = |k: &str, d: bool| ini.get("BasicWindow", k).map(|v| v == "true").unwrap_or(d);
+        g.open_stats_on_startup = b("OpenStatsOnStartup", g.open_stats_on_startup);
+        g.hide_from_capture = b("HideOBSWindowsFromCapture", g.hide_from_capture);
+        g.warn_start_stream = b("WarnBeforeStartingStream", g.warn_start_stream);
+        g.warn_stop_stream = b("WarnBeforeStoppingStream", g.warn_stop_stream);
+        g.warn_stop_record = b("WarnBeforeStoppingRecord", g.warn_stop_record);
+        g.record_when_streaming = b("RecordWhenStreaming", g.record_when_streaming);
+        g.keep_recording = b("KeepRecordingWhenStreamStops", g.keep_recording);
+        g.replay_when_streaming = b("ReplayBufferWhileStreaming", g.replay_when_streaming);
+        g.keep_replay = b("KeepReplayBufferStreamStops", g.keep_replay);
+        g.snapping = b("SnappingEnabled", g.snapping);
+        g.screen_snapping = b("ScreenSnapping", g.screen_snapping);
+        g.source_snapping = b("SourceSnapping", g.source_snapping);
+        g.center_snapping = b("CenterSnapping", g.center_snapping);
+        if let Some(v) = ini
+            .get("BasicWindow", "SnapDistance")
+            .and_then(|v| v.parse().ok())
+        {
+            g.snap_distance = v;
+        }
+        g.projector_on_top = b("ProjectorAlwaysOnTop", g.projector_on_top);
+        g
+    }
+
+    pub fn save_general(&self, g: &GeneralSettings) {
+        let mut ini = Ini::load(&self.global_ini).unwrap_or_default();
+        let mut set =
+            |k: &str, v: bool| ini.set("BasicWindow", k, if v { "true" } else { "false" });
+        set("OpenStatsOnStartup", g.open_stats_on_startup);
+        set("HideOBSWindowsFromCapture", g.hide_from_capture);
+        set("WarnBeforeStartingStream", g.warn_start_stream);
+        set("WarnBeforeStoppingStream", g.warn_stop_stream);
+        set("WarnBeforeStoppingRecord", g.warn_stop_record);
+        set("RecordWhenStreaming", g.record_when_streaming);
+        set("KeepRecordingWhenStreamStops", g.keep_recording);
+        set("ReplayBufferWhileStreaming", g.replay_when_streaming);
+        set("KeepReplayBufferStreamStops", g.keep_replay);
+        set("SnappingEnabled", g.snapping);
+        set("ScreenSnapping", g.screen_snapping);
+        set("SourceSnapping", g.source_snapping);
+        set("CenterSnapping", g.center_snapping);
+        set("ProjectorAlwaysOnTop", g.projector_on_top);
+        ini.set("BasicWindow", "SnapDistance", g.snap_distance);
+        let _ = std::fs::write(&self.global_ini, ini.to_string());
+    }
+
     pub fn save_collection(&self, c: &SceneCollection) {
         if let Some(d) = self.collection_file.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -233,6 +283,48 @@ impl Default for WebSocketConfig {
             port: 4455,
             auth: true,
             password: String::new(),
+        }
+    }
+}
+
+/// OBS' Settings → General options (same defaults as OBS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneralSettings {
+    pub open_stats_on_startup: bool,
+    pub hide_from_capture: bool,
+    pub warn_start_stream: bool,
+    pub warn_stop_stream: bool,
+    pub warn_stop_record: bool,
+    pub record_when_streaming: bool,
+    pub keep_recording: bool,
+    pub replay_when_streaming: bool,
+    pub keep_replay: bool,
+    pub snapping: bool,
+    pub snap_distance: f32,
+    pub screen_snapping: bool,
+    pub source_snapping: bool,
+    pub center_snapping: bool,
+    pub projector_on_top: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            open_stats_on_startup: false,
+            hide_from_capture: false,
+            warn_start_stream: false,
+            warn_stop_stream: false,
+            warn_stop_record: false,
+            record_when_streaming: false,
+            keep_recording: true,
+            replay_when_streaming: false,
+            keep_replay: false,
+            snapping: true,
+            snap_distance: 5.0,
+            screen_snapping: true,
+            source_snapping: true,
+            center_snapping: false,
+            projector_on_top: false,
         }
     }
 }

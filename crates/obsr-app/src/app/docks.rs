@@ -1225,7 +1225,7 @@ impl App {
             } else {
                 "Basic.AudioMixer.Category.Active"
             }),
-            FontId::new(9.0, theme::bold()),
+            FontId::new(10.0, theme::bold()),
             TEXT,
         );
         // name + dropdown (VolumeName)
@@ -1252,7 +1252,7 @@ impl App {
             Pos2::new(name_r.min.x + 4.0, name_r.center().y),
             Align2::LEFT_CENTER,
             &s.name,
-            FontId::proportional(FONT_SMALL),
+            FontId::proportional(12.0),
             if s.muted { TEXT_MUTED } else { TEXT },
         );
         let a = Pos2::new(name_r.max.x - 9.0, name_r.center().y);

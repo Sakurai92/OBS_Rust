@@ -74,6 +74,7 @@ impl App {
             egui::ViewportBuilder::default()
                 .with_title(tr("Settings"))
                 .with_minimize_button(false)
+                .with_maximize_button(false)
                 .with_taskbar(false)
                 .with_active(true)
                 .with_inner_size([900.0, 640.0])
@@ -182,6 +183,8 @@ impl App {
         self.paths.save_hotkeys(&d.hotkeys);
         self.apply_hotkeys(&d.hotkeys);
         self.paths.save_websocket(&d.websocket);
+        self.paths.save_general(&d.general);
+        self.general = d.general.clone();
         self.apply_websocket(&d.websocket);
     }
 }
@@ -190,13 +193,120 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
     let p = &mut d.profile;
     match d.tab {
         0 => {
+            let g = &mut d.general;
+            let indent = |ui: &mut Ui, v: &mut bool, key: &str, enabled: bool| {
+                ui.horizontal(|ui| {
+                    ui.add_space(208.0);
+                    ui.add_enabled(enabled, egui::Checkbox::new(v, tr(key)));
+                });
+            };
             group(ui, tr("Basic.Settings.General"), |ui| {
                 form_row(ui, tr("Basic.Settings.General.Language"), |ui| {
-                    ui.label("日本語 - Japanese");
+                    egui::ComboBox::from_id_salt("lang")
+                        .width(ui.available_width() - 10.0)
+                        .selected_text("日本語")
+                        .show_ui(ui, |ui| {
+                            let _ = ui.selectable_label(true, "日本語");
+                        });
                 });
+                indent(
+                    ui,
+                    &mut g.open_stats_on_startup,
+                    "Basic.Settings.General.OpenStatsOnStartup",
+                    true,
+                );
+                indent(
+                    ui,
+                    &mut g.hide_from_capture,
+                    "Basic.Settings.General.HideOBSWindowsFromCapture",
+                    true,
+                );
             });
             group(ui, tr("Basic.Settings.Output"), |ui| {
-                ui.label("OBS_Rust は OBS Studio の設定ファイル（basic.ini / シーンコレクション）と互換です。");
+                indent(
+                    ui,
+                    &mut g.warn_start_stream,
+                    "Basic.Settings.General.WarnBeforeStartingStream",
+                    true,
+                );
+                indent(
+                    ui,
+                    &mut g.warn_stop_stream,
+                    "Basic.Settings.General.WarnBeforeStoppingStream",
+                    true,
+                );
+                indent(
+                    ui,
+                    &mut g.warn_stop_record,
+                    "Basic.Settings.General.WarnBeforeStoppingRecord",
+                    true,
+                );
+                indent(
+                    ui,
+                    &mut g.record_when_streaming,
+                    "Basic.Settings.General.RecordWhenStreaming",
+                    true,
+                );
+                let rws = g.record_when_streaming;
+                indent(
+                    ui,
+                    &mut g.keep_recording,
+                    "Basic.Settings.General.KeepRecordingWhenStreamStops",
+                    rws,
+                );
+                let rb = d.profile.replay_buffer_enabled;
+                indent(
+                    ui,
+                    &mut g.replay_when_streaming,
+                    "Basic.Settings.General.ReplayBufferWhileStreaming",
+                    rb,
+                );
+                let rbs = rb && g.replay_when_streaming;
+                indent(
+                    ui,
+                    &mut g.keep_replay,
+                    "Basic.Settings.General.KeepReplayBufferStreamStops",
+                    rbs,
+                );
+            });
+            group(ui, tr("Basic.Settings.General.Snapping"), |ui| {
+                indent(ui, &mut g.snapping, "Enable", true);
+                let on = g.snapping;
+                form_row(ui, tr("Basic.Settings.General.SnapDistance"), |ui| {
+                    ui.add_enabled(
+                        on,
+                        egui::DragValue::new(&mut g.snap_distance)
+                            .range(1.0..=100.0)
+                            .speed(0.5)
+                            .fixed_decimals(1),
+                    );
+                });
+                indent(
+                    ui,
+                    &mut g.screen_snapping,
+                    "Basic.Settings.General.ScreenSnapping",
+                    on,
+                );
+                indent(
+                    ui,
+                    &mut g.source_snapping,
+                    "Basic.Settings.General.SourceSnapping",
+                    on,
+                );
+                indent(
+                    ui,
+                    &mut g.center_snapping,
+                    "Basic.Settings.General.CenterSnapping",
+                    on,
+                );
+            });
+            group(ui, tr("Basic.Settings.General.Projectors"), |ui| {
+                indent(
+                    ui,
+                    &mut g.projector_on_top,
+                    "Basic.Settings.General.ProjectorAlwaysOnTop",
+                    true,
+                );
             });
         }
         1 => {

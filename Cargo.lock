@@ -1702,6 +1702,7 @@ dependencies = [
  "log",
  "obsr-core",
  "obsr-win",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "windows",
