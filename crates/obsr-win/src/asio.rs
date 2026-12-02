@@ -361,14 +361,16 @@ pub fn input_names(driver: &str) -> Vec<String> {
     {
         return v.clone();
     }
-    let v = query_input_names(driver);
-    if !v.is_empty() {
-        CACHE
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Default::default)
-            .insert(driver.to_string(), v.clone());
+    // not while the driver is in use (it would return nothing); else cache
+    if RUN.lock().unwrap().is_some() {
+        return Vec::new();
     }
+    let v = query_input_names(driver);
+    CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(driver.to_string(), v.clone());
     v
 }
 
