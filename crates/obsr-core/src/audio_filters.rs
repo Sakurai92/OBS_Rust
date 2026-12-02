@@ -33,10 +33,22 @@ pub const AUDIO_FILTERS: &[(&str, &str)] = &[
     ("upward_compressor_filter", "アップワードコンプレッサー"),
     ("basic_eq_filter", "3バンドイコライザー"),
     ("invert_polarity_filter", "極性反転"),
+    ("vst_filter", "VST 2.x プラグイン"),
 ];
 
 pub fn is_audio_filter(id: &str) -> bool {
-    AUDIO_FILTERS.iter().any(|(i, _)| *i == id) || id == "noise_suppress_filter"
+    AUDIO_FILTERS.iter().any(|(i, _)| *i == id)
+        || id == "noise_suppress_filter"
+        || id == "vst_filter"
+}
+
+/// Filters implemented outside obsr-core (VST 2.x on Windows).
+pub type ExternalFactory =
+    fn(&str, &Map<String, Value>, u32, usize) -> Option<Box<dyn AudioFilter>>;
+static EXTERNAL: std::sync::OnceLock<ExternalFactory> = std::sync::OnceLock::new();
+
+pub fn set_external_factory(f: ExternalFactory) {
+    let _ = EXTERNAL.set(f);
 }
 
 /// Create a filter from its OBS id and settings. `None` for unknown ids.
@@ -82,7 +94,7 @@ pub fn create(
             let _ = st(s, "method", "rnnoise");
             Box::new(NoiseSuppress::new(sample_rate, channels))
         }
-        _ => return None,
+        _ => return EXTERNAL.get().and_then(|f| f(id, s, sample_rate, channels)),
     })
 }
 

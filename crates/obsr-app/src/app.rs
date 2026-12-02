@@ -2279,7 +2279,9 @@ impl App {
                     if let Some(f) = sel.and_then(|i| list.get_mut(i)) {
                         ui.strong(&f.name);
                         let params = props::params(&f.id);
-                        if params.is_empty() {
+                        if f.id == "vst_filter" {
+                            vst_props(ui, &format!("{}/{}", name, f.name), &mut f.settings);
+                        } else if params.is_empty() {
                             ui.label(match f.id.as_str() {
                                 "noise_suppress_filter" | "noise_suppress_filter_v2" => "RNNoise（高品質）でノイズを抑制します。",
                                 "invert_polarity_filter" => "音声の極性を反転します。",
@@ -2940,6 +2942,84 @@ fn dialog(
     (closed, ok, cancel)
 }
 
+/// obs-vst's properties: plug-in list, open/close interface, open when active.
+fn vst_props(ui: &mut egui::Ui, key: &str, s: &mut serde_json::Map<String, serde_json::Value>) {
+    use crate::locale::tr;
+    static PLUGINS: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> =
+        std::sync::OnceLock::new();
+    let plugins = PLUGINS.get_or_init(obsr_win::vst::scan);
+    let cur = s
+        .get("plugin_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cur_name = plugins
+        .iter()
+        .find(|p| p.1.to_string_lossy() == cur)
+        .map(|p| p.0.clone())
+        .unwrap_or_else(|| {
+            std::path::Path::new(&cur)
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+    ui.horizontal(|ui| {
+        ui.label(tr("VstPlugin"));
+        egui::ComboBox::from_id_salt(("vst", key))
+            .width(300.0)
+            .selected_text(cur_name)
+            .show_ui(ui, |ui| {
+                if plugins.is_empty() {
+                    ui.label("VST フォルダにプラグインが見つかりません");
+                }
+                for (n, p) in plugins {
+                    let ps = p.to_string_lossy().into_owned();
+                    if ui.selectable_label(ps == cur, n).clicked() {
+                        s.insert("plugin_path".into(), ps.into());
+                        s.remove("chunk_data");
+                        s.remove("chunk_hash");
+                    }
+                }
+            });
+        if ui.button(tr("Browse")).clicked() {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("VST 2.x", &["dll"])
+                .pick_file()
+            {
+                s.insert(
+                    "plugin_path".into(),
+                    p.to_string_lossy().into_owned().into(),
+                );
+                s.remove("chunk_data");
+                s.remove("chunk_hash");
+            }
+        }
+    });
+    if obsr_win::vst::editor_open(key) {
+        if ui.button(tr("ClosePluginInterface")).clicked() {
+            obsr_win::vst::close_editor(key);
+        }
+    } else if ui.button(tr("OpenPluginInterface")).clicked() {
+        if let Err(e) = obsr_win::vst::open_editor(key) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::unique(("vst-err", key)), e));
+        }
+    }
+    if let Some(e) = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::unique(("vst-err", key))))
+    {
+        ui.label(egui::RichText::new(e).color(crate::theme::RED2));
+    }
+    let mut b = s
+        .get("open_when_active_vst_settings")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if ui.checkbox(&mut b, tr("OpenInterfaceWhenActive")).changed() {
+        s.insert("open_when_active_vst_settings".into(), b.into());
+    }
+}
+
 fn move_in(v: &mut [String], name: &str, delta: i32) {
     if let Some(i) = v.iter().position(|x| x == name) {
         let j = (i as i32 + delta).clamp(0, v.len() as i32 - 1) as usize;
@@ -3067,6 +3147,22 @@ impl eframe::App for App {
                 }
             });
         self.tools_tick();
+        // VST editors closed: store the plug-in state like obs-vst's vst_save
+        for (key, path, chunk) in obsr_win::vst::take_chunk_updates() {
+            if let Some((src, filter)) = key.split_once('/') {
+                let (src, filter) = (src.to_string(), filter.to_string());
+                self.with_coll(|c| {
+                    if let Some(f) = source_any_mut(c, &src)
+                        .and_then(|s| s.filters.iter_mut().find(|f| f.name == filter))
+                    {
+                        f.settings
+                            .insert("plugin_path".into(), path.replace('\\', "/").into());
+                        f.settings.insert("chunk_data".into(), chunk.into());
+                        f.settings.insert("chunk_hash".into(), "".into());
+                    }
+                });
+            }
+        }
         self.tools_dialogs(&ctx);
         self.scripts_tick();
         self.scripts_dialog(&ctx);

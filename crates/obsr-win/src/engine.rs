@@ -146,6 +146,7 @@ fn replay_dir() -> PathBuf {
 
 impl Engine {
     pub fn start(collection: SceneCollection, profile: Profile) -> Self {
+        obsr_core::audio_filters::set_external_factory(crate::vst::create_filter);
         let encoder = VideoEncoder::from_obs_id(&profile.stream_encoder);
         let shared = Arc::new(Shared {
             collection: Mutex::new(collection),
@@ -1482,7 +1483,14 @@ fn audio_thread(shared: &Arc<Shared>) {
                     .filters
                     .iter()
                     .filter(|f| obsr_core::audio_filters::is_audio_filter(&f.id))
-                    .map(|f| (f.id.clone(), f.enabled, f.settings.clone()))
+                    .map(|f| {
+                        let mut set = f.settings.clone();
+                        if f.id == "vst_filter" {
+                            // identifies the plug-in instance across chain rebuilds
+                            set.insert("__key".into(), format!("{}/{}", s.name, f.name).into());
+                        }
+                        (f.id.clone(), f.enabled, set)
+                    })
                     .collect();
                 a.filters.sync(&list, rate, p.channels);
             }

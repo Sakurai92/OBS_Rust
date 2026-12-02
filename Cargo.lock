@@ -1805,6 +1805,7 @@ dependencies = [
 name = "obsr-win"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "image",
  "log",
  "obsr-core",

@@ -32,6 +32,8 @@ pub mod sources;
 #[cfg(windows)]
 pub mod virtualcam;
 #[cfg(windows)]
+pub mod vst;
+#[cfg(windows)]
 pub mod wasapi;
 
 #[cfg(windows)]
