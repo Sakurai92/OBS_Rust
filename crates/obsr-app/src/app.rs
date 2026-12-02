@@ -127,6 +127,153 @@ struct Drag {
     item: i64,
     start_pos: Vec2,
     start_canvas: Vec2,
+    mode: DragMode,
+    /// The item when the drag began (handles work from this state).
+    start: Option<obsr_core::SceneItem>,
+}
+
+/// What a preview drag does (OBSBasicPreview: move / stretch / crop / rotate).
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode {
+    Move,
+    /// Handle position in box units (0, 0.5, 1).
+    Stretch(f32, f32),
+    Crop(f32, f32),
+    Rotate,
+}
+
+const HANDLES: [(f32, f32); 8] = [
+    (0.0, 0.0),
+    (0.5, 0.0),
+    (1.0, 0.0),
+    (1.0, 0.5),
+    (1.0, 1.0),
+    (0.5, 1.0),
+    (0.0, 1.0),
+    (0.0, 0.5),
+];
+
+/// Port of OBSBasicPreview::StretchItem / CropItem / RotateItem, computed
+/// from the item as it was when the drag started.
+fn handle_drag(
+    start: &obsr_core::SceneItem,
+    mode: DragMode,
+    cp: Vec2,
+    start_cp: Vec2,
+    shift: bool,
+) -> obsr_core::SceneItem {
+    let mut it = start.clone();
+    let (w, h) = (start.last_width, start.last_height);
+    let Some(inv) = start.box_transform.inverse() else {
+        return it;
+    };
+    let uv = inv.apply(cp);
+    let anchor_of = |hx: f32, hy: f32| {
+        Vec2::new(
+            if hx == 0.5 { 0.5 } else { 1.0 - hx },
+            if hy == 0.5 { 0.5 } else { 1.0 - hy },
+        )
+    };
+    match mode {
+        DragMode::Move => {}
+        DragMode::Stretch(hx, hy) => {
+            let mut fx = if hx == 1.0 {
+                uv.x
+            } else if hx == 0.0 {
+                1.0 - uv.x
+            } else {
+                1.0
+            };
+            let mut fy = if hy == 1.0 {
+                uv.y
+            } else if hy == 0.0 {
+                1.0 - uv.y
+            } else {
+                1.0
+            };
+            if hx != 0.5 && hy != 0.5 && !shift {
+                // corners keep the aspect ratio (Shift frees it), like OBS
+                let f = if (fx - 1.0).abs() > (fy - 1.0).abs() {
+                    fx
+                } else {
+                    fy
+                };
+                fx = f;
+                fy = f;
+            }
+            if fx.abs() < 0.001 {
+                fx = 0.001;
+            }
+            if fy.abs() < 0.001 {
+                fy = 0.001;
+            }
+            if it.bounds_type == BoundsType::None {
+                it.scale = Vec2::new(it.scale.x * fx, it.scale.y * fy);
+            } else {
+                it.bounds = Vec2::new(
+                    (it.bounds.x * fx).abs().max(1.0),
+                    (it.bounds.y * fy).abs().max(1.0),
+                );
+            }
+            let a = anchor_of(hx, hy);
+            let before = start.box_transform.apply(a);
+            it.update_transform(w, h);
+            let after = it.box_transform.apply(a);
+            it.pos = Vec2::new(it.pos.x + before.x - after.x, it.pos.y + before.y - after.y);
+        }
+        DragMode::Crop(hx, hy) => {
+            let cw = w.saturating_sub(start.crop.left + start.crop.right) as f32;
+            let ch = h.saturating_sub(start.crop.top + start.crop.bottom) as f32;
+            let clampc = |v: f32, max: f32| v.round().clamp(0.0, max.max(0.0)) as u32;
+            if hx == 0.0 {
+                it.crop.left = clampc(
+                    start.crop.left as f32 + uv.x * cw,
+                    (w - start.crop.right) as f32 - 1.0,
+                );
+            } else if hx == 1.0 {
+                it.crop.right = clampc(
+                    start.crop.right as f32 + (1.0 - uv.x) * cw,
+                    (w - start.crop.left) as f32 - 1.0,
+                );
+            }
+            if hy == 0.0 {
+                it.crop.top = clampc(
+                    start.crop.top as f32 + uv.y * ch,
+                    (h - start.crop.bottom) as f32 - 1.0,
+                );
+            } else if hy == 1.0 {
+                it.crop.bottom = clampc(
+                    start.crop.bottom as f32 + (1.0 - uv.y) * ch,
+                    (h - start.crop.top) as f32 - 1.0,
+                );
+            }
+            let a = anchor_of(hx, hy);
+            let before = start.box_transform.apply(a);
+            it.update_transform(w, h);
+            let after = it.box_transform.apply(a);
+            it.pos = Vec2::new(it.pos.x + before.x - after.x, it.pos.y + before.y - after.y);
+        }
+        DragMode::Rotate => {
+            let c = start.box_transform.apply(Vec2::new(0.5, 0.5));
+            let a0 = (start_cp.y - c.y).atan2(start_cp.x - c.x);
+            let a1 = (cp.y - c.y).atan2(cp.x - c.x);
+            let mut rot = start.rot + (a1 - a0).to_degrees();
+            if shift {
+                rot = (rot / 15.0).round() * 15.0;
+            } else {
+                // snap near multiples of 45 degrees
+                let r45 = (rot / 45.0).round() * 45.0;
+                if (rot - r45).abs() < 2.0 {
+                    rot = r45;
+                }
+            }
+            it.rot = rot.rem_euclid(360.0);
+            it.update_transform(w, h);
+            let after = it.box_transform.apply(Vec2::new(0.5, 0.5));
+            it.pos = Vec2::new(it.pos.x + c.x - after.x, it.pos.y + c.y - after.y);
+        }
+    }
+    it
 }
 
 struct SettingsDraft {
@@ -654,7 +801,78 @@ impl App {
         let to_canvas = |p: Pos2| Vec2::new((p.x - rect.min.x) / scale, (p.y - rect.min.y) / scale);
         let to_screen = |v: Vec2| Pos2::new(rect.min.x + v.x * scale, rect.min.y + v.y * scale);
 
-        if resp.drag_started() || resp.clicked() {
+        // handle under the pointer (selected item only)
+        let handle_at = |app: &Self, p: Pos2| -> Option<DragMode> {
+            let id = app.selected_item?;
+            let c = app.engine.shared.collection.lock();
+            let it = c
+                .scene(&c.current_scene)?
+                .items
+                .iter()
+                .find(|i| i.id == id)?;
+            if it.locked {
+                return None;
+            }
+            let top = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.0)));
+            let ctr = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.5)));
+            let dir = (top - ctr).normalized();
+            if (top + dir * 20.0 - p).length() < 7.0 {
+                return Some(DragMode::Rotate);
+            }
+            for (hx, hy) in HANDLES {
+                let q = to_screen(it.box_transform.apply(Vec2::new(hx, hy)));
+                if (q - p).length() < 7.0 {
+                    return Some(DragMode::Stretch(hx, hy));
+                }
+            }
+            None
+        };
+        if let Some(p) = ui.ctx().pointer_hover_pos() {
+            if resp.hovered() && self.drag.is_none() {
+                match handle_at(self, p) {
+                    Some(DragMode::Rotate) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+                    Some(DragMode::Stretch(hx, hy)) => ui.ctx().set_cursor_icon(if hx == 0.5 {
+                        egui::CursorIcon::ResizeVertical
+                    } else if hy == 0.5 {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else if (hx == 0.0) == (hy == 0.0) {
+                        egui::CursorIcon::ResizeNwSe
+                    } else {
+                        egui::CursorIcon::ResizeNeSw
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        let handle_hit = if resp.drag_started() && !self.preview_locked {
+            resp.interact_pointer_pos().and_then(|p| handle_at(self, p))
+        } else {
+            None
+        };
+        if let (Some(mode), Some(id), Some(p)) =
+            (handle_hit, self.selected_item, resp.interact_pointer_pos())
+        {
+            let start = {
+                let c = self.engine.shared.collection.lock();
+                c.scene(&c.current_scene)
+                    .and_then(|s| s.items.iter().find(|i| i.id == id))
+                    .cloned()
+            };
+            let alt = ui.input(|i| i.modifiers.alt);
+            let mode = match mode {
+                DragMode::Stretch(hx, hy) if alt => DragMode::Crop(hx, hy),
+                m => m,
+            };
+            if let Some(st) = start.filter(|s| s.last_width > 0 && s.last_width < 1 << 20) {
+                self.drag = Some(Drag {
+                    item: id,
+                    start_pos: st.pos,
+                    start_canvas: to_canvas(p),
+                    mode,
+                    start: Some(st),
+                });
+            }
+        } else if resp.drag_started() || resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let cp = to_canvas(p);
                 let hit = {
@@ -673,12 +891,41 @@ impl App {
                         item: id,
                         start_pos: pos,
                         start_canvas: cp,
+                        mode: DragMode::Move,
+                        start: None,
                     });
                 }
             }
         }
         let ctrl = ui.input(|i| i.modifiers.ctrl);
-        if resp.dragged() {
+        let shift = ui.input(|i| i.modifiers.shift);
+        if let (true, Some(d), Some(p)) = (resp.dragged(), &self.drag, resp.interact_pointer_pos())
+        {
+            if let (Some(st), m) = (&d.start, d.mode) {
+                if m != DragMode::Move {
+                    let new = handle_drag(st, m, to_canvas(p), d.start_canvas, shift);
+                    let id = d.item;
+                    self.with_coll(|c| {
+                        let cur = c.current_scene.clone();
+                        if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                            it.pos = new.pos;
+                            it.scale = new.scale;
+                            it.bounds = new.bounds;
+                            it.rot = new.rot;
+                            it.crop = new.crop;
+                            it.last_width = u32::MAX;
+                        }
+                    });
+                }
+            }
+        }
+        if resp.dragged()
+            && self
+                .drag
+                .as_ref()
+                .map(|d| d.mode == DragMode::Move)
+                .unwrap_or(false)
+        {
             if let (Some(d), Some(p)) = (&self.drag, resp.interact_pointer_pos()) {
                 let cp = to_canvas(p);
                 let (id, sp, sc) = (d.item, d.start_pos, d.start_canvas);
@@ -794,16 +1041,41 @@ impl App {
                         .iter()
                         .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
                         .collect();
+                    let red = Color32::from_rgb(255, 64, 64);
                     for i in 0..4 {
-                        painter.line_segment(
-                            [pts[i], pts[(i + 1) % 4]],
-                            Stroke::new(1.5, Color32::from_rgb(255, 64, 64)),
-                        );
-                        painter.rect_filled(
-                            Rect::from_center_size(pts[i], EVec2::splat(6.0)),
-                            0.0,
-                            Color32::from_rgb(255, 64, 64),
-                        );
+                        painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, red));
+                    }
+                    if !it.locked {
+                        for (hx, hy) in HANDLES {
+                            let q = to_screen(it.box_transform.apply(Vec2::new(hx, hy)));
+                            painter.rect_filled(
+                                Rect::from_center_size(q, EVec2::splat(8.0)),
+                                0.0,
+                                red,
+                            );
+                        }
+                        // rotation handle above the top edge
+                        let top = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.0)));
+                        let ctr = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.5)));
+                        let dir = (top - ctr).normalized();
+                        let rh = top + dir * 20.0;
+                        painter.line_segment([top, rh], Stroke::new(1.5, red));
+                        painter.circle_filled(rh, 5.0, red);
+                    }
+                    // crop edges are drawn green, like OBS
+                    if it.crop != Crop::default() {
+                        let g = Color32::from_rgb(0, 200, 0);
+                        let sides = [
+                            (it.crop.top > 0, 0, 1),
+                            (it.crop.right > 0, 1, 2),
+                            (it.crop.bottom > 0, 2, 3),
+                            (it.crop.left > 0, 3, 0),
+                        ];
+                        for (on, a, b) in sides {
+                            if on {
+                                painter.line_segment([pts[a], pts[b]], Stroke::new(1.5, g));
+                            }
+                        }
                     }
                 }
             }
