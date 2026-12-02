@@ -42,6 +42,9 @@ pub const VIDEO_FILTERS: &[(&str, &str)] = &[
     ("clut_filter", "LUTを適用"),
     ("gpu_delay", "描画遅延"),
     ("async_delay_filter", "映像の遅延 (非同期)"),
+    // hdr-tonemap-filter.c: only acts on HDR (scRGB / 709 extended) sources;
+    // SDR sources are passed through, as in OBS. This pipeline is SDR.
+    ("hdr_tonemap_filter", "HDR トーンマップ (上書き)"),
 ];
 
 pub fn is_video_filter(id: &str) -> bool {
@@ -65,6 +68,7 @@ pub fn is_video_filter(id: &str) -> bool {
             | "clut_filter"
             | "gpu_delay"
             | "async_delay_filter"
+            | "hdr_tonemap_filter"
     )
 }
 

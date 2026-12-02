@@ -60,6 +60,7 @@ const NS_METHODS: &[(&str, &str)] = &[
     ("speex", "Speex (低品質、CPU使用率低)"),
     ("rnnoise", "RNNoise (高品質、CPU使用率高)"),
 ];
+const TONEMAPS: &[(i64, &str)] = &[(0, "SDR: Reinhard"), (1, "HDR: MaxRGB"), (2, "SDR: MaxRGB")];
 const MATTE_LAYOUTS: &[(i64, &str)] = &[
     (0, "横並び (スティンガー左, マット右)"),
     (1, "縦並び (スティンガー上, マット下)"),
@@ -257,6 +258,34 @@ pub fn params(id: &str) -> Vec<Param> {
         "clut_filter" => vec![
             p("image_path", "パス (.png / .cube)", File),
             p("clut_amount", "量", Float(0.0, 1.0, 1.0)),
+        ],
+        "hdr_tonemap_filter" => vec![
+            p("transform", "変換", IntChoice(TONEMAPS, 0)),
+            p(
+                "sdr_white_level_nits",
+                "SDR ホワイトレベル (nits)",
+                Int(80, 480, 300),
+            ),
+            p(
+                "hdr_input_maximum_nits",
+                "HDR 入力最大 (nits)",
+                Int(5, 10000, 4000),
+            ),
+            p(
+                "hdr_output_maximum_nits",
+                "HDR 出力最大 (nits)",
+                Int(5, 10000, 1000),
+            ),
+            p(
+                "sdr_input_maximum_nits",
+                "SDR 入力最大 (nits)",
+                Int(5, 10000, 1000),
+            ),
+            p(
+                "sdr_output_maximum_nits",
+                "SDR 出力最大 (nits)",
+                Int(5, 10000, 300),
+            ),
         ],
         "gpu_delay" => vec![p("delay_ms", "遅延 (ミリ秒)", Int(0, 500, 0))],
         "async_delay_filter" => vec![p("delay_ms", "遅延 (ミリ秒)", Int(0, 20000, 0))],
