@@ -446,6 +446,8 @@ pub struct FfmpegOutput {
     pub dropped_audio: AtomicU64,
     /// IVF header (sent before the first encoded frame) and frame counter.
     ivf: parking_lot::Mutex<(Option<Vec<u8>>, u64)>,
+    /// H.264 stream: captions are inserted as SEI
+    captions: bool,
     log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
@@ -562,6 +564,8 @@ impl FfmpegOutput {
             dropped_frames: AtomicU64::new(0),
             paused: std::sync::atomic::AtomicBool::new(false),
             dropped_audio: AtomicU64::new(0),
+            captions: matches!(cfg.target, Target::Stream { .. })
+                && cfg.encoded.as_deref() == Some("H264"),
             ivf: parking_lot::Mutex::new((
                 cfg.encoded.as_ref().map(|fourcc| ivf_header(fourcc, cfg)),
                 0,
@@ -629,6 +633,12 @@ impl FfmpegOutput {
         let Some(tx) = self.video_tx.lock().clone() else {
             return;
         };
+        // captions (CEA-608 in SEI) go into H.264 streams, like OBS
+        let with_cc = self
+            .captions
+            .then(|| crate::captions::insert_sei(data))
+            .flatten();
+        let data: &[u8] = with_cc.as_deref().unwrap_or(data);
         let mut buf = Vec::with_capacity(data.len() + 44);
         {
             let mut ivf = self.ivf.lock();

@@ -14,6 +14,8 @@ pub mod browser;
 #[cfg(windows)]
 pub mod camera;
 #[cfg(windows)]
+pub mod captions;
+#[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub mod capture_alt;

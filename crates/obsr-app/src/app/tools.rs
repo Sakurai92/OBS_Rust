@@ -44,6 +44,9 @@ pub(super) struct TimerCfg {
 
 #[derive(Default)]
 pub(super) struct Tools {
+    pub captions_open: bool,
+    captions_lang: String,
+    captions_langs: Vec<(String, String)>,
     pub switcher_open: bool,
     pub timer_open: bool,
     loaded_for: Option<String>,
@@ -304,6 +307,10 @@ impl App {
             self.tools.switcher_open = true;
             ui.close();
         }
+        if ui.button(tr("Captions")).clicked() {
+            self.tools.captions_open = true;
+            ui.close();
+        }
         if ui.button(tr("OutputTimer")).clicked() {
             self.tools.timer_open = true;
             ui.close();
@@ -320,6 +327,102 @@ impl App {
         }
         if self.tools.timer_open {
             self.timer_dialog(ctx);
+        }
+        if self.tools.captions_open {
+            self.captions_dialog(ctx);
+        }
+    }
+
+    /// 字幕 (実験的): Windows speech recognition → CEA-608 in the stream.
+    fn captions_dialog(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            if self.tools.captions_langs.is_empty() {
+                self.tools.captions_langs = obsr_win::captions::Captions::languages();
+            }
+            let running = obsr_win::captions::global().lock().unwrap().is_some();
+            let mut toggle = false;
+            let mut opened = std::mem::take(&mut self.opened_dialogs);
+            let t = &mut self.tools;
+            let last = obsr_win::captions::last_text().lock().unwrap().clone();
+            let (closed, _, _) = dialog(
+                ctx,
+                "captions",
+                tr("Captions"),
+                [560.0, 300.0],
+                &mut opened,
+                false,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Captions.AudioSource"));
+                        ui.label("既定のマイク（Windows の音声認識）");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("言語");
+                        let cur = t
+                            .captions_langs
+                            .iter()
+                            .find(|l| l.0 == t.captions_lang)
+                            .map(|l| l.1.clone())
+                            .unwrap_or_else(|| "システムの言語".into());
+                        ui.add_enabled_ui(!running, |ui| {
+                            egui::ComboBox::from_id_salt("cc-lang")
+                                .selected_text(cur)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut t.captions_lang,
+                                        String::new(),
+                                        "システムの言語",
+                                    );
+                                    for (tag, name) in &t.captions_langs {
+                                        ui.selectable_value(
+                                            &mut t.captions_lang,
+                                            tag.clone(),
+                                            name,
+                                        );
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if ui
+                        .button(if running { tr("Stop") } else { tr("Start") })
+                        .clicked()
+                    {
+                        toggle = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&last).strong());
+                    ui.add_space(6.0);
+                    ui.label(
+                    RichText::new("配信（NVENC H.264）に CEA-608 字幕として埋め込みます。CEA-608 は英数字のみ対応のため、日本語は送られません（OBS と同じ制限）。")
+                        .color(crate::theme::TEXT_MUTED()),
+                );
+                },
+            );
+            self.opened_dialogs = opened;
+            if toggle {
+                let mut g = obsr_win::captions::global().lock().unwrap();
+                if g.is_some() {
+                    *g = None;
+                } else {
+                    match obsr_win::captions::Captions::start(&self.tools.captions_lang) {
+                        Ok(c) => *g = Some(c),
+                        Err(e) => {
+                            drop(g);
+                            self.msg(format!("{}: {e}", tr("Captions.Error.GenericFail")));
+                        }
+                    }
+                }
+            }
+            if closed {
+                self.tools.captions_open = false;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ctx;
+            self.tools.captions_open = false;
         }
     }
 
