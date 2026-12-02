@@ -6,6 +6,7 @@
 
 #[cfg(windows)]
 mod app;
+mod hdrwin;
 #[cfg(windows)]
 mod icons;
 mod locale;

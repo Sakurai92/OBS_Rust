@@ -541,6 +541,12 @@ pub(super) fn page_general(ui: &mut Ui, d: &mut SettingsDraft) {
             tr("Basic.Settings.General.SpacingHelpers"),
             true,
         );
+        check(
+            ui,
+            &mut g.hdr_preview,
+            "HDR キャンバスのプレビューを HDR で表示する",
+            true,
+        );
     });
     group(ui, tr("Basic.Settings.General.Importers"), |ui| {
         check(

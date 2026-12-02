@@ -514,7 +514,12 @@ struct App {
     /// mixer meters: per source/channel (shown dB, held peak, hold start)
     meter_state: std::collections::HashMap<String, Vec<(f32, f32, Instant)>>,
     meter_time: Option<Instant>,
+    /// HDR preview child window and the main window handle
+    hdr_child: isize,
+    main_hwnd: isize,
     page_state: Option<PageState>,
+    page_active: std::collections::HashSet<String>,
+    page_visible: std::collections::HashSet<String>,
     hidden_from_capture: Option<bool>,
     /// Settings → General → System tray
     tray: Option<obsr_win::tray::Tray>,
@@ -645,7 +650,11 @@ impl App {
             exit_confirmed: false,
             meter_state: std::collections::HashMap::new(),
             meter_time: None,
+            hdr_child: 0,
+            main_hwnd: 0,
             page_state: None,
+            page_active: Default::default(),
+            page_visible: Default::default(),
             tray: None,
             tray_menu_at: None,
             tray_first_frame: true,
@@ -659,6 +668,7 @@ impl App {
         if app.general.auto_updates {
             app.check_updates_with(false);
         }
+        app.whats_new(false);
         app.install_browser_api();
         app.check_missing_files(false);
         crate::theme::request(&app.general.theme);
@@ -1119,8 +1129,172 @@ impl App {
             });
         } else {
             let t = self.preview.clone();
+            let area = ui.available_rect_before_wrap();
+            let layer = ui.layer_id();
+            let start = ui
+                .ctx()
+                .graphics(|g| g.get(layer).map(|l| l.next_idx().0).unwrap_or(0));
             self.canvas_view(ui, t.as_ref(), true);
+            self.update_hdr_preview(ui.ctx(), area, layer, start);
+            return;
         }
+        self.hide_hdr_preview();
+    }
+
+    fn hide_hdr_preview(&mut self) {
+        if self.hdr_child != 0 {
+            *self.engine.shared.hdr_preview.lock() = None;
+            crate::hdrwin::show(self.hdr_child, None);
+        }
+    }
+
+    /// HDR preview: a child window with an scRGB swap chain over the preview,
+    /// drawn by the graphics thread together with the selection overlay.
+    /// Hidden while menus or dialogs could be covered by it.
+    fn update_hdr_preview(
+        &mut self,
+        ctx: &egui::Context,
+        area: Rect,
+        layer: egui::LayerId,
+        start: usize,
+    ) {
+        let use_hdr = self.engine.shared.hdr_active.load(Ordering::Relaxed)
+            && self.general.hdr_preview
+            && self.engine.shared.preview_enabled.load(Ordering::Relaxed);
+        let covered = egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| {
+                m.areas().visible_layer_ids().iter().any(|l| {
+                    matches!(
+                        l.order,
+                        egui::Order::Middle | egui::Order::Foreground | egui::Order::Tooltip
+                    )
+                })
+            });
+        if !use_hdr || covered || self.main_hwnd == 0 {
+            self.hide_hdr_preview();
+            return;
+        }
+        if self.hdr_child == 0 {
+            self.hdr_child = crate::hdrwin::create(self.main_hwnd);
+            if self.hdr_child == 0 {
+                return;
+            }
+        }
+        let ppp = ctx.pixels_per_point();
+        let px = |v: f32| v * ppp;
+        let (w, h) = (
+            px(area.width()).round() as u32,
+            px(area.height()).round() as u32,
+        );
+        let to = |p: Pos2| [px(p.x - area.min.x), px(p.y - area.min.y)];
+        let mut img = [0.0f32; 4];
+        let mut shapes: Vec<([f32; 4], [f32; 4])> = Vec::new();
+        let shapes_src: Vec<egui::Shape> = ctx.graphics(|g| {
+            g.get(layer)
+                .map(|l| {
+                    l.all_entries()
+                        .skip(start)
+                        .map(|c| c.shape.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        fn col(c: Color32) -> [f32; 4] {
+            [
+                c.r() as f32 / 255.0,
+                c.g() as f32 / 255.0,
+                c.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+        let line = |a: [f32; 2],
+                    b: [f32; 2],
+                    wdt: f32,
+                    c: [f32; 4],
+                    out: &mut Vec<([f32; 4], [f32; 4])>| {
+            let wdt = wdt.max(1.0);
+            if (a[0] - b[0]).abs() < 0.5 || (a[1] - b[1]).abs() < 0.5 {
+                let x0 = a[0].min(b[0]) - wdt / 2.0;
+                let y0 = a[1].min(b[1]) - wdt / 2.0;
+                out.push((
+                    [x0, y0, (a[0] - b[0]).abs() + wdt, (a[1] - b[1]).abs() + wdt],
+                    c,
+                ));
+            } else {
+                let len = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+                let n = (len / 1.5).ceil() as usize;
+                for i in 0..=n {
+                    let t = i as f32 / n.max(1) as f32;
+                    let x = a[0] + (b[0] - a[0]) * t - wdt / 2.0;
+                    let y = a[1] + (b[1] - a[1]) * t - wdt / 2.0;
+                    out.push(([x, y, wdt, wdt], c));
+                }
+            }
+        };
+        let mut stack = shapes_src;
+        while let Some(sh) = stack.pop() {
+            match sh {
+                egui::Shape::Vec(v) => stack.extend(v),
+                egui::Shape::Mesh(m) => {
+                    let r = m.calc_bounds();
+                    if r.width() > 20.0 {
+                        let a = to(r.min);
+                        img = [a[0], a[1], px(r.width()), px(r.height())];
+                    }
+                }
+                egui::Shape::LineSegment { points, stroke } => line(
+                    to(points[0]),
+                    to(points[1]),
+                    px(stroke.width),
+                    col(stroke.color),
+                    &mut shapes,
+                ),
+                egui::Shape::Path(p) => {
+                    let pts = &p.points;
+                    for i in 1..pts.len() {
+                        line(
+                            to(pts[i - 1]),
+                            to(pts[i]),
+                            px(p.stroke.width),
+                            col(p.stroke.color.color_hint().unwrap_or(Color32::WHITE)),
+                            &mut shapes,
+                        );
+                    }
+                }
+                egui::Shape::Rect(r) => {
+                    let rr = r.rect;
+                    if r.fill.a() > 200 && rr.width() < 16.0 && rr.height() < 16.0 {
+                        let a = to(rr.min);
+                        shapes.push(([a[0], a[1], px(rr.width()), px(rr.height())], col(r.fill)));
+                    }
+                    if r.stroke.width > 0.0 && r.stroke.color.a() > 0 {
+                        let c = col(r.stroke.color);
+                        let (a, b) = (to(rr.min), to(rr.max));
+                        let wd = px(r.stroke.width);
+                        line([a[0], a[1]], [b[0], a[1]], wd, c, &mut shapes);
+                        line([a[0], b[1]], [b[0], b[1]], wd, c, &mut shapes);
+                        line([a[0], a[1]], [a[0], b[1]], wd, c, &mut shapes);
+                        line([b[0], a[1]], [b[0], b[1]], wd, c, &mut shapes);
+                    }
+                }
+                egui::Shape::Circle(c) => {
+                    let a = to(c.center);
+                    let rr = px(c.radius);
+                    shapes.push((
+                        [a[0] - rr, a[1] - rr, rr * 2.0, rr * 2.0],
+                        col(if c.fill.a() > 0 {
+                            c.fill
+                        } else {
+                            c.stroke.color
+                        }),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let rect = (px(area.min.x) as i32, px(area.min.y) as i32, w, h);
+        crate::hdrwin::show(self.hdr_child, Some(rect));
+        *self.engine.shared.hdr_preview.lock() = Some((self.hdr_child, w, h, img, shapes));
     }
 
     /// ドック → カスタムブラウザドック (OBSExtraBrowsers)
@@ -4122,6 +4296,49 @@ impl App {
             scene,
             transition,
         };
+        // per-page visibility (program or preview) / active (program) like obs-browser
+        {
+            let c = e.shared.collection.lock();
+            let mut active = std::collections::HashSet::new();
+            let mut visible = std::collections::HashSet::new();
+            fn walk(
+                c: &obsr_core::SceneCollection,
+                scene: &str,
+                out: &mut std::collections::HashSet<String>,
+                depth: u32,
+            ) {
+                let Some(s) = c.scene(scene) else { return };
+                for it in s.items.iter().filter(|i| i.visible) {
+                    if depth < 8 && c.scene(&it.source).is_some() {
+                        walk(c, &it.source, out, depth + 1);
+                    } else if let Some(src) = c.source(&it.source) {
+                        if src.id == "browser_source" {
+                            out.insert(src.name.clone());
+                        }
+                    }
+                }
+            }
+            walk(&c, &c.current_program_scene, &mut active, 0);
+            visible.extend(active.iter().cloned());
+            walk(&c, &c.current_scene, &mut visible, 0);
+            drop(c);
+            for n in active.symmetric_difference(&self.page_active) {
+                obsr_win::browser::dispatch_event_to(
+                    n,
+                    "obsSourceActiveChanged",
+                    json!({"active": active.contains(n)}),
+                );
+            }
+            for n in visible.symmetric_difference(&self.page_visible) {
+                obsr_win::browser::dispatch_event_to(
+                    n,
+                    "obsSourceVisibleChanged",
+                    json!({"visible": visible.contains(n)}),
+                );
+            }
+            self.page_active = active;
+            self.page_visible = visible;
+        }
         let Some(prev) = self.page_state.replace(now.clone()) else {
             return;
         };
@@ -4629,6 +4846,9 @@ impl eframe::App for App {
         }
         use crate::theme::{BG_WINDOW, BORDER};
         let ctx = ui.ctx().clone();
+        if self.main_hwnd == 0 {
+            self.main_hwnd = main_hwnd(frame);
+        }
         self.update_tray(frame, &ctx);
         self.browser_events();
         let msgs: Vec<String> = std::mem::take(&mut *self.engine.shared.messages.lock());

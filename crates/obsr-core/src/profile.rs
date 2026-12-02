@@ -330,6 +330,11 @@ impl Profile {
     }
 }
 
+/// This app's defaults (differ from OBS): HDR (Rec. 2100 PQ, P010), HEVC, 50 Mbps.
+pub const DEFAULT_VBITRATE: u32 = 50_000;
+pub const DEFAULT_COLOR_SPACE: &str = "2100PQ";
+pub const DEFAULT_COLOR_FORMAT: &str = "P010";
+
 pub fn parse_res(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.trim().split_once(['x', 'X'])?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
@@ -357,9 +362,9 @@ impl Default for Profile {
             output_mode: "Simple".into(),
             rec_path: String::new(),
             rec_format: "mkv".into(),
-            rec_encoder: "nvenc".into(),
-            stream_encoder: "nvenc".into(),
-            video_bitrate_kbps: 6000,
+            rec_encoder: "nvenc_hevc".into(),
+            stream_encoder: "nvenc_hevc".into(),
+            video_bitrate_kbps: DEFAULT_VBITRATE,
             audio_bitrate_kbps: 160,
             replay_buffer_seconds: 20,
             replay_buffer_enabled: false,
@@ -378,7 +383,7 @@ impl Default for Profile {
             retry_delay: 2,
             max_retries: 25,
             scale_type: "bicubic".into(),
-            color_space: "709".into(),
+            color_space: DEFAULT_COLOR_SPACE.into(),
             full_range: false,
             split_by_size: false,
             split_minutes: 15,
@@ -423,7 +428,7 @@ impl Default for Profile {
             split_manual: false,
             meter_decay: 23.53,
             peak_meter: 0,
-            color_format: "NV12".into(),
+            color_format: DEFAULT_COLOR_FORMAT.into(),
             sdr_white: 300,
             hdr_peak: 1000,
         }
@@ -495,9 +500,9 @@ impl Profile {
         if let Some(s) = g("Video", "ScaleType") {
             p.scale_type = s.to_string();
         }
-        p.color_space = gs("Video", "ColorSpace", "709");
+        p.color_space = gs("Video", "ColorSpace", DEFAULT_COLOR_SPACE);
         p.full_range = g("Video", "ColorRange") == Some("Full");
-        p.color_format = gs("Video", "ColorFormat", "NV12");
+        p.color_format = gs("Video", "ColorFormat", DEFAULT_COLOR_FORMAT);
         p.sdr_white = ini
             .get_u32("Video", "SdrWhiteLevel")
             .unwrap_or(300)
@@ -551,7 +556,7 @@ impl Profile {
         }
         // Simple mode keys
         let so = "SimpleOutput";
-        let simple_enc = gs(so, "StreamEncoder", "nvenc");
+        let simple_enc = gs(so, "StreamEncoder", "nvenc_hevc");
         let simple_preset_key = simple_preset_key(&simple_enc);
         let simple_preset = gs(
             so,
@@ -596,7 +601,7 @@ impl Profile {
                 .or(g(ao, "RecFormat"))
                 .unwrap_or("mkv")
                 .into();
-            p.stream_encoder = gs(ao, "Encoder", "obs_nvenc_h264_tex");
+            p.stream_encoder = gs(ao, "Encoder", "obs_nvenc_hevc_tex");
             p.rec_encoder = gs(ao, "RecEncoder", "none");
             p.rec.encoder = p.rec_encoder.clone();
             p.stream_track = (ini.get_u32(ao, "TrackIndex").unwrap_or(1).clamp(1, 6) - 1) as usize;

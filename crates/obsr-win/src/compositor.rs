@@ -85,6 +85,15 @@ float4 ps_hdr_preview(VOut i) : SV_Target {
     float4 c = tex.Sample(samp, i.uv);
     return float4(scrgb_to_sdr(c.rgb, fp0.x), 1.0);
 }
+// HDR preview swap chain (scRGB): canvas as-is when HDR, SDR canvas mapped
+// to the display's SDR white (fp0.x = white / 80, fp0.y = canvas is HDR)
+float4 ps_preview_scrgb(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    if (fp0.y > 0.5) return float4(c.rgb, 1.0);
+    return float4(srgb_to_linear(c.rgb) * fp0.x, 1.0);
+}
+float4 ps_solid(VOut i) : SV_Target { return fp0; }
+
 // scRGB source -> SDR before (8-bit) filters
 float4 ps_scrgb_sdr(VOut i) : SV_Target {
     float4 c = tex.Sample(samp, i.uv);
@@ -721,6 +730,8 @@ struct Shaders {
     ps_item: ID3D11PixelShader,
     ps_copy: ID3D11PixelShader,
     ps_hdr_preview: ID3D11PixelShader,
+    ps_preview_scrgb: ID3D11PixelShader,
+    ps_solid: ID3D11PixelShader,
     ps_scrgb_sdr: ID3D11PixelShader,
     ps_y_hdr: ID3D11PixelShader,
     ps_uv_hdr: ID3D11PixelShader,
@@ -812,6 +823,13 @@ pub struct Compositor {
     color: PassCb,
     /// Some = HDR canvas (linear scRGB in RGBA16F) and P010 output
     hdr: Option<HdrMode>,
+    /// HDR preview window: swap chain, its window and size
+    hdr_preview: Option<(
+        windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+        isize,
+        u32,
+        u32,
+    )>,
     /// scRGB sources converted to SDR before their filters
     pre_sdr: HashMap<String, Target>,
     /// SDR white of HDR displays (nits), for scRGB captures on an SDR canvas
@@ -921,6 +939,8 @@ impl Compositor {
             ps_item: ps("ps_item")?,
             ps_copy: ps("ps_copy")?,
             ps_hdr_preview: ps("ps_hdr_preview")?,
+            ps_preview_scrgb: ps("ps_preview_scrgb")?,
+            ps_solid: ps("ps_solid")?,
             ps_scrgb_sdr: ps("ps_scrgb_sdr")?,
             ps_y_hdr: ps("ps_y_hdr")?,
             ps_uv_hdr: ps("ps_uv_hdr")?,
@@ -951,6 +971,7 @@ impl Compositor {
             color: yuv_params(ColorSpace::Rec709, false),
             hdr: None,
             pre_sdr: HashMap::new(),
+            hdr_preview: None,
             display_white: 240.0,
             scale_mode: 1,
             scaled: None,
@@ -1930,6 +1951,154 @@ impl Compositor {
         self.out_y = Target::new(&self.dev, ow, oh, yf)?;
         self.out_uv = Target::new(&self.dev, ow.div_ceil(2), oh.div_ceil(2), uvf)?;
         Ok(())
+    }
+
+    /// HDR preview (OBS renders the preview in HDR on HDR displays): an FP16
+    /// flip-model swap chain in scRGB on the given window. `img` is where the
+    /// canvas goes inside the window, `shapes` the overlay (x, y, w, h, rgba in
+    /// sRGB 0..1), all in window pixels. `None` releases it.
+    pub fn present_hdr_preview(
+        &mut self,
+        target: Option<(isize, u32, u32)>,
+        img: [f32; 4],
+        shapes: &[([f32; 4], [f32; 4])],
+    ) -> Result<()> {
+        let Some((hwnd, w, h)) = target.filter(|t| t.0 != 0 && t.1 > 0 && t.2 > 0) else {
+            self.hdr_preview = None;
+            return Ok(());
+        };
+        let fresh = match &self.hdr_preview {
+            Some((_, hw, _, _)) if *hw != hwnd => true,
+            None => true,
+            _ => false,
+        };
+        unsafe {
+            if fresh {
+                use windows::Win32::Graphics::Dxgi::*;
+                let dxgi: IDXGIDevice = self.dev.device.cast()?;
+                let adapter = dxgi.GetAdapter()?;
+                let factory: IDXGIFactory2 = adapter.GetParent()?;
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: w,
+                    Height: h,
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    ..Default::default()
+                };
+                let sc = factory.CreateSwapChainForHwnd(
+                    &self.dev.device,
+                    windows::Win32::Foundation::HWND(hwnd as _),
+                    &desc,
+                    None,
+                    None,
+                )?;
+                if let Ok(sc3) = sc.cast::<IDXGISwapChain3>() {
+                    let _ = sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+                }
+                self.hdr_preview = Some((sc, hwnd, w, h));
+            }
+            let (sc, _, cw, ch) = self.hdr_preview.as_mut().unwrap();
+            if (*cw, *ch) != (w, h) {
+                sc.ResizeBuffers(
+                    2,
+                    w,
+                    h,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+                *cw = w;
+                *ch = h;
+            }
+            let sc = sc.clone();
+            let back: ID3D11Texture2D = sc.GetBuffer(0)?;
+            let mut rtv = None;
+            self.dev
+                .device
+                .CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            let rtv = rtv.unwrap();
+            let lin = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let white = self.display_white / 80.0;
+            // background (OBS' preview background)
+            self.dev.context.ClearRenderTargetView(
+                &rtv,
+                &[lin(0.11) * white, lin(0.11) * white, lin(0.13) * white, 1.0],
+            );
+            let (_, src) = self.canvas_target(Canvas::Program)?;
+            let mut cb = PassCb::default();
+            cb.fp[0] = [white, if self.hdr.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0];
+            let vs = self.sh.vs_full.clone();
+            let ps = self.sh.ps_preview_scrgb.clone();
+            self.pass_at(&vs, &ps, &[Some(src)], &rtv, img, &cb);
+            let solid = self.sh.ps_solid.clone();
+            for (r, c) in shapes {
+                let mut cb = PassCb::default();
+                cb.fp[0] = [lin(c[0]) * white, lin(c[1]) * white, lin(c[2]) * white, 1.0];
+                self.pass_at(&vs, &solid, &[], &rtv, *r, &cb);
+            }
+            let _ = sc.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+        }
+        Ok(())
+    }
+
+    /// A pass into a sub-rectangle of `rtv` (x, y, w, h).
+    fn pass_at(
+        &self,
+        vs: &ID3D11VertexShader,
+        ps: &ID3D11PixelShader,
+        srcs: &[Option<ID3D11ShaderResourceView>],
+        rtv: &ID3D11RenderTargetView,
+        r: [f32; 4],
+        cb: &PassCb,
+    ) {
+        if r[2] <= 0.0 || r[3] <= 0.0 {
+            return;
+        }
+        let ctx = &self.dev.context;
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: r[0],
+                TopLeftY: r[1],
+                Width: r[2],
+                Height: r[3],
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            ctx.RSSetState(&self.raster);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.IASetInputLayout(None);
+            ctx.UpdateSubresource(&self.pass_cb, 0, None, cb as *const _ as _, 0, 0);
+            ctx.VSSetConstantBuffers(1, Some(&[Some(self.pass_cb.clone())]));
+            ctx.PSSetConstantBuffers(1, Some(&[Some(self.pass_cb.clone())]));
+            ctx.VSSetShader(vs, None);
+            ctx.PSSetShader(ps, None);
+            if !srcs.is_empty() {
+                ctx.PSSetShaderResources(0, Some(srcs));
+            }
+            ctx.PSSetSamplers(
+                0,
+                Some(&[Some(self.linear.clone()), Some(self.wrap.clone())]),
+            );
+            ctx.OMSetBlendState(&self.no_blend, None, 0xffff_ffff);
+            ctx.Draw(4, 0);
+            if !srcs.is_empty() {
+                let nulls: Vec<Option<ID3D11ShaderResourceView>> = vec![None; srcs.len()];
+                ctx.PSSetShaderResources(0, Some(&nulls));
+            }
+        }
     }
 
     pub fn is_hdr(&self) -> bool {

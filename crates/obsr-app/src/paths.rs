@@ -126,8 +126,42 @@ impl Paths {
                 c
             }
         };
-        let profile = paths.load_profile();
+        let mut profile = paths.load_profile();
+        paths.apply_new_defaults(&mut profile);
         (paths, collection, profile, note)
+    }
+
+    /// One-time update of an existing profile to this version's defaults:
+    /// HDR (Rec. 2100 PQ, P010), HEVC, 50,000 kbps. Only with an NVIDIA GPU
+    /// (HDR needs HEVC/AV1; NVENC is the encoder that does it on the GPU here).
+    pub fn apply_new_defaults(&self, p: &mut Profile) {
+        let mut g = Ini::load(&self.global_ini).unwrap_or_default();
+        if g.get("OBS_Rust", "Defaults202612") == Some("true") {
+            return;
+        }
+        g.set("OBS_Rust", "Defaults202612", "true");
+        let _ = std::fs::write(&self.global_ini, g.to_string());
+        p.video_bitrate_kbps = obsr_core::profile::DEFAULT_VBITRATE;
+        if obsr_win::nvenc::available().is_ok() {
+            p.color_space = obsr_core::profile::DEFAULT_COLOR_SPACE.into();
+            p.color_format = obsr_core::profile::DEFAULT_COLOR_FORMAT.into();
+            let hevc = |e: &str, adv: bool| -> String {
+                match e {
+                    "nvenc_av1" | "obs_nvenc_av1_tex" => e.into(),
+                    _ if adv => "obs_nvenc_hevc_tex".into(),
+                    _ => "nvenc_hevc".into(),
+                }
+            };
+            let adv = p.output_mode == "Advanced";
+            p.stream_encoder = hevc(&p.stream_encoder, adv);
+            if p.rec_encoder != "none" {
+                p.rec_encoder = hevc(&p.rec_encoder, adv);
+            }
+            if p.rec.encoder != "none" {
+                p.rec.encoder = hevc(&p.rec.encoder, true);
+            }
+        }
+        let _ = self.save_profile(p);
     }
 
     pub fn load_profile(&self) -> Profile {
@@ -188,6 +222,19 @@ impl Paths {
             self.profile_dir.join("service.json"),
             serde_json::to_string_pretty(&svc).unwrap(),
         )
+    }
+
+    /// [General] LastVersion: the version that ran last (for "新機能")
+    pub fn last_version(&self) -> Option<String> {
+        Ini::load(&self.global_ini)
+            .ok()
+            .and_then(|i| i.get("General", "LastVersion").map(String::from))
+    }
+
+    pub fn set_last_version(&self, v: &str) {
+        let mut ini = Ini::load(&self.global_ini).unwrap_or_default();
+        ini.set("General", "LastVersion", v);
+        let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
     /// Updater: release tag the user chose to skip ([General] SkipUpdateVersion)
@@ -532,6 +579,7 @@ impl Paths {
         g.renderer = gs("Video", "Renderer", "Direct3D 11");
         g.scene_grid = gb(bw, "gridMode", false);
         g.side_docks = gb(bw, "SideDocks", false);
+        g.hdr_preview = gb(bw, "HdrPreview", true);
         g
     }
 
@@ -590,6 +638,7 @@ impl Paths {
         sb(bw, "CloseExistingProjectors", g.close_projectors);
         sb(bw, "gridMode", g.scene_grid);
         sb(bw, "SideDocks", g.side_docks);
+        sb(bw, "HdrPreview", g.hdr_preview);
         sb(
             "General",
             "AutomaticCollectionSearch",
@@ -714,6 +763,8 @@ pub struct GeneralSettings {
     /// [BasicWindow] gridMode (scene list as a grid) / SideDocks (full-height docks)
     pub scene_grid: bool,
     pub side_docks: bool,
+    /// HDR preview window on HDR canvases
+    pub hdr_preview: bool,
 }
 
 /// OBS' accessibility colour keys in [Accessibility] (same order as `a11y_colors`).
@@ -794,6 +845,7 @@ impl Default for GeneralSettings {
             renderer: "Direct3D 11".into(),
             scene_grid: false,
             side_docks: false,
+            hdr_preview: true,
         }
     }
 }

@@ -353,6 +353,10 @@ impl App {
                         ui.close();
                     }
                 });
+                if ui.button(tr("Basic.MainMenu.Help.WhatsNew")).clicked() {
+                    self.whats_new(true);
+                    ui.close();
+                }
                 ui.menu_button(tr("Basic.MainMenu.Help.CrashLogs"), |ui| {
                     if ui
                         .button(tr("Basic.MainMenu.Help.CrashLogs.ShowLogs"))

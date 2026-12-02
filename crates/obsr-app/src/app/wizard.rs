@@ -797,6 +797,35 @@ impl App {
         });
     }
 
+    /// ヘルプ → 新機能 / first start after an update: this version's release notes.
+    pub(super) fn whats_new(&mut self, manual: bool) {
+        let ver = env!("CARGO_PKG_VERSION");
+        if !manual {
+            let last = self.paths.last_version();
+            self.paths.set_last_version(ver);
+            if last.is_none() || last.as_deref() == Some(ver) {
+                return;
+            }
+        }
+        let out = self.update_result.clone();
+        std::thread::spawn(move || {
+            let url =
+                format!("https://api.github.com/repos/Sakurai92/OBS_Rust/releases/tags/v{ver}");
+            let notes = std::process::Command::new("curl.exe")
+                .args(["-s", "-L", "-H", "User-Agent: OBS_Rust", &url])
+                .output()
+                .ok()
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                .and_then(|v| v.get("body").and_then(|b| b.as_str()).map(String::from));
+            let text = match notes {
+                Some(n) if !n.trim().is_empty() => format!("OBS_Rust {ver} の新機能\n\n{n}"),
+                _ if manual => format!("OBS_Rust {ver}: リリースノートが見つかりませんでした"),
+                _ => return,
+            };
+            *out.lock().unwrap() = Some(text);
+        });
+    }
+
     pub(super) fn check_updates(&mut self) {
         self.check_updates_with(true);
     }

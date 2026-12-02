@@ -154,6 +154,23 @@ pub fn send_input(source: &str, method: &str, params: serde_json::Value) {
 
 const WM_RUN_SCRIPTS: u32 = WM_APP + 21;
 
+/// Fire an event in one browser source's page (obsSourceVisibleChanged / ActiveChanged).
+pub fn dispatch_event_to(source: &str, name: &str, detail: serde_json::Value) {
+    let js = format!(
+        "window.dispatchEvent(new CustomEvent({}, {{detail: {}}}));",
+        serde_json::to_string(name).unwrap_or_default(),
+        detail
+    );
+    for (tid, n, q) in pages().lock().unwrap().iter() {
+        if n == source {
+            q.lock().unwrap().push(PageJob::Script(js.clone()));
+            unsafe {
+                let _ = PostThreadMessageW(*tid, WM_RUN_SCRIPTS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 /// Fire an obs-browser event (obsSceneChanged, obsStreamingStarted, ...) in every page.
 pub fn dispatch_event(name: &str, detail: serde_json::Value) {
     let js = format!(

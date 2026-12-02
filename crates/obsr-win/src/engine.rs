@@ -117,6 +117,9 @@ pub struct Shared {
     pub preview_enabled: AtomicBool,
     /// the running canvas is HDR (set at start)
     pub hdr_active: AtomicBool,
+    /// HDR preview window: (hwnd, w, h, image rect, overlay rects + sRGB colours)
+    #[allow(clippy::type_complexity)]
+    pub hdr_preview: Mutex<Option<(isize, u32, u32, [f32; 4], Vec<([f32; 4], [f32; 4])>)>>,
     /// Source selected in the UI (for the "screenshot selected source" hotkey).
     pub selected_source: Mutex<Option<String>>,
     /// A multiview window is open: keep every scene's sources alive and
@@ -173,6 +176,7 @@ impl Engine {
             studio_mode: AtomicBool::new(false),
             preview_enabled: AtomicBool::new(true),
             hdr_active: AtomicBool::new(false),
+            hdr_preview: Mutex::new(None),
             selected_source: Mutex::new(None),
             multiview: AtomicBool::new(false),
             thumbs: Mutex::new(HashMap::new()),
@@ -1914,6 +1918,20 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             }
         }
         comp.convert_output();
+        // ---- HDR preview (scRGB swap chain on the preview window)
+        {
+            let req = shared.hdr_preview.lock().clone();
+            let r = match &req {
+                Some((h, w, hh, img, shapes)) => {
+                    comp.present_hdr_preview(Some((*h, *w, *hh)), *img, shapes)
+                }
+                None => comp.present_hdr_preview(None, [0.0; 4], &[]),
+            };
+            if let Err(e) = r {
+                log::warn!("HDR preview: {e}");
+                *shared.hdr_preview.lock() = None;
+            }
+        }
         // ---- NVENC texture encoding (one session per output)
         #[allow(clippy::type_complexity)]
         let enc_outs: Vec<(
