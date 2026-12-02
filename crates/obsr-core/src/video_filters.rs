@@ -46,6 +46,8 @@ pub const VIDEO_FILTERS: &[(&str, &str)] = &[
     // SDR sources are passed through, as in OBS. This pipeline is SDR.
     ("hdr_tonemap_filter", "HDR トーンマップ (上書き)"),
     ("nv_greenscreen_filter", "NVIDIA 背景除去"),
+    ("nv_blur_filter", "NVIDIA ぼかしフィルタ"),
+    ("nv_background_blur_filter", "NVIDIA 背景ぼかしフィルタ"),
 ];
 
 pub fn is_video_filter(id: &str) -> bool {
@@ -71,6 +73,8 @@ pub fn is_video_filter(id: &str) -> bool {
             | "async_delay_filter"
             | "hdr_tonemap_filter"
             | "nv_greenscreen_filter"
+            | "nv_blur_filter"
+            | "nv_background_blur_filter"
     )
 }
 
@@ -188,6 +192,11 @@ pub enum VideoFilter {
         mode: u32,
         threshold: f32,
         interval: u32,
+    },
+    /// NVIDIA blur (whole image) / background blur ("intensity" 0..1).
+    NvBlur {
+        strength: f32,
+        background: bool,
     },
 }
 
@@ -384,6 +393,10 @@ impl VideoFilter {
                 mode: i(s, "mode", 0).clamp(0, 3) as u32,
                 threshold: f(s, "threshold", 1.0),
                 interval: i(s, "processing_interval", 1).clamp(1, 4) as u32,
+            },
+            "nv_blur_filter" | "nv_background_blur_filter" => VideoFilter::NvBlur {
+                strength: f(s, "intensity", 0.5).clamp(0.0, 1.0),
+                background: id == "nv_background_blur_filter",
             },
             "gpu_delay" | "async_delay_filter" => VideoFilter::Delay {
                 ms: i(s, "delay_ms", 0).clamp(0, 500_000) as u32,

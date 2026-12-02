@@ -208,37 +208,92 @@ float4 ps_lut(VOut i) : SV_Target {
 }
 
 // deinterlace: fp0 = (mode, field (0 top / 1 bottom), 1/h, h)
+// deinterlace_base.effect (libobs): tex = current frame, tex2 = previous
+// frame; fp0 = (mode, field order, frame2, 0), fp1.xy = size in pixels.
+// mode = obs_deinterlace_mode: 1 discard, 2 retro, 3 blend, 4 blend 2x,
+// 5 linear, 6 linear 2x, 7 yadif, 8 yadif 2x.
+float4 di_img(int2 t, int x, int y) { return tex.Load(int3(t + int2(x, y), 0)); }
+float4 di_prev(int2 t, int x, int y) { return tex2.Load(int3(t + int2(x, y), 0)); }
+float4 di_at(int2 t, int x, int y, int field) {
+    return field == 0 ? di_img(t, x, y) : di_prev(t, x, y);
+}
+float4 yadif(int2 t, int field, bool mode0) {
+    if ((t.y % 2) == field)
+        return di_at(t, 0, 0, field);
+    float4 c = di_at(t, 0, 1, field);
+    float4 d = (di_prev(t, 0, 0) + di_img(t, 0, 0)) / 2;
+    float4 e = di_at(t, 0, -1, field);
+    float4 td0 = abs(di_prev(t, 0, 0) - di_img(t, 0, 0)) / 2;
+    float4 td1 = (abs(di_prev(t, 0, 1) - c) + abs(di_prev(t, 0, -1) - e)) / 2;
+    float4 td2 = (abs(di_img(t, 0, 1) - c) + abs(di_img(t, 0, -1) - e)) / 2;
+    float4 diff = max(td0, max(td1, td2));
+    float4 sp = (c + e) / 2;
+    float4 ss = abs(di_at(t, -1, 1, field) - di_at(t, -1, -1, field)) + abs(c - e) +
+                abs(di_at(t, 1, 1, field) - di_at(t, 1, -1, field)) - 1;
+    [unroll] for (int k = 0; k < 2; k++) {
+        int lv = k == 0 ? -1 : 1;
+        float4 score = abs(di_at(t, -1 + lv, 1, field) - di_at(t, -1 - lv, -1, field)) +
+                       abs(di_at(t, lv, 1, field) - di_at(t, -lv, -1, field)) +
+                       abs(di_at(t, 1 + lv, 1, field) - di_at(t, 1 - lv, -1, field));
+        float4 m1 = score < ss ? 1.0 : 0.0;
+        ss = lerp(ss, score, m1);
+        sp = lerp(sp, (di_at(t, lv, -1, field) + di_at(t, -lv, 1, field)) / 2, m1);
+        int l2 = lv * 2;
+        float4 score2 = abs(di_at(t, -1 + l2, 1, field) - di_at(t, -1 - l2, -1, field)) +
+                        abs(di_at(t, l2, 1, field) - di_at(t, -l2, -1, field)) +
+                        abs(di_at(t, 1 + l2, 1, field) - di_at(t, 1 - l2, -1, field));
+        float4 m2 = m1 * (score2 < ss ? 1.0 : 0.0);
+        ss = lerp(ss, score2, m2);
+        sp = lerp(sp, (di_at(t, l2, -1, field) + di_at(t, -l2, 1, field)) / 2, m2);
+    }
+    if (mode0) {
+        float4 b = (di_prev(t, 0, 2) + di_img(t, 0, 2)) / 2;
+        float4 f = (di_prev(t, 0, -2) + di_img(t, 0, -2)) / 2;
+        float4 mx = max(d - e, max(d - c, min(b - c, f - e)));
+        float4 mn = min(d - e, min(d - c, max(b - c, f - e)));
+        diff = max(diff, max(mn, -mx));
+    } else {
+        diff = max(diff, max(min(d - e, d - c), -max(d - e, d - c)));
+    }
+    return clamp(sp, d - diff, d + diff);
+}
+float4 di_discard(int2 t, int field) {
+    t.y = t.y / 2 * 2;
+    return di_img(t, 0, field);
+}
+float4 di_linear(int2 t, int field) {
+    if ((t.y % 2) == field) return di_img(t, 0, 0);
+    return (di_img(t, 0, -1) + di_img(t, 0, 1)) / 2;
+}
 float4 ps_deinterlace(VOut i) : SV_Target {
-    float ln = floor(i.uv.y * fp0.w);
-    float px = fp0.z;
-    float4 c = tex.Sample(samp, i.uv);
-    bool mine = fmod(ln, 2.0) == fp0.y;
-    float4 up = tex.Sample(samp, i.uv - float2(0, px));
-    float4 dn = tex.Sample(samp, i.uv + float2(0, px));
-    if (fp0.x < 1.5) {
-        return mine ? c : (fp0.y < 0.5 ? up : dn);
-    } else if (fp0.x < 2.5) {
-        return mine ? c : up;
-    } else if (fp0.x < 4.5) {
-        return (c + (mine ? dn : up)) * 0.5;
-    }
-    if (mine) return c;
-    if (fp0.x > 6.5) {
-        float4 up2 = tex.Sample(samp, i.uv - float2(0, px * 3.0));
-        float4 dn2 = tex.Sample(samp, i.uv + float2(0, px * 3.0));
-        float4 lin = (up + dn) * 0.5;
-        float4 temporal = (c + lin) * 0.5;
-        float diff = length(up.rgb - dn.rgb);
-        float spatial = length(up2.rgb - dn2.rgb);
-        return diff > spatial ? lin : temporal;
-    }
-    return (up + dn) * 0.5;
+    int2 t = int2(i.uv * fp1.xy);
+    int mode = int(fp0.x + 0.5);
+    int field = int(fp0.y + 0.5);
+    bool frame2 = fp0.z > 0.5;
+    if (mode == 1) return di_discard(t, field);
+    if (mode == 2) return di_discard(t, frame2 ? field : 1 - field);
+    if (mode == 3) return (di_img(t, 0, 0) + di_img(t, 0, 1)) / 2;
+    if (mode == 4) return frame2 ? (di_img(t, 0, 0) + di_img(t, 0, 1)) / 2
+                                 : (di_img(t, 0, 0) + di_prev(t, 0, 1)) / 2;
+    if (mode == 5) return di_linear(t, field);
+    if (mode == 6) return di_linear(t, frame2 ? field : 1 - field);
+    if (mode == 8) return yadif(t, frame2 ? 1 - field : field, true);
+    return yadif(t, field, true);
 }
 
 // rtx_greenscreen.effect: rgba *= smoothstep(threshold - 0.1, threshold, mask.a)
 float4 ps_nvmask(VOut i) : SV_Target {
     float4 c = tex.Sample(samp, i.uv);
     return c * smoothstep(fp0.x - 0.1, fp0.x, tex2.Sample(samp, i.uv).a);
+}
+
+// rtx_blur.effect: lerp(blurred, image, smoothstep(0.85, 0.95, mask.a));
+// fp0.y = 1 for background blur (else the whole image is blurred)
+float4 ps_nvblur(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    float3 b = tex2.Sample(samp, i.uv).rgb;
+    float m = fp0.y > 0.5 ? smoothstep(0.85, 0.95, lumatex.Sample(samp, i.uv).a) : 0.0;
+    return float4(lerp(b, c.rgb, m), c.a);
 }
 
 // stinger_matte_transition.effect: lerp(A, B, luma(matte)); fp0 = matte uv
@@ -571,8 +626,23 @@ struct NvState {
     frame: u32,
 }
 
+/// NVIDIA blur per filter stage: input copy, blurred output, mask, effect.
+struct NvBlurState {
+    input: Target,
+    _out: ID3D11Texture2D,
+    out_srv: ID3D11ShaderResourceView,
+    _mask: ID3D11Texture2D,
+    mask_srv: ID3D11ShaderResourceView,
+    fx: Option<crate::nvfx::Blur>,
+    background: bool,
+    strength: f32,
+}
+
 struct FilterTargets {
+    /// deinterlacing: (previous frame, last frame, render counter) per stage
+    deint: HashMap<usize, (Target, Target, u64)>,
     nv: HashMap<usize, NvState>,
+    nvb: HashMap<usize, NvBlurState>,
     stages: Vec<Target>,
     used: bool,
     /// Delay filters: (time, copy of the input) per stage index.
@@ -600,6 +670,7 @@ struct Shaders {
     ps_matte: ID3D11PixelShader,
     ps_resample: ID3D11PixelShader,
     ps_nvmask: ID3D11PixelShader,
+    ps_nvblur: ID3D11PixelShader,
     ps_sharp: ID3D11PixelShader,
     ps_mask: ID3D11PixelShader,
     ps_transition: ID3D11PixelShader,
@@ -771,6 +842,7 @@ impl Compositor {
             ps_matte: ps("ps_matte")?,
             ps_resample: ps("ps_resample")?,
             ps_nvmask: ps("ps_nvmask")?,
+            ps_nvblur: ps("ps_nvblur")?,
             ps_sharp: ps("ps_sharp")?,
             ps_mask: ps("ps_mask")?,
             ps_transition: ps("ps_transition")?,
@@ -1167,7 +1239,9 @@ impl Compositor {
                 .filters
                 .entry(key.to_string())
                 .or_insert(FilterTargets {
+                    deint: HashMap::new(),
                     nv: HashMap::new(),
+                    nvb: HashMap::new(),
                     stages: Vec::new(),
                     used: true,
                     delayed: HashMap::new(),
@@ -1202,7 +1276,94 @@ impl Compositor {
             let (uvm, uva) = f.uv_transform(iw, ih, time_s);
             cb.uvx = [uvm[0], uvm[1], uva[0], uva[1]];
             let mut second: Option<ID3D11ShaderResourceView> = None;
+            let mut third: Option<ID3D11ShaderResourceView> = None;
             let ps = match f {
+                VideoFilter::NvBlur {
+                    strength,
+                    background,
+                } => {
+                    let (dw, dh) = (iw, ih);
+                    let dev = self.dev.clone();
+                    let need = {
+                        let ft = self.filters.get_mut(key).unwrap();
+                        ft.nvb
+                            .get(&i)
+                            .map(|s| (s.input.w, s.input.h, s.background) != (dw, dh, *background))
+                            .unwrap_or(true)
+                    };
+                    if need {
+                        let input = Target::new(&dev, dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+                        let out = dev.texture(
+                            dw,
+                            dh,
+                            DXGI_FORMAT_R8G8B8A8_UNORM,
+                            D3D11_BIND_SHADER_RESOURCE,
+                        )?;
+                        let mask =
+                            dev.texture(dw, dh, DXGI_FORMAT_A8_UNORM, D3D11_BIND_SHADER_RESOURCE)?;
+                        let out_srv = dev.srv(&out)?;
+                        let mask_srv = dev.srv(&mask)?;
+                        let fx = match crate::nvfx::Blur::new(
+                            &input.tex,
+                            &out,
+                            background.then_some(&mask),
+                            dw,
+                            dh,
+                            *strength,
+                        ) {
+                            Ok(fx) => Some(fx),
+                            Err(e) => {
+                                log::warn!("{e}");
+                                None
+                            }
+                        };
+                        self.filters.get_mut(key).unwrap().nvb.insert(
+                            i,
+                            NvBlurState {
+                                input,
+                                _out: out,
+                                out_srv,
+                                _mask: mask,
+                                mask_srv,
+                                fx,
+                                background: *background,
+                                strength: *strength,
+                            },
+                        );
+                    }
+                    let (in_rtv, has_fx) = {
+                        let s = &self.filters[key].nvb[&i];
+                        (s.input.rtv.clone(), s.fx.is_some())
+                    };
+                    if has_fx {
+                        let vs = self.sh.vs_pass.clone();
+                        let copy = self.sh.ps_copy_a.clone();
+                        self.pass(
+                            &vs,
+                            &copy,
+                            &[Some(cur_srv.clone()), None],
+                            &in_rtv,
+                            dw,
+                            dh,
+                            None,
+                        );
+                        let s = self.filters.get_mut(key).unwrap().nvb.get_mut(&i).unwrap();
+                        if s.strength != *strength {
+                            s.strength = *strength;
+                            s.fx.as_mut().unwrap().set_strength(*strength);
+                        }
+                        if let Err(e) = s.fx.as_mut().unwrap().process() {
+                            log::warn!("{e}");
+                            s.fx = None;
+                        }
+                        second = Some(s.out_srv.clone());
+                        third = Some(s.mask_srv.clone());
+                        cb.fp[0] = [0.0, if *background { 1.0 } else { 0.0 }, 0.0, 0.0];
+                        self.sh.ps_nvblur.clone()
+                    } else {
+                        self.sh.ps_copy_a.clone()
+                    }
+                }
                 VideoFilter::ColorMatrix { gamma, matrix } => {
                     cb.fp[0][0] = *gamma;
                     cb.fm = *matrix;
@@ -1259,12 +1420,72 @@ impl Compositor {
                 | VideoFilter::Scroll { .. }
                 | VideoFilter::Scale { .. } => self.sh.ps_copy_a.clone(),
                 VideoFilter::Deinterlace { mode, top } => {
+                    // the previous frame is kept for yadif / blend 2x; sources
+                    // are assumed to update every other canvas frame (30i on a
+                    // 60 fps canvas), which also drives the 2x modes' second field
+                    let (dw, dh) = (iw, ih);
+                    let dev = self.dev.clone();
+                    let need = self.filters[key]
+                        .deint
+                        .get(&i)
+                        .map(|d| (d.0.w, d.0.h) != (dw, dh))
+                        .unwrap_or(true);
+                    if need {
+                        let a = Target::new(&dev, dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+                        let b = Target::new(&dev, dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+                        self.filters
+                            .get_mut(key)
+                            .unwrap()
+                            .deint
+                            .insert(i, (a, b, 0));
+                    }
+                    let (prev_rtv, prev_srv, last_rtv, last_srv, n) = {
+                        let d = self
+                            .filters
+                            .get_mut(key)
+                            .unwrap()
+                            .deint
+                            .get_mut(&i)
+                            .unwrap();
+                        d.2 = d.2.wrapping_add(1);
+                        (
+                            d.0.rtv.clone(),
+                            d.0.srv.clone(),
+                            d.1.rtv.clone(),
+                            d.1.srv.clone(),
+                            d.2,
+                        )
+                    };
+                    let vs = self.sh.vs_pass.clone();
+                    let copy = self.sh.ps_copy_a.clone();
+                    if n % 2 == 1 {
+                        self.pass(
+                            &vs,
+                            &copy,
+                            &[Some(last_srv.clone()), None],
+                            &prev_rtv,
+                            dw,
+                            dh,
+                            None,
+                        );
+                    }
+                    self.pass(
+                        &vs,
+                        &copy,
+                        &[Some(cur_srv.clone()), None],
+                        &last_rtv,
+                        dw,
+                        dh,
+                        None,
+                    );
+                    second = Some(prev_srv);
                     cb.fp[0] = [
                         *mode as f32,
                         if *top { 0.0 } else { 1.0 },
-                        1.0 / ih as f32,
-                        ih as f32,
+                        if n % 2 == 0 { 1.0 } else { 0.0 },
+                        0.0,
                     ];
+                    cb.fp[1] = [dw as f32, dh as f32, 0.0, 0.0];
                     self.sh.ps_deinterlace.clone()
                 }
                 VideoFilter::NvGreenscreen {
@@ -1407,7 +1628,7 @@ impl Compositor {
             self.pass(
                 &vs,
                 &ps,
-                &[Some(cur_srv.clone()), second],
+                &[Some(cur_srv.clone()), second, third],
                 &rtv,
                 ow,
                 oh,

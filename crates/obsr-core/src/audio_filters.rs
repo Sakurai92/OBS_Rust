@@ -34,12 +34,14 @@ pub const AUDIO_FILTERS: &[(&str, &str)] = &[
     ("basic_eq_filter", "3バンドイコライザー"),
     ("invert_polarity_filter", "極性反転"),
     ("vst_filter", "VST 2.x プラグイン"),
+    ("nvidia_audiofx_filter", "NVIDIA オーディオ エフェクト"),
 ];
 
 pub fn is_audio_filter(id: &str) -> bool {
     AUDIO_FILTERS.iter().any(|(i, _)| *i == id)
         || id == "noise_suppress_filter"
         || id == "vst_filter"
+        || id == "nvidia_audiofx_filter"
 }
 
 /// Filters implemented outside obsr-core (VST 2.x on Windows).
@@ -101,6 +103,22 @@ pub fn create(
         "expander_filter" => Box::new(Expander::new(s, sr, channels, false)),
         "upward_compressor_filter" => Box::new(Expander::new(s, sr, channels, true)),
         "basic_eq_filter" => Box::new(Eq::new(s, sr, channels)),
+        "noise_suppress_filter" | "noise_suppress_filter_v2"
+            if matches!(
+                st(s, "method", "rnnoise"),
+                "denoiser" | "dereverb" | "dereverb_denoiser"
+            ) =>
+        {
+            // older OBS kept the NVIDIA methods in the noise suppression filter
+            let mut s2 = s.clone();
+            s2.insert(
+                "intensity".into(),
+                s.get("intensity").cloned().unwrap_or(1.0.into()),
+            );
+            return EXTERNAL
+                .get()
+                .and_then(|f| f("nvidia_audiofx_filter", &s2, sample_rate, channels));
+        }
         "noise_suppress_filter" | "noise_suppress_filter_v2" => {
             if st(s, "method", "rnnoise") == "speex" {
                 // OBS' Speex method: spectral suppression down to suppress_level dB

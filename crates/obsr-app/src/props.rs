@@ -23,6 +23,15 @@ pub struct Param {
     pub kind: Kind,
 }
 
+const NVAFX_METHODS: &[(&str, &str)] = &[
+    ("denoiser", "NVIDIA ノイズ除去"),
+    ("dereverb", "NVIDIA ルームエコー除去"),
+    (
+        "dereverb_denoiser",
+        "NVIDIA ノイズ除去 + NVIDIA ルームエコー除去",
+    ),
+];
+
 const fn p(key: &'static str, label: &'static str, kind: Kind) -> Param {
     Param { key, label, kind }
 }
@@ -264,6 +273,14 @@ pub fn params(id: &str) -> Vec<Param> {
         "clut_filter" => vec![
             p("image_path", "パス (.png / .cube)", File),
             p("clut_amount", "量", Float(0.0, 1.0, 1.0)),
+        ],
+        "nv_blur_filter" | "nv_background_blur_filter" => {
+            vec![p("intensity", "ぼかしの強さ", Float(0.0, 1.0, 0.5))]
+        }
+        "nvidia_audiofx_filter" => vec![
+            p("method", "方式", Choice(NVAFX_METHODS, "denoiser")),
+            p("intensity", "抑制強度", Float(0.0, 1.0, 1.0)),
+            p("vad", "音声最適化", Bool(true)),
         ],
         "nv_greenscreen_filter" => vec![
             p("mode", "モード", IntChoice(NV_MODES, 0)),

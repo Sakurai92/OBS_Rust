@@ -352,6 +352,9 @@ pub fn create_filter(
     sample_rate: u32,
     _channels: usize,
 ) -> Option<Box<dyn AudioFilter>> {
+    if id == "nvidia_audiofx_filter" {
+        return crate::nvafx::create(s, sample_rate, _channels);
+    }
     if id != "vst_filter" {
         return None;
     }

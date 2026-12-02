@@ -34,6 +34,8 @@ pub mod game_capture;
 #[cfg(windows)]
 pub mod hotkeys;
 #[cfg(windows)]
+pub mod nvafx;
+#[cfg(windows)]
 pub mod nvenc;
 #[cfg(windows)]
 mod nvenc_sys;
