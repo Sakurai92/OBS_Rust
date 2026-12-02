@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod collections;
 mod docks;
+mod editops;
 mod projector;
 mod remux;
 mod scripts;
@@ -418,6 +419,14 @@ struct App {
     stats_window: bool,
     multiview: bool,
     clipboard: Option<String>,
+    /// the copied item (paste keeps its transform)
+    clip_item: Option<obsr_core::SceneItem>,
+    transform_clip: Option<obsr_core::SceneItem>,
+    /// "出力サイズ変更 (ソースサイズ)" waiting for confirmation
+    resize_output_to: Option<(u32, u32)>,
+    /// browser source being interacted with, and its view texture
+    interact: Option<String>,
+    interact_tex: Option<(Option<TextureHandle>, u64)>,
     filter_clipboard: Option<Vec<Filter>>,
     ctx_item: Option<i64>,
     mixer_menu: Option<String>,
@@ -547,6 +556,11 @@ impl App {
             stats_window: false,
             multiview: false,
             clipboard: None,
+            clip_item: None,
+            transform_clip: None,
+            resize_output_to: None,
+            interact: None,
+            interact_tex: None,
             filter_clipboard: None,
             ctx_item: None,
             mixer_menu: None,
@@ -1971,7 +1985,7 @@ impl App {
         ui.menu_button(tr("Add"), |ui| self.add_source_menu(ui, &scene));
         ui.separator();
         if ui.button(tr("Copy")).clicked() {
-            self.clipboard = self.selected_source_name();
+            self.copy_item(id);
             ui.close();
         }
         if ui
@@ -1981,13 +1995,17 @@ impl App {
             )
             .clicked()
         {
-            if let Some(n) = self.clipboard.clone() {
-                self.with_coll(|c| {
-                    if let Some(s) = c.scene_mut(&scene) {
-                        s.add(n);
-                    }
-                });
-            }
+            self.paste_item(&scene, false);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                self.clipboard.is_some(),
+                egui::Button::new(tr("PasteDuplicate")),
+            )
+            .clicked()
+        {
+            self.paste_item(&scene, true);
             ui.close();
         }
         ui.separator();
@@ -2118,11 +2136,8 @@ impl App {
             }
         }
         ui.separator();
+        self.item_extra_menu(ui, id);
         if let Some(n) = self.selected_source_name() {
-            if ui.button(tr("Projector.Open.Source")).clicked() {
-                self.open_projector(obsr_win::ViewTarget::Source(n.clone()));
-                ui.close();
-            }
             if ui.button(tr("Screenshot.Source")).clicked() {
                 self.engine.screenshot(obsr_win::ViewTarget::Source(n));
                 ui.close();
@@ -2233,6 +2248,32 @@ impl App {
                 }
             }
         });
+        // ブレンド方法 (blend_method: default / srgb_off)
+        let method = {
+            let c = self.engine.shared.collection.lock();
+            c.scene(&c.current_scene)
+                .and_then(|s| s.items.iter().find(|i| i.id == id))
+                .and_then(|i| {
+                    i.extra
+                        .get("blend_method")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "default".into())
+        };
+        ui.menu_button(tr("BlendingMethod"), |ui| {
+            for (v, k) in [
+                ("default", "BlendingMethod.Default"),
+                ("srgb_off", "BlendingMethod.SrgbOff"),
+            ] {
+                if ui.radio(method == v, tr(k)).clicked() {
+                    self.edit_item(id, &move |it| {
+                        it.extra.insert("blend_method".into(), v.into());
+                    });
+                    ui.close();
+                }
+            }
+        });
         ui.separator();
         if ui.button(tr("Filters")).clicked() {
             if let Some(n) = self.selected_source_name() {
@@ -2295,6 +2336,7 @@ impl App {
             self.transform_dialog = true;
             ui.close();
         }
+        self.transform_clip_menu(ui, id);
         item(
             self,
             ui,
@@ -4682,6 +4724,35 @@ impl eframe::App for App {
         self.scripts_dialog(&ctx);
         self.wizard_dialog(&ctx);
         self.update_dialog(&ctx);
+        self.interact_window(&ctx);
+        if let Some((w, h)) = self.resize_output_to {
+            use crate::locale::tr;
+            let mut ans = None;
+            egui::Modal::new(egui::Id::new("obs-resize-output")).show(&ctx, |ui| {
+                ui.label(tr("ResizeOutputSizeOfSource.Text"));
+                ui.label(tr("ResizeOutputSizeOfSource.Continue"));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Yes")).clicked() {
+                        ans = Some(true);
+                    }
+                    if ui.button(tr("No")).clicked() {
+                        ans = Some(false);
+                    }
+                });
+            });
+            if let Some(a) = ans {
+                self.resize_output_to = None;
+                if a {
+                    let mut p = self.engine.shared.profile.lock().clone();
+                    p.base_width = w;
+                    p.base_height = h;
+                    p.output_width = w;
+                    p.output_height = h;
+                    let _ = self.paths.save_profile(&p);
+                    self.msg("解像度を変更しました。適用するには再起動してください".to_string());
+                }
+            }
+        }
         self.remux_dialog(&ctx);
         self.log_viewer_dialog(&ctx);
         self.browser_docks_dialog(&ctx);

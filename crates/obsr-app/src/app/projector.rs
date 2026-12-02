@@ -14,6 +14,8 @@ pub(super) struct Proj {
     serial: u64,
     pub(super) target: obsr_win::ViewTarget,
     fullscreen: bool,
+    /// open fullscreen on this monitor (x, y, w, h)
+    monitor: Option<(i32, i32, u32, u32)>,
 }
 
 /// Window options shared by every projector: always on top (General → Projectors).
@@ -46,6 +48,28 @@ impl App {
     }
 
     pub(super) fn open_projector(&mut self, target: obsr_win::ViewTarget) {
+        self.open_projector_on(target, None);
+    }
+
+    /// Fullscreen projector on a display (OBS' "全画面プロジェクター > ディスプレイ").
+    pub(super) fn open_projector_on(
+        &mut self,
+        target: obsr_win::ViewTarget,
+        monitor: Option<(i32, i32, u32, u32)>,
+    ) {
+        if monitor.is_some() && self.general.close_projectors {
+            // one fullscreen projector per display
+            let same: Vec<u64> = self
+                .projs
+                .iter()
+                .filter(|p| p.monitor == monitor)
+                .map(|p| p.id)
+                .collect();
+            for id in same {
+                self.engine.set_view(id, None);
+                self.projs.retain(|p| p.id != id);
+            }
+        }
         let id = self.next_proj;
         self.next_proj += 1;
         let title = match &target {
@@ -66,7 +90,166 @@ impl App {
             serial: 0,
             target,
             fullscreen: false,
+            monitor,
         });
+    }
+
+    /// 対話 (操作): the browser source's page with mouse and keyboard
+    /// forwarded to it (OBSBasicInteraction).
+    pub(super) fn interact_window(&mut self, ctx: &egui::Context) {
+        const VIEW_ID: u64 = u64::MAX - 7;
+        let Some(name) = self.interact.clone() else {
+            if self.interact_tex.take().is_some() {
+                self.engine.set_view(VIEW_ID, None);
+            }
+            return;
+        };
+        let (pw, ph) = {
+            let c = self.engine.shared.collection.lock();
+            let s = c.source(&name);
+            let n = |k: &str, d: u64| {
+                s.and_then(|s| s.settings.get(k))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(d) as f32
+            };
+            (n("width", 800), n("height", 600))
+        };
+        if self.interact_tex.is_none() {
+            self.engine.set_view(
+                VIEW_ID,
+                Some((obsr_win::ViewTarget::Source(name.clone()), 1920)),
+            );
+        }
+        if let Some(f) = self.engine.shared.view_frames.lock().get(&VIEW_ID).cloned() {
+            let serial = self.interact_tex.as_ref().map(|t| t.1).unwrap_or(0);
+            if f.serial != serial
+                && f.width > 0
+                && f.rgba.len() == (f.width * f.height * 4) as usize
+            {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [f.width as usize, f.height as usize],
+                    &f.rgba,
+                );
+                match &mut self.interact_tex {
+                    Some((Some(t), s)) => {
+                        t.set(img, TextureOptions::LINEAR);
+                        *s = f.serial;
+                    }
+                    _ => {
+                        let t = ctx.load_texture("interact", img, TextureOptions::LINEAR);
+                        self.interact_tex = Some((Some(t), f.serial));
+                    }
+                }
+            }
+        } else if self.interact_tex.is_none() {
+            self.interact_tex = Some((None, 0));
+        }
+        let tex = self.interact_tex.as_ref().and_then(|t| t.0.clone());
+        let src = name.clone();
+        let closed = ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("obs-interact"),
+            egui::ViewportBuilder::default()
+                .with_title(trf("Basic.InteractionWindow", &[&name]))
+                .with_inner_size([pw.min(1280.0), ph.min(800.0)]),
+            |ui, _| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(Color32::BLACK))
+                    .show(ui, |ui| {
+                        let full = ui.max_rect();
+                        let k = (full.width() / pw).min(full.height() / ph);
+                        let r = Rect::from_center_size(full.center(), EVec2::new(pw * k, ph * k));
+                        if let Some(t) = &tex {
+                            ui.painter().image(
+                                t.id(),
+                                r,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        let resp = ui.interact(r, ui.scope_id().with("interact"), Sense::click_and_drag());
+                        if resp.hovered() || resp.has_focus() {
+                            resp.request_focus();
+                        }
+                        let to_page = |p: Pos2| ((p.x - r.min.x) / k, (p.y - r.min.y) / k);
+                        let send = |m: &str, v: serde_json::Value| obsr_win::browser::send_input(&src, m, v);
+                        let mods = |m: egui::Modifiers| {
+                            (m.alt as u32) | (m.ctrl as u32) << 1 | (m.shift as u32) << 3
+                        };
+                        let events = ui.input(|i| i.events.clone());
+                        for ev in events {
+                            match ev {
+                                egui::Event::PointerMoved(p) if r.contains(p) => {
+                                    let (x, y) = to_page(p);
+                                    send("Input.dispatchMouseEvent", serde_json::json!({"type": "mouseMoved", "x": x, "y": y}));
+                                }
+                                egui::Event::PointerButton { pos, button, pressed, modifiers } if r.contains(pos) => {
+                                    let (x, y) = to_page(pos);
+                                    let b = match button {
+                                        egui::PointerButton::Secondary => "right",
+                                        egui::PointerButton::Middle => "middle",
+                                        _ => "left",
+                                    };
+                                    send(
+                                        "Input.dispatchMouseEvent",
+                                        serde_json::json!({
+                                            "type": if pressed { "mousePressed" } else { "mouseReleased" },
+                                            "x": x, "y": y, "button": b, "clickCount": 1,
+                                            "modifiers": mods(modifiers)
+                                        }),
+                                    );
+                                }
+                                egui::Event::MouseWheel { delta, .. } => {
+                                    if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| r.contains(*p)) {
+                                        let (x, y) = to_page(p);
+                                        send(
+                                            "Input.dispatchMouseEvent",
+                                            serde_json::json!({"type": "mouseWheel", "x": x, "y": y,
+                                                "deltaX": -delta.x * 40.0, "deltaY": -delta.y * 40.0}),
+                                        );
+                                    }
+                                }
+                                egui::Event::Text(t) => {
+                                    send("Input.insertText", serde_json::json!({"text": t}));
+                                }
+                                egui::Event::Key { key, pressed, modifiers, .. } => {
+                                    let (name, vk) = match key {
+                                        egui::Key::Enter => ("Enter", 13),
+                                        egui::Key::Backspace => ("Backspace", 8),
+                                        egui::Key::Tab => ("Tab", 9),
+                                        egui::Key::Escape => ("Escape", 27),
+                                        egui::Key::Delete => ("Delete", 46),
+                                        egui::Key::ArrowLeft => ("ArrowLeft", 37),
+                                        egui::Key::ArrowUp => ("ArrowUp", 38),
+                                        egui::Key::ArrowRight => ("ArrowRight", 39),
+                                        egui::Key::ArrowDown => ("ArrowDown", 40),
+                                        egui::Key::Home => ("Home", 36),
+                                        egui::Key::End => ("End", 35),
+                                        egui::Key::PageUp => ("PageUp", 33),
+                                        egui::Key::PageDown => ("PageDown", 34),
+                                        egui::Key::Space => (" ", 32),
+                                        _ => continue,
+                                    };
+                                    send(
+                                        "Input.dispatchKeyEvent",
+                                        serde_json::json!({
+                                            "type": if pressed { "rawKeyDown" } else { "keyUp" },
+                                            "key": name, "code": name,
+                                            "windowsVirtualKeyCode": vk,
+                                            "modifiers": mods(modifiers)
+                                        }),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                ctx.input(|i| i.viewport().close_requested())
+            },
+        );
+        if closed {
+            self.interact = None;
+        }
     }
 
     /// General → "終了時にプロジェクターを保存する": the open projectors are kept in
@@ -172,9 +355,19 @@ impl App {
             let mut toggle_full = false;
             let pid = p.id;
             let mut now_full = p.fullscreen;
+            let mut builder = projector_builder(&p.title, on_top);
+            if let Some((x, y, w, h)) = p.monitor {
+                // monitor rects are physical pixels, viewports use points
+                let k = ctx.pixels_per_point().max(0.5);
+                builder = builder
+                    .with_position(Pos2::new(x as f32 / k, y as f32 / k))
+                    .with_inner_size([w as f32 / k, h as f32 / k])
+                    .with_decorations(false)
+                    .with_fullscreen(true);
+            }
             let closed = ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("obs-projector", p.id)),
-                projector_builder(&p.title, on_top),
+                builder,
                 |ui, _| {
                     let ctx = ui.ctx().clone();
                     egui::CentralPanel::default()

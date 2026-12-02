@@ -223,7 +223,6 @@ fn load_item(v: &Value) -> SceneItem {
         "crop_bottom",
         "scale_filter",
         "blend_type",
-        "blend_method",
     ];
     if let Some(o) = v.as_object() {
         for (k, val) in o {

@@ -122,13 +122,34 @@ pub fn set_api(f: ApiFn) {
     *api().lock().unwrap() = Some(f);
 }
 
-/// Pages to receive events: (thread id, queued scripts).
-#[allow(clippy::type_complexity)]
-fn pages() -> &'static std::sync::Mutex<Vec<(u32, std::sync::Arc<std::sync::Mutex<Vec<String>>>)>> {
-    static P: std::sync::OnceLock<
-        std::sync::Mutex<Vec<(u32, std::sync::Arc<std::sync::Mutex<Vec<String>>>)>>,
-    > = std::sync::OnceLock::new();
+/// Work for a page's thread: a script, or a DevTools call (interaction).
+enum PageJob {
+    Script(String),
+    DevTools(String, String),
+}
+
+type PageQueue = std::sync::Arc<std::sync::Mutex<Vec<PageJob>>>;
+
+/// Pages: (thread id, source name, queued work).
+fn pages() -> &'static std::sync::Mutex<Vec<(u32, String, PageQueue)>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<Vec<(u32, String, PageQueue)>>> =
+        std::sync::OnceLock::new();
     P.get_or_init(Default::default)
+}
+
+/// Interact window: send an input event to a browser source's page through
+/// the DevTools protocol (Input.dispatchMouseEvent / dispatchKeyEvent / insertText).
+pub fn send_input(source: &str, method: &str, params: serde_json::Value) {
+    for (tid, name, q) in pages().lock().unwrap().iter() {
+        if name == source {
+            q.lock()
+                .unwrap()
+                .push(PageJob::DevTools(method.to_string(), params.to_string()));
+            unsafe {
+                let _ = PostThreadMessageW(*tid, WM_RUN_SCRIPTS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 const WM_RUN_SCRIPTS: u32 = WM_APP + 21;
@@ -140,8 +161,8 @@ pub fn dispatch_event(name: &str, detail: serde_json::Value) {
         serde_json::to_string(name).unwrap_or_default(),
         detail
     );
-    for (tid, q) in pages().lock().unwrap().iter() {
-        q.lock().unwrap().push(js.clone());
+    for (tid, _, q) in pages().lock().unwrap().iter() {
+        q.lock().unwrap().push(PageJob::Script(js.clone()));
         unsafe {
             let _ = PostThreadMessageW(*tid, WM_RUN_SCRIPTS, WPARAM(0), LPARAM(0));
         }
@@ -467,9 +488,12 @@ unsafe fn run(
     ));
     let mut token = windows::Win32::System::WinRT::EventRegistrationToken::default();
     let _ = webview.add_WebMessageReceived(&handler, &mut token);
-    let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let queue: PageQueue = Default::default();
     let tid = GetCurrentThreadId();
-    pages().lock().unwrap().push((tid, queue.clone()));
+    pages()
+        .lock()
+        .unwrap()
+        .push((tid, source.to_string(), queue.clone()));
     if !cfg.url.is_empty() {
         webview
             .Navigate(&HSTRING::from(cfg.url.as_str()))
@@ -481,15 +505,26 @@ unsafe fn run(
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
         if msg.hwnd.0.is_null() && msg.message == WM_RUN_SCRIPTS {
-            for js in std::mem::take(&mut *queue.lock().unwrap()) {
-                let _ = webview.ExecuteScript(&HSTRING::from(js), None);
+            for job in std::mem::take(&mut *queue.lock().unwrap()) {
+                match job {
+                    PageJob::Script(js) => {
+                        let _ = webview.ExecuteScript(&HSTRING::from(js), None);
+                    }
+                    PageJob::DevTools(m, p) => {
+                        let _ = webview.CallDevToolsProtocolMethod(
+                            &HSTRING::from(m),
+                            &HSTRING::from(p),
+                            None,
+                        );
+                    }
+                }
             }
             continue;
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    pages().lock().unwrap().retain(|(t, _)| *t != tid);
+    pages().lock().unwrap().retain(|(t, _, _)| *t != tid);
     let _ = controller.Close();
     let _ = DestroyWindow(hwnd);
     Ok(())

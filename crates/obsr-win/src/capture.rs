@@ -31,6 +31,9 @@ pub struct MonitorInfo {
     pub width: i32,
     pub height: i32,
     pub primary: bool,
+    /// desktop position of the monitor's top-left corner
+    pub x: i32,
+    pub y: i32,
 }
 
 pub fn monitors() -> Vec<MonitorInfo> {
@@ -49,6 +52,8 @@ pub fn monitors() -> Vec<MonitorInfo> {
                 width: r.right - r.left,
                 height: r.bottom - r.top,
                 primary: info.monitorInfo.dwFlags & 1 != 0,
+                x: r.left,
+                y: r.top,
             });
         }
         true.into()

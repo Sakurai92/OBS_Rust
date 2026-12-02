@@ -440,9 +440,12 @@ impl App {
             .add_enabled(sel.is_some(), egui::Button::new(tr("Copy")))
             .clicked()
         {
-            self.clipboard = self.selected_source_name();
+            if let Some(id) = sel {
+                self.copy_item(id);
+            }
             ui.close();
         }
+        let scene = self.engine.shared.collection.lock().current_scene.clone();
         if ui
             .add_enabled(
                 self.clipboard.is_some(),
@@ -450,11 +453,42 @@ impl App {
             )
             .clicked()
         {
-            if let Some(n) = self.clipboard.clone() {
+            self.paste_item(&scene, false);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                self.clipboard.is_some(),
+                egui::Button::new(tr("PasteDuplicate")),
+            )
+            .clicked()
+        {
+            self.paste_item(&scene, true);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(sel.is_some(), egui::Button::new(tr("Copy.Filters")))
+            .clicked()
+        {
+            self.filter_clipboard = self
+                .selected_source_name()
+                .and_then(|n| self.find_source(&n))
+                .map(|s| s.filters);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                sel.is_some() && self.filter_clipboard.is_some(),
+                egui::Button::new(tr("Paste.Filters")),
+            )
+            .clicked()
+        {
+            if let (Some(n), Some(f)) = (self.selected_source_name(), self.filter_clipboard.clone())
+            {
                 self.with_coll(|c| {
-                    let cur = c.current_scene.clone();
-                    if let Some(s) = c.scene_mut(&cur) {
-                        s.add(n);
+                    if let Some(x) = super::source_any_mut(c, &n) {
+                        x.filters.extend(f);
                     }
                 });
             }
@@ -473,6 +507,7 @@ impl App {
                 }
             });
         });
+        ui.menu_button(tr("Basic.MainMenu.Edit.Scale"), |ui| self.scaling_menu(ui));
         ui.separator();
         if ui
             .checkbox(
@@ -1220,12 +1255,16 @@ impl App {
             let mut v: Vec<(Source, bool)> = c
                 .global_audio
                 .iter()
+                .filter(|(_, s)| !super::editops::mixer_hidden(s))
                 .map(|(_, s)| (s.clone(), true))
                 .collect();
             if let Some(sc) = c.scene(&c.current_scene) {
                 for it in &sc.items {
                     if let Some(s) = c.source(&it.source) {
-                        if s.has_audio() && !v.iter().any(|x| x.0.name == s.name) {
+                        if s.has_audio()
+                            && !super::editops::mixer_hidden(s)
+                            && !v.iter().any(|x| x.0.name == s.name)
+                        {
                             v.push((s.clone(), false));
                         }
                     }
@@ -1378,6 +1417,26 @@ impl App {
                 }
                 if ui.button(tr("Basic.MainMenu.Edit.AdvAudio")).clicked() {
                     self.adv_audio = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Hide")).clicked() {
+                    self.with_coll(|c| {
+                        if let Some(s) = source_any_mut(c, &name) {
+                            super::editops::set_mixer_hidden(s, true);
+                        }
+                    });
+                    ui.close();
+                }
+                if ui.button(tr("UnhideAll")).clicked() {
+                    self.with_coll(|c| {
+                        for s in c.sources.iter_mut() {
+                            super::editops::set_mixer_hidden(s, false);
+                        }
+                        for (_, s) in c.global_audio.iter_mut() {
+                            super::editops::set_mixer_hidden(s, false);
+                        }
+                    });
                     ui.close();
                 }
             });
