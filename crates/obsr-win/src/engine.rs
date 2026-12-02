@@ -1103,7 +1103,9 @@ fn create_input(
             }
         }
         "image_source" => Some(Box::new(ImageSource::new(dev, settings))),
-        "browser_source" => Some(Box::new(crate::browser::BrowserSource::new(dev, settings))),
+        "browser_source" => Some(Box::new(crate::browser::BrowserSource::new(
+            dev, name, settings,
+        ))),
         id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2_source") => {
             Some(Box::new(TextSource::new(dev, settings)))
         }
@@ -1898,6 +1900,13 @@ fn audio_thread(shared: &Arc<Shared>) {
                         };
                         crate::wasapi::CaptureSource::Process(pid)
                     })
+                } else if s.id == "browser_source" {
+                    // obs-browser "reroute_audio": the page's audio becomes the source's audio
+                    s.setting_bool("reroute_audio")
+                        .unwrap_or(false)
+                        .then(|| crate::browser::browser_pid(&s.name))
+                        .flatten()
+                        .map(crate::wasapi::CaptureSource::Process)
                 } else if s.id == "dshow_input" {
                     // capture card / camera audio: the chosen endpoint, or the input
                     // endpoint named like the video device (how capture cards expose
@@ -1910,7 +1919,9 @@ fn audio_thread(shared: &Arc<Shared>) {
                     ))
                 };
                 let key = format!("{}|{:?}", s.id, target);
-                if (s.id.starts_with("wasapi_") || s.id == "dshow_input")
+                if (s.id.starts_with("wasapi_")
+                    || s.id == "dshow_input"
+                    || s.id == "browser_source")
                     && target.is_some()
                     && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
                 {

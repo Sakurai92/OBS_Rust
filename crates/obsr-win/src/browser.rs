@@ -42,6 +42,8 @@ pub struct BrowserSettings {
     pub width: u32,
     pub height: u32,
     pub css: String,
+    /// "reroute_audio": own browser process so its audio can be captured alone
+    pub reroute: bool,
 }
 
 impl BrowserSettings {
@@ -67,6 +69,10 @@ impl BrowserSettings {
             width: n("width", 800).clamp(1, 8192),
             height: n("height", 600).clamp(1, 8192),
             css: st("css", DEFAULT_CSS),
+            reroute: s
+                .get("reroute_audio")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -79,7 +85,20 @@ pub fn css_script(css: &str) -> String {
     )
 }
 
+/// WebView2 browser process of each browser source (for "OBS経由で音声を
+/// 制御": its audio is captured with process loopback).
+fn pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+pub fn browser_pid(source: &str) -> Option<u32> {
+    pids().lock().unwrap().get(source).copied()
+}
+
 pub struct BrowserSource {
+    name: String,
     dev: Device,
     rx: mpsc::Receiver<Result<GraphicsCaptureItem, String>>,
     thread: u32,
@@ -88,8 +107,9 @@ pub struct BrowserSource {
 }
 
 impl BrowserSource {
-    pub fn new(dev: &Device, s: &serde_json::Map<String, serde_json::Value>) -> Self {
+    pub fn new(dev: &Device, name: &str, s: &serde_json::Map<String, serde_json::Value>) -> Self {
         let cfg = BrowserSettings::from_obs(s);
+        let src_name = name.to_string();
         let (tx, rx) = mpsc::channel();
         let (tid_tx, tid_rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -99,7 +119,7 @@ impl BrowserSource {
                 let send = |r: Result<GraphicsCaptureItem, String>| {
                     let _ = tx.send(r);
                 };
-                if let Err(e) = unsafe { run(&cfg, &send) } {
+                if let Err(e) = unsafe { run(&cfg, &src_name, &send) } {
                     log::warn!("browser source: {e}");
                     send(Err(e));
                 }
@@ -107,6 +127,7 @@ impl BrowserSource {
             .ok();
         let thread = tid_rx.recv().unwrap_or(0);
         Self {
+            name: name.to_string(),
             dev: dev.clone(),
             rx,
             thread,
@@ -118,6 +139,7 @@ impl BrowserSource {
 
 impl Drop for BrowserSource {
     fn drop(&mut self) {
+        pids().lock().unwrap().remove(&self.name);
         self.wgc = None;
         if self.thread != 0 {
             unsafe {
@@ -157,6 +179,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 
 unsafe fn run(
     cfg: &BrowserSettings,
+    source: &str,
     send: &dyn Fn(Result<GraphicsCaptureItem, String>),
 ) -> Result<(), String> {
     let e = |x: windows::core::Error| x.to_string();
@@ -201,7 +224,14 @@ unsafe fn run(
     )
     .map_err(e)?;
 
-    let data = std::env::temp_dir().join("obs-rust-webview2");
+    let mut data = std::env::temp_dir().join("obs-rust-webview2");
+    if cfg.reroute {
+        // a separate user data folder = a separate browser process (its audio only)
+        let h = source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        });
+        data = data.join(format!("src-{h:016x}"));
+    }
     let data = HSTRING::from(data.as_os_str());
     let (etx, erx) = mpsc::channel();
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
@@ -259,6 +289,10 @@ unsafe fn run(
         });
     }
     let webview = controller.CoreWebView2().map_err(e)?;
+    let mut pid = 0u32;
+    if webview.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+        pids().lock().unwrap().insert(source.to_string(), pid);
+    }
     if !cfg.css.is_empty() {
         let _ =
             webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(css_script(&cfg.css)), None);

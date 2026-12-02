@@ -3510,6 +3510,13 @@ fn browser_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::
             }
         });
     }
+    let mut reroute = s
+        .get("reroute_audio")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if ui.checkbox(&mut reroute, "OBS経由で音声を制御").changed() {
+        s.insert("reroute_audio".into(), reroute.into());
+    }
     ui.label("カスタム CSS");
     let mut css = s
         .get("css")
