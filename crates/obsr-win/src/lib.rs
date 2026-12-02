@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod ffmpeg_out;
+pub mod lut;
 pub mod media;
 
 #[cfg(windows)]

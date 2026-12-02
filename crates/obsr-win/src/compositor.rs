@@ -142,6 +142,23 @@ float4 ps_luma_key(VOut i) : SV_Target {
     return c;
 }
 
+// color-grade-filter: 512x512 LUT image, 8x8 tiles of 64x64 (x = red,
+// y = green, tile = blue), blended with the original by fp0.x
+float4 ps_lut(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    float3 v = saturate(c.rgb) * 63.0;
+    float b0 = floor(v.b);
+    float b1 = min(b0 + 1.0, 63.0);
+    float f = v.b - b0;
+    float2 rg = v.rg + 0.5;
+    float2 t0 = float2(fmod(b0, 8.0), floor(b0 / 8.0));
+    float2 t1 = float2(fmod(b1, 8.0), floor(b1 / 8.0));
+    float3 l0 = tex2.Sample(samp, (t0 * 64.0 + rg) / 512.0).rgb;
+    float3 l1 = tex2.Sample(samp, (t1 * 64.0 + rg) / 512.0).rgb;
+    c.rgb = lerp(c.rgb, lerp(l0, l1, f), fp0.x);
+    return c;
+}
+
 float4 ps_sharp(VOut i) : SV_Target {
     float2 px = fp0.yz;
     float4 E = tex.Sample(samp, i.uv);
@@ -425,6 +442,10 @@ struct StaticTex {
 struct FilterTargets {
     stages: Vec<Target>,
     used: bool,
+    /// Delay filters: (time, copy of the input) per stage index.
+    delayed: HashMap<usize, std::collections::VecDeque<(f32, Target)>>,
+    /// Recycled delay frames (MEMORY: reused instead of reallocated).
+    pool: Vec<Target>,
 }
 
 struct Shaders {
@@ -441,6 +462,7 @@ struct Shaders {
     ps_chroma: ID3D11PixelShader,
     ps_color_key: ID3D11PixelShader,
     ps_luma_key: ID3D11PixelShader,
+    ps_lut: ID3D11PixelShader,
     ps_sharp: ID3D11PixelShader,
     ps_mask: ID3D11PixelShader,
     ps_transition: ID3D11PixelShader,
@@ -556,6 +578,7 @@ impl Compositor {
             ps_chroma: ps("ps_chroma")?,
             ps_color_key: ps("ps_color_key")?,
             ps_luma_key: ps("ps_luma_key")?,
+            ps_lut: ps("ps_lut")?,
             ps_sharp: ps("ps_sharp")?,
             ps_mask: ps("ps_mask")?,
             ps_transition: ps("ps_transition")?,
@@ -839,6 +862,38 @@ impl Compositor {
             .and_then(|t| t.as_ref().map(|t| t.srv.clone()))
     }
 
+    /// LUT texture for a .png (used directly) or a .cube file (baked into
+    /// the same 512x512 tiled layout once, cached on disk).
+    fn lut(&mut self, path: &str) -> Option<ID3D11ShaderResourceView> {
+        if path.is_empty() {
+            return None;
+        }
+        if !path.to_ascii_lowercase().ends_with(".cube") {
+            return self.image(path);
+        }
+        let baked = std::env::temp_dir().join(format!(
+            "obsr-lut-{:x}.png",
+            path.bytes()
+                .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64)
+                    .wrapping_mul(0x100000001b3))
+        ));
+        if !baked.exists() {
+            match std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| crate::lut::cube_to_png_tiles(&t))
+            {
+                Some(img) => {
+                    let _ = img.save(&baked);
+                }
+                None => {
+                    log::warn!("LUT not loaded: {path}");
+                    return None;
+                }
+            }
+        }
+        self.image(&baked.display().to_string())
+    }
+
     /// Run a source's video filter chain. Returns the filtered texture and size.
     pub fn apply_filters(
         &mut self,
@@ -864,6 +919,8 @@ impl Compositor {
                 .or_insert(FilterTargets {
                     stages: Vec::new(),
                     used: true,
+                    delayed: HashMap::new(),
+                    pool: Vec::new(),
                 });
             ft.used = true;
             ft.stages.truncate(filters.len());
@@ -950,6 +1007,49 @@ impl Compositor {
                 VideoFilter::Crop { .. }
                 | VideoFilter::Scroll { .. }
                 | VideoFilter::Scale { .. } => self.sh.ps_copy_a.clone(),
+                VideoFilter::Lut { image, amount } => {
+                    second = self.lut(image);
+                    cb.fp[0] = [*amount, 0.0, 0.0, 0.0];
+                    if second.is_some() {
+                        self.sh.ps_lut.clone()
+                    } else {
+                        self.sh.ps_copy_a.clone()
+                    }
+                }
+                VideoFilter::Delay { ms } => {
+                    // keep a copy of this frame, show the one from `ms` ago
+                    let dev = self.dev.clone();
+                    let vs = self.sh.vs_pass.clone();
+                    let copy = self.sh.ps_copy_a.clone();
+                    let (dw, dh) = (iw, ih);
+                    let frame = {
+                        let ft = self.filters.get_mut(key).unwrap();
+                        match ft.pool.iter().position(|t| (t.w, t.h) == (dw, dh)) {
+                            Some(p) => ft.pool.swap_remove(p),
+                            None => Target::new(&dev, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+                        }
+                    };
+                    self.pass(
+                        &vs,
+                        &copy,
+                        &[Some(cur_srv.clone()), None],
+                        &frame.rtv,
+                        dw,
+                        dh,
+                        None,
+                    );
+                    let ft = self.filters.get_mut(key).unwrap();
+                    let q = ft.delayed.entry(i).or_default();
+                    q.push_back((time_s, frame));
+                    let due = time_s - *ms as f32 / 1000.0;
+                    while q.len() > 1 && q[1].0 <= due {
+                        let (_, old) = q.pop_front().unwrap();
+                        ft.pool.push(old);
+                    }
+                    ft.pool.truncate(4);
+                    cur_srv = q.front().map(|f| f.1.srv.clone()).unwrap_or(cur_srv);
+                    self.sh.ps_copy_a.clone()
+                }
                 VideoFilter::Mask {
                     kind, image, color, ..
                 } => {

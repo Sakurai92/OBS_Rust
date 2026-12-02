@@ -238,6 +238,12 @@ pub fn params(id: &str) -> Vec<Param> {
             p("cy", "高さ", Int(1, 8192, 100)),
         ],
         "sharpness_filter_v2" => vec![p("sharpness", "シャープネス", Float(0.0, 1.0, 0.08))],
+        "clut_filter" => vec![
+            p("image_path", "パス (.png / .cube)", File),
+            p("clut_amount", "量", Float(0.0, 1.0, 1.0)),
+        ],
+        "gpu_delay" => vec![p("delay_ms", "遅延 (ミリ秒)", Int(0, 500, 0))],
+        "async_delay_filter" => vec![p("delay_ms", "遅延 (ミリ秒)", Int(0, 20000, 0))],
         "mask_filter_v2" => vec![
             p(
                 "type",
@@ -396,7 +402,11 @@ pub fn edit(
                             }
                             if ui.button("参照").clicked() {
                                 let d = rfd::FileDialog::new();
-                                let d = if prm.key == "path" {
+                                let d_lut =
+                                    || rfd::FileDialog::new().add_filter("LUT", &["png", "cube"]);
+                                let d = if prm.key == "image_path" && prm.label.contains(".cube") {
+                                    d_lut()
+                                } else if prm.key == "path" {
                                     d.add_filter("動画", &["webm", "mov", "mp4", "mkv", "avi"])
                                 } else {
                                     d.add_filter(

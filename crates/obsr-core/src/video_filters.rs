@@ -39,6 +39,9 @@ pub const VIDEO_FILTERS: &[(&str, &str)] = &[
     ("scroll_filter", "スクロール"),
     ("sharpness_filter_v2", "シャープ"),
     ("mask_filter_v2", "イメージマスク/ブレンド"),
+    ("clut_filter", "LUTを適用"),
+    ("gpu_delay", "描画遅延"),
+    ("async_delay_filter", "映像の遅延 (非同期)"),
 ];
 
 pub fn is_video_filter(id: &str) -> bool {
@@ -59,6 +62,9 @@ pub fn is_video_filter(id: &str) -> bool {
             | "sharpness_filter_v2"
             | "mask_filter"
             | "mask_filter_v2"
+            | "clut_filter"
+            | "gpu_delay"
+            | "async_delay_filter"
     )
 }
 
@@ -153,6 +159,15 @@ pub enum VideoFilter {
         image: String,
         color: [f32; 4],
         stretch: bool,
+    },
+    /// "LUTを適用" (color-grade-filter.c): PNG (512x512, 8x8 tiles) or .cube.
+    Lut {
+        image: String,
+        amount: f32,
+    },
+    /// "描画遅延" / "映像の遅延 (非同期)": show the frame from `ms` ago.
+    Delay {
+        ms: u32,
     },
 }
 
@@ -341,6 +356,13 @@ impl VideoFilter {
                     stretch: b(s, "stretch", false),
                 }
             }
+            "clut_filter" => VideoFilter::Lut {
+                image: st(s, "image_path", "").to_string(),
+                amount: f(s, "clut_amount", 1.0),
+            },
+            "gpu_delay" | "async_delay_filter" => VideoFilter::Delay {
+                ms: i(s, "delay_ms", 0).clamp(0, 500_000) as u32,
+            },
             _ => return None,
         })
     }
