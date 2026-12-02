@@ -1,117 +1,117 @@
-01:57:08.246: Command Line Arguments: --disable-updater --disable-shutdown-check --multi
-01:57:08.264: CPU Name: INTEL(R) XEON(R) PLATINUM 8573C
-01:57:08.264: CPU Speed: 2300MHz
-01:57:08.264: Physical Cores: 1, Logical Cores: 2
-01:57:08.264: Physical Memory: 8186MB Total, 5832MB Free
-01:57:08.264: Windows Version: 10.0 Build 26100 (release: 24H2; revision: 33828; 64-bit)
-01:57:08.264: Running as administrator: true
-01:57:08.264: Windows 10/11 Gaming Features:
-01:57:08.264: 	Game Mode: Probably On (no reg key set)
-01:57:08.265: Current Date/Time: 2026-12-02, 01:57:08
-01:57:08.265: Browser Hardware Acceleration: true
-01:57:08.267: Hide OBS windows from screen capture: false
-01:57:08.267: Qt Version: 6.11.1 (runtime), 6.11.1 (compiled)
-01:57:08.267: Portable mode: false
-01:57:11.660: OBS 33.0.3 (64-bit, windows)
-01:57:11.660: ---------------------------------
-01:57:11.674: ---------------------------------
-01:57:11.674: audio settings reset:
-01:57:11.674: 	samples per sec: 48000
-01:57:11.674: 	speakers:        2
-01:57:11.674: 	max buffering:   960 milliseconds
-01:57:11.674: 	buffering type:  dynamically increasing
-01:57:11.676: ---------------------------------
-01:57:11.676: Initializing D3D11...
-01:57:11.676: Available Video Adapters: 
-01:57:11.682: Loading up D3D11 on adapter Microsoft Basic Render Driver (0)
-01:57:11.686: D3D11 loaded successfully, feature level used: b000
-01:57:11.686: DXGI increase maximum frame latency success
-01:57:11.687: D3D11 GPU priority setup success
-01:57:13.397: ---------------------------------
-01:57:13.397: video settings reset:
-01:57:13.397: 	base resolution:   1600x900
-01:57:13.397: 	output resolution: 1280x720
-01:57:13.397: 	downscale filter:  Bicubic
-01:57:13.397: 	fps:               30/1
-01:57:13.397: 	format:            NV12
-01:57:13.397: 	YUV mode:          Rec. 709/Partial
-01:57:13.397: NV12 texture support not available
-01:57:13.397: P010 texture support not available
-01:57:13.398: Audio monitoring device:
-01:57:13.398: 	name: 既定
-01:57:13.398: 	id: default
-01:57:13.409: No AJA devices found, skipping loading AJA plugin
-01:57:13.409: Failed to initialize module 'aja.dll'
-01:57:13.411: No AJA devices found, skipping loading AJA UI plugin
-01:57:13.411: Failed to initialize module 'aja-output-ui.dll'
-01:57:13.413: [CoreAudio encoder]: CoreAudio AAC encoder not installed on the system or couldn't be loaded
-01:57:13.417: A DeckLink iterator could not be created.  The DeckLink drivers may not be installed
-01:57:13.417: Failed to initialize module 'decklink.dll'
-01:57:13.418: Failed to load 'en-US' text for module: 'decklink-captions.dll'
-01:57:13.419: Failed to load 'en-US' text for module: 'decklink-output-ui.dll'
-01:57:13.434: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK\NVAudioEffects.dll version info size
-01:57:13.435: [NVIDIA Audio Effects:] NVIDIA denoiser disabled, redistributable not found or could not be loaded.
-01:57:13.435: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Video Effects\NVVideoEffects.dll version info size
-01:57:13.435: [NVIDIA VIDEO FX]: FX disabled, redistributable not found or could not be loaded.
-01:57:13.494: [obs-browser]: Version 2.27.6
-01:57:13.494: [obs-browser]: CEF Version 150.0.7871.287 (runtime), 150.0.30-7871_obsproject.3563+gabc1ece+chromium-150.0.7871.287 (compiled)
-01:57:13.494: [obs-browser]: Blacklisted device detected, disabling browser source hardware acceleration.
-01:57:13.532: LoadLibrary failed for 'nvEncodeAPI64.dll': The specified module could not be found.
-01:57:13.532:  (126)
-01:57:13.532: NVENC not supported
-01:57:13.532: Failed to initialize module 'obs-nvenc.dll'
-01:57:13.601: [obs-websocket] [obs_module_load] you can haz websockets (Version: 5.7.6 | RPC Version: 1)
-01:57:13.602: [obs-websocket] [obs_module_load] Qt version (compile-time): 6.11.1 | Qt version (run-time): 6.11.1
-01:57:13.602: [obs-websocket] [obs_module_load] Linked ASIO Version: 103200
-01:57:13.602: [obs-websocket] [Config::Load] Existing configuration not found, using defaults.
-01:57:13.602: [obs-websocket] [Config::Load] (FirstLoad) Generating new server password.
-01:57:13.629: [obs-websocket] [obs_module_load] Module loaded.
-01:57:13.637: [vlc-video]: Couldn't find VLC installation, VLC video source disabled
-01:57:13.661: ---------------------------------
-01:57:13.661: ---------------------------------
-01:57:13.661:   Loaded Modules:
-01:57:13.661:     win-wasapi.dll
-01:57:13.661:     win-dshow.dll
-01:57:13.661:     win-capture.dll
-01:57:13.661:     vlc-video.dll
-01:57:13.661:     text-freetype2.dll
-01:57:13.661:     rtmp-services.dll
-01:57:13.661:     obs-x264.dll
-01:57:13.661:     obs-websocket.dll
-01:57:13.661:     obs-webrtc.dll
-01:57:13.661:     obs-vst.dll
-01:57:13.661:     obs-transitions.dll
-01:57:13.661:     obs-text.dll
-01:57:13.661:     obs-qsv11.dll
-01:57:13.661:     obs-outputs.dll
-01:57:13.661:     obs-filters.dll
-01:57:13.661:     obs-ffmpeg.dll
-01:57:13.661:     obs-browser.dll
-01:57:13.661:     nv-filters.dll
-01:57:13.661:     image-source.dll
-01:57:13.661:     frontend-tools.dll
-01:57:13.661:     decklink-output-ui.dll
-01:57:13.661:     decklink-captions.dll
-01:57:13.661:     coreaudio-encoder.dll
-01:57:13.661: ---------------------------------
-01:57:13.669: ---------------------------------
-01:57:13.670: Available Encoders:
-01:57:13.670:   Video Encoders:
-01:57:13.670: 	- ffmpeg_svt_av1 (SVT-AV1)
-01:57:13.670: 	- ffmpeg_aom_av1 (AOM AV1)
-01:57:13.670: 	- obs_x264 (x264)
-01:57:13.670:   Audio Encoders:
-01:57:13.670: 	- ffmpeg_aac (FFmpeg AAC)
-01:57:13.670: 	- ffmpeg_opus (FFmpeg Opus)
-01:57:13.670: 	- ffmpeg_pcm_s16le (FFmpeg PCM (16-bit))
-01:57:13.670: 	- ffmpeg_pcm_s24le (FFmpeg PCM (24-bit))
-01:57:13.670: 	- ffmpeg_pcm_f32le (FFmpeg PCM (32-bit float))
-01:57:13.670: 	- ffmpeg_alac (FFmpeg ALAC (24-bit))
-01:57:13.670: 	- ffmpeg_flac (FFmpeg FLAC (16-bit))
-01:57:13.670: ==== Startup complete ===============================================
-01:57:13.693: No scene file found, creating default scene
-01:57:13.810: All scene data cleared
-01:57:13.810: ------------------------------------------------
-01:57:13.829: Switched to scene 'シーン'
-01:57:13.829: Created scene collection '無題' (clean, 無題.json)
-01:57:13.829: ------------------------------------------------
+02:09:49.927: Command Line Arguments: --disable-updater --disable-shutdown-check --multi
+02:09:49.957: CPU Name: AMD EPYC 7763 64-Core Processor                
+02:09:49.957: CPU Speed: 2445MHz
+02:09:49.957: Physical Cores: 1, Logical Cores: 2
+02:09:49.957: Physical Memory: 8186MB Total, 5671MB Free
+02:09:49.957: Windows Version: 10.0 Build 26100 (release: 24H2; revision: 33828; 64-bit)
+02:09:49.957: Running as administrator: true
+02:09:49.957: Windows 10/11 Gaming Features:
+02:09:49.957: 	Game Mode: Probably On (no reg key set)
+02:09:49.959: Current Date/Time: 2026-12-02, 02:09:49
+02:09:49.961: Browser Hardware Acceleration: true
+02:09:49.961: Hide OBS windows from screen capture: false
+02:09:49.961: Qt Version: 6.11.1 (runtime), 6.11.1 (compiled)
+02:09:49.961: Portable mode: false
+02:09:53.300: OBS 33.0.3 (64-bit, windows)
+02:09:53.300: ---------------------------------
+02:09:53.321: ---------------------------------
+02:09:53.321: audio settings reset:
+02:09:53.321: 	samples per sec: 48000
+02:09:53.321: 	speakers:        2
+02:09:53.321: 	max buffering:   960 milliseconds
+02:09:53.321: 	buffering type:  dynamically increasing
+02:09:53.325: ---------------------------------
+02:09:53.325: Initializing D3D11...
+02:09:53.326: Available Video Adapters: 
+02:09:53.333: Loading up D3D11 on adapter Microsoft Basic Render Driver (0)
+02:09:53.337: D3D11 loaded successfully, feature level used: b000
+02:09:53.337: DXGI increase maximum frame latency success
+02:09:53.337: D3D11 GPU priority setup success
+02:09:55.289: ---------------------------------
+02:09:55.289: video settings reset:
+02:09:55.289: 	base resolution:   1600x900
+02:09:55.289: 	output resolution: 1280x720
+02:09:55.289: 	downscale filter:  Bicubic
+02:09:55.289: 	fps:               30/1
+02:09:55.289: 	format:            NV12
+02:09:55.289: 	YUV mode:          Rec. 709/Partial
+02:09:55.290: NV12 texture support not available
+02:09:55.290: P010 texture support not available
+02:09:55.290: Audio monitoring device:
+02:09:55.290: 	name: 既定
+02:09:55.290: 	id: default
+02:09:55.303: No AJA devices found, skipping loading AJA plugin
+02:09:55.303: Failed to initialize module 'aja.dll'
+02:09:55.306: No AJA devices found, skipping loading AJA UI plugin
+02:09:55.306: Failed to initialize module 'aja-output-ui.dll'
+02:09:55.307: [CoreAudio encoder]: CoreAudio AAC encoder not installed on the system or couldn't be loaded
+02:09:55.312: A DeckLink iterator could not be created.  The DeckLink drivers may not be installed
+02:09:55.312: Failed to initialize module 'decklink.dll'
+02:09:55.313: Failed to load 'en-US' text for module: 'decklink-captions.dll'
+02:09:55.315: Failed to load 'en-US' text for module: 'decklink-output-ui.dll'
+02:09:55.332: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK\NVAudioEffects.dll version info size
+02:09:55.332: [NVIDIA Audio Effects:] NVIDIA denoiser disabled, redistributable not found or could not be loaded.
+02:09:55.332: Failed to get C:\Program Files\NVIDIA Corporation\NVIDIA Video Effects\NVVideoEffects.dll version info size
+02:09:55.333: [NVIDIA VIDEO FX]: FX disabled, redistributable not found or could not be loaded.
+02:09:56.158: [obs-browser]: Version 2.27.6
+02:09:56.158: [obs-browser]: CEF Version 150.0.7871.287 (runtime), 150.0.30-7871_obsproject.3563+gabc1ece+chromium-150.0.7871.287 (compiled)
+02:09:56.158: [obs-browser]: Blacklisted device detected, disabling browser source hardware acceleration.
+02:09:56.231: LoadLibrary failed for 'nvEncodeAPI64.dll': The specified module could not be found.
+02:09:56.231:  (126)
+02:09:56.231: NVENC not supported
+02:09:56.231: Failed to initialize module 'obs-nvenc.dll'
+02:09:56.380: [obs-websocket] [obs_module_load] you can haz websockets (Version: 5.7.6 | RPC Version: 1)
+02:09:56.380: [obs-websocket] [obs_module_load] Qt version (compile-time): 6.11.1 | Qt version (run-time): 6.11.1
+02:09:56.380: [obs-websocket] [obs_module_load] Linked ASIO Version: 103200
+02:09:56.382: [obs-websocket] [Config::Load] Existing configuration not found, using defaults.
+02:09:56.382: [obs-websocket] [Config::Load] (FirstLoad) Generating new server password.
+02:09:56.407: [obs-websocket] [obs_module_load] Module loaded.
+02:09:56.451: [vlc-video]: Couldn't find VLC installation, VLC video source disabled
+02:09:56.570: ---------------------------------
+02:09:56.571: ---------------------------------
+02:09:56.571:   Loaded Modules:
+02:09:56.571:     win-wasapi.dll
+02:09:56.571:     win-dshow.dll
+02:09:56.571:     win-capture.dll
+02:09:56.571:     vlc-video.dll
+02:09:56.571:     text-freetype2.dll
+02:09:56.571:     rtmp-services.dll
+02:09:56.571:     obs-x264.dll
+02:09:56.571:     obs-websocket.dll
+02:09:56.571:     obs-webrtc.dll
+02:09:56.571:     obs-vst.dll
+02:09:56.571:     obs-transitions.dll
+02:09:56.571:     obs-text.dll
+02:09:56.571:     obs-qsv11.dll
+02:09:56.571:     obs-outputs.dll
+02:09:56.571:     obs-filters.dll
+02:09:56.571:     obs-ffmpeg.dll
+02:09:56.571:     obs-browser.dll
+02:09:56.571:     nv-filters.dll
+02:09:56.571:     image-source.dll
+02:09:56.571:     frontend-tools.dll
+02:09:56.571:     decklink-output-ui.dll
+02:09:56.571:     decklink-captions.dll
+02:09:56.571:     coreaudio-encoder.dll
+02:09:56.571: ---------------------------------
+02:09:56.578: ---------------------------------
+02:09:56.578: Available Encoders:
+02:09:56.578:   Video Encoders:
+02:09:56.578: 	- ffmpeg_svt_av1 (SVT-AV1)
+02:09:56.578: 	- ffmpeg_aom_av1 (AOM AV1)
+02:09:56.578: 	- obs_x264 (x264)
+02:09:56.578:   Audio Encoders:
+02:09:56.578: 	- ffmpeg_aac (FFmpeg AAC)
+02:09:56.578: 	- ffmpeg_opus (FFmpeg Opus)
+02:09:56.578: 	- ffmpeg_pcm_s16le (FFmpeg PCM (16-bit))
+02:09:56.578: 	- ffmpeg_pcm_s24le (FFmpeg PCM (24-bit))
+02:09:56.578: 	- ffmpeg_pcm_f32le (FFmpeg PCM (32-bit float))
+02:09:56.578: 	- ffmpeg_alac (FFmpeg ALAC (24-bit))
+02:09:56.578: 	- ffmpeg_flac (FFmpeg FLAC (16-bit))
+02:09:56.578: ==== Startup complete ===============================================
+02:09:56.605: No scene file found, creating default scene
+02:09:56.739: All scene data cleared
+02:09:56.740: ------------------------------------------------
+02:09:56.763: Switched to scene 'シーン'
+02:09:56.763: Created scene collection '無題' (clean, 無題.json)
+02:09:56.763: ------------------------------------------------
