@@ -41,4 +41,4 @@ pub mod vst;
 pub mod wasapi;
 
 #[cfg(windows)]
-pub use engine::{Engine, EngineStats, OutputKind, PreviewFrame};
+pub use engine::{Engine, EngineStats, OutputKind, PreviewFrame, ViewTarget};

@@ -113,6 +113,11 @@ pub struct Shared {
     /// render scene thumbnails (`thumbs`).
     pub multiview: AtomicBool,
     pub thumbs: Mutex<HashMap<String, PreviewFrame>>,
+    /// Open scene/source/preview projectors: (id, what, max width).
+    pub views: Mutex<Vec<(u64, ViewTarget, u32)>>,
+    pub view_frames: Mutex<HashMap<u64, PreviewFrame>>,
+    /// One-shot screenshots: (what, png path).
+    pub screenshots: Mutex<Vec<(ViewTarget, PathBuf)>>,
     /// Per audio source: peak dB per channel.
     pub levels: Mutex<HashMap<String, Vec<f32>>>,
     pub stats: Mutex<EngineStats>,
@@ -156,6 +161,9 @@ impl Engine {
             studio_mode: AtomicBool::new(false),
             multiview: AtomicBool::new(false),
             thumbs: Mutex::new(HashMap::new()),
+            views: Mutex::new(Vec::new()),
+            view_frames: Mutex::new(HashMap::new()),
+            screenshots: Mutex::new(Vec::new()),
             levels: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             encoder: Mutex::new(encoder),
@@ -412,6 +420,22 @@ impl Engine {
             .unwrap_or(false)
     }
 
+    /// OBS' screenshot: saved as "Screenshot <date>.png" in the recording folder.
+    pub fn screenshot(&self, t: ViewTarget) {
+        let dir = rec_dir(&self.shared.profile.lock());
+        let path = dir.join(format!("Screenshot {}.png", local_timestamp()));
+        self.shared.screenshots.lock().push((t, path));
+    }
+
+    /// Open / close a projector view; frames appear in `shared.view_frames`.
+    pub fn set_view(&self, id: u64, t: Option<(ViewTarget, u32)>) {
+        let mut v = self.shared.views.lock();
+        v.retain(|x| x.0 != id);
+        if let Some((t, w)) = t {
+            v.push((id, t, w));
+        }
+    }
+
     /// Start the virtual camera (raw NV12 output → OBS' shared memory queue).
     pub fn start_virtualcam(&self) -> Result<(), String> {
         if self.shared.vcam.lock().is_some() {
@@ -604,6 +628,88 @@ struct Flat {
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
     filters: Vec<VideoFilter>,
+}
+
+/// What a projector / screenshot shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewTarget {
+    Program,
+    /// studio mode preview (program when studio mode is off)
+    Preview,
+    Scene(String),
+    Source(String),
+}
+
+/// Flatten a single source for a source projector / screenshot: fitted to the
+/// canvas (`fit`) or drawn at its own size at the top-left. Returns its size.
+fn flatten_view(
+    c: &mut SceneCollection,
+    t: &ViewTarget,
+    sizes: &HashMap<String, (u32, u32)>,
+    canvas: (u32, u32),
+    fit: bool,
+    out: &mut Vec<Flat>,
+) -> (u32, u32) {
+    let name = match t {
+        ViewTarget::Scene(n) | ViewTarget::Source(n) => n.clone(),
+        ViewTarget::Program => c.current_program_scene.clone(),
+        ViewTarget::Preview => c.current_scene.clone(),
+    };
+    if c.scene(&name).is_some() {
+        flatten(c, &name, Affine2::IDENTITY, 1.0, sizes, canvas, 0, out);
+        return canvas;
+    }
+    let Some(src) = c.source(&name).cloned() else {
+        return (0, 0);
+    };
+    let filters = video_filters(&src);
+    let (w, h) = if src.id.starts_with("color_source") {
+        (
+            src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
+            src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
+        )
+    } else {
+        sizes
+            .get(&name)
+            .map(|&(w, h)| filtered_size(&filters, w, h))
+            .unwrap_or((0, 0))
+    };
+    let (sw, sh) = (w.max(1) as f32, h.max(1) as f32);
+    let s = if fit || w > canvas.0 || h > canvas.1 {
+        (canvas.0 as f32 / sw).min(canvas.1 as f32 / sh)
+    } else {
+        1.0
+    };
+    let transform = if fit {
+        Affine2::IDENTITY.scale(s, s).translate(
+            (canvas.0 as f32 - sw * s) / 2.0,
+            (canvas.1 as f32 - sh * s) / 2.0,
+        )
+    } else {
+        Affine2::IDENTITY.scale(s, s)
+    };
+    let color = src.id.starts_with("color_source").then(|| {
+        (
+            obsr_core::video_filters::rgba_from_obs(
+                src.setting_i64("color").unwrap_or(0xFFFFFFFFu32 as i64) as u32,
+            ),
+            w,
+            h,
+        )
+    });
+    out.push(Flat {
+        settings_key: serde_json::to_string(&src.settings).unwrap_or_default(),
+        source: name,
+        source_id: src.id.clone(),
+        transform,
+        crop: Crop::default(),
+        filter: ScaleFilter::Bilinear,
+        blend: BlendType::Normal,
+        opacity: 1.0,
+        color,
+        filters,
+    });
+    ((sw * s).round() as u32, (sh * s).round() as u32)
 }
 
 /// Raw input sizes after the video filter chain (filters can change size).
@@ -938,6 +1044,10 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let multiview = shared.multiview.load(Ordering::Relaxed);
         let (mut mv_flat, mut mv_all) = (Vec::new(), Vec::new());
+        let view_reqs: Vec<(u64, ViewTarget, u32)> = shared.views.lock().clone();
+        let shot_reqs: Vec<(ViewTarget, PathBuf)> = std::mem::take(&mut *shared.screenshots.lock());
+        let mut view_flats: Vec<(u64, Vec<Flat>, u32)> = Vec::new();
+        let mut shot_flats: Vec<(ViewTarget, PathBuf, Vec<Flat>, (u32, u32))> = Vec::new();
         let mut mv_scene = String::new();
         let mut trans: Option<(TransitionKind, f32)> = None;
         {
@@ -1010,6 +1120,16 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     }
                 }
             }
+            for (id, t, max_w) in &view_reqs {
+                let mut v = Vec::new();
+                flatten_view(&mut c, t, &sizes, canvas, true, &mut v);
+                view_flats.push((*id, v, *max_w));
+            }
+            for (t, path) in shot_reqs {
+                let mut v = Vec::new();
+                let size = flatten_view(&mut c, &t, &sizes, canvas, false, &mut v);
+                shot_flats.push((t, path, v, size));
+            }
             if studio {
                 let ps = c.current_scene.clone();
                 flatten(
@@ -1033,7 +1153,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 .chain(&b)
                 .chain(&studio_flat)
                 .chain(&mv_all)
-                .chain(&mv_flat);
+                .chain(&mv_flat)
+                .chain(view_flats.iter().flat_map(|v| v.1.iter()))
+                .chain(shot_flats.iter().flat_map(|v| v.2.iter()));
             let wanted: HashMap<&str, &Flat> = all
                 .filter(|f| is_input_id(&f.source_id))
                 .map(|f| (f.source.as_str(), f))
@@ -1145,6 +1267,67 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             let mut th = shared.thumbs.lock();
             if !th.is_empty() {
                 th.clear(); // MEMORY
+            }
+        }
+        // ---- projectors (<= 30 fps) and screenshots
+        let view_due = now_ns() - last_preview >= 33_000_000;
+        if !view_flats.is_empty() && view_due {
+            let mut out = shared.view_frames.lock();
+            out.retain(|k, _| view_flats.iter().any(|v| v.0 == *k));
+            drop(out);
+            for (id, flat, max_w) in &view_flats {
+                comp.render_scene(Canvas::View, &draw_list(flat, &frames))?;
+                let (w, h, rgba) = comp.preview(Canvas::View, *max_w)?;
+                let mut out = shared.view_frames.lock();
+                let serial = out.get(id).map(|f| f.serial + 1).unwrap_or(1);
+                out.insert(
+                    *id,
+                    PreviewFrame {
+                        width: w,
+                        height: h,
+                        rgba,
+                        serial,
+                    },
+                );
+            }
+        }
+        for (t, path, flat, (sw, sh)) in &shot_flats {
+            let r = (|| -> Result<(), String> {
+                let canvas = match t {
+                    ViewTarget::Program => Canvas::Program,
+                    ViewTarget::Preview if studio => Canvas::Studio,
+                    ViewTarget::Preview => Canvas::Program,
+                    _ => {
+                        comp.render_scene(Canvas::View, &draw_list(flat, &frames))
+                            .map_err(|e| e.to_string())?;
+                        Canvas::View
+                    }
+                };
+                let full = comp.canvas_size().0;
+                let (w, h, rgba) = comp.preview(canvas, full).map_err(|e| e.to_string())?;
+                let (cw, ch) = ((*sw).clamp(1, w), (*sh).clamp(1, h));
+                let mut img = image::RgbaImage::new(cw, ch);
+                for y in 0..ch {
+                    let row = &rgba[(y * w * 4) as usize..((y * w + cw) * 4) as usize];
+                    for (x, px) in row.chunks_exact(4).enumerate() {
+                        img.put_pixel(x as u32, y, image::Rgba([px[0], px[1], px[2], px[3]]));
+                    }
+                }
+                if let Some(d) = path.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                img.save(path).map_err(|e| e.to_string())
+            })();
+            shared.messages.lock().push(match r {
+                Ok(()) => format!("スクリーンショットを保存しました: {}", path.display()),
+                Err(e) => format!("スクリーンショットを保存できません: {e}"),
+            });
+        }
+        if view_flats.is_empty() && shot_flats.is_empty() {
+            comp.release_view();
+            let mut vf = shared.view_frames.lock();
+            if !vf.is_empty() {
+                vf.clear();
             }
         }
         let live: Vec<ID3D11Texture2D> = raw.values().map(|f| f.0.clone()).collect();

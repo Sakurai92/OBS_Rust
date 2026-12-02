@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod collections;
 mod docks;
 mod projector;
+mod remux;
 mod scripts;
 mod settings;
 mod tools;
@@ -123,6 +124,7 @@ const ADDABLE: &[(&str, &str)] = &[
 /// Fixed hotkey actions (id, label). Scene switches are "scene:<name>".
 const HOTKEY_ACTIONS: &[(&str, &str)] = &[
     ("record", "録画開始/停止"),
+    ("screenshot", "出力をスクリーンショット"),
     ("stream", "配信開始/停止"),
     ("replay", "リプレイバッファ開始/停止"),
     ("replay_save", "リプレイ保存"),
@@ -381,6 +383,9 @@ struct App {
     title: String,
     ws: Option<obsr_core::websocket::WebSocketServer>,
     program_projector: bool,
+    /// scene / source / preview projectors
+    projs: Vec<projector::Proj>,
+    next_proj: u64,
     thumbs: std::collections::HashMap<String, (TextureHandle, u64)>,
     opened_dialogs: std::collections::HashSet<String>,
     tools: tools::Tools,
@@ -388,6 +393,7 @@ struct App {
     scripts: scripts::Scripts,
     wizard: wizard::Wizard,
     undo: undo::Undo,
+    remux: remux::Remux,
     update_result: Arc<std::sync::Mutex<Option<String>>>,
     profile_name: String,
     transform_dialog: bool,
@@ -482,6 +488,8 @@ impl App {
             title: String::new(),
             ws: None,
             program_projector: false,
+            projs: Vec::new(),
+            next_proj: 1,
             thumbs: Default::default(),
             opened_dialogs: Default::default(),
             tools: Default::default(),
@@ -489,6 +497,7 @@ impl App {
             scripts: Default::default(),
             wizard: Default::default(),
             undo: Default::default(),
+            remux: Default::default(),
             update_result: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
@@ -1245,12 +1254,21 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
+                if ui.button(tr("Projector.Open.Preview")).clicked() {
+                    self.open_projector(obsr_win::ViewTarget::Preview);
+                    ui.close();
+                }
                 if ui.button(tr("Projector.Open.Program")).clicked() {
                     self.program_projector = true;
                     ui.close();
                 }
                 if ui.button(tr("Projector.Open.Multiview")).clicked() {
                     self.multiview = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Screenshot.Preview")).clicked() {
+                    self.engine.screenshot(obsr_win::ViewTarget::Preview);
                     ui.close();
                 }
             });
@@ -1466,6 +1484,17 @@ impl App {
             self.with_coll(|c| c.ungroup(&scene, id));
             self.selected_item = None;
             ui.close();
+        }
+        if let Some(n) = self.selected_source_name() {
+            if ui.button(tr("Projector.Open.Source")).clicked() {
+                self.open_projector(obsr_win::ViewTarget::Source(n.clone()));
+                ui.close();
+            }
+            if ui.button(tr("Screenshot.Source")).clicked() {
+                self.engine.screenshot(obsr_win::ViewTarget::Source(n));
+                ui.close();
+            }
+            ui.separator();
         }
         ui.menu_button(tr("Basic.MainMenu.Edit.Order"), |ui| {
             self.order_menu(ui, id)
@@ -2865,6 +2894,7 @@ fn run_action(engine: &Engine, action: &str) {
             let s = engine.shared.collection.lock().current_scene.clone();
             engine.transition_to(&s);
         }
+        "screenshot" => engine.screenshot(obsr_win::ViewTarget::Program),
         "pause" => engine.set_recording_paused(true),
         "unpause" => engine.set_recording_paused(false),
         "studio" => {
@@ -3348,6 +3378,7 @@ impl eframe::App for App {
         self.scripts_tick();
         self.scripts_dialog(&ctx);
         self.wizard_dialog(&ctx);
+        self.remux_dialog(&ctx);
         let upd = self.update_result.lock().unwrap().take();
         if let Some(m) = upd {
             self.msg(m);

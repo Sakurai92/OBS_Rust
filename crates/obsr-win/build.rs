@@ -8,7 +8,9 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(embedded_ffmpeg)");
     println!("cargo:rerun-if-env-changed=OBSR_EMBED_FFMPEG");
-    let Ok(src) = std::env::var("OBSR_EMBED_FFMPEG") else { return };
+    let Ok(src) = std::env::var("OBSR_EMBED_FFMPEG") else {
+        return;
+    };
     if src.is_empty() {
         return;
     }

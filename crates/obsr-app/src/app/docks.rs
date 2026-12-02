@@ -354,7 +354,10 @@ impl App {
             let _ = std::process::Command::new("explorer").arg(dir).spawn();
             ui.close();
         }
-        ui.add_enabled(false, egui::Button::new(tr("Basic.MainMenu.File.Remux")));
+        if ui.button(tr("Basic.MainMenu.File.Remux")).clicked() {
+            self.remux.open = true;
+            ui.close();
+        }
         ui.separator();
         if ui.button(tr("Basic.MainMenu.File.Settings")).clicked() {
             self.open_settings();
@@ -509,6 +512,14 @@ impl App {
         }
         if ui.button(tr("Projector.Open.Program")).clicked() {
             self.program_projector = true;
+            ui.close();
+        }
+        if ui.button(tr("Projector.Open.Preview")).clicked() {
+            self.open_projector(obsr_win::ViewTarget::Preview);
+            ui.close();
+        }
+        if ui.button(tr("Screenshot")).clicked() {
+            self.engine.screenshot(obsr_win::ViewTarget::Program);
             ui.close();
         }
         ui.separator();
@@ -735,6 +746,15 @@ impl App {
                                     actions.push((name.clone(), 5));
                                     ui.close();
                                 }
+                                ui.separator();
+                                if ui.button(tr("Projector.Open.Scene")).clicked() {
+                                    actions.push((name.clone(), 9));
+                                    ui.close();
+                                }
+                                if ui.button(tr("Screenshot.Scene")).clicked() {
+                                    actions.push((name.clone(), 10));
+                                    ui.close();
+                                }
                             });
                         }
                         let rest = ui.available_rect_before_wrap();
@@ -766,6 +786,8 @@ impl App {
                 }
                 5 => self.filters = Some((name, None)),
                 6 => self.new_scene = Some(self.unique_name(&scene_base_name())),
+                9 => self.open_projector(obsr_win::ViewTarget::Scene(name)),
+                10 => self.engine.screenshot(obsr_win::ViewTarget::Scene(name)),
                 _ => {}
             }
         }

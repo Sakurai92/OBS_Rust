@@ -869,7 +869,10 @@ fn embedded_ffmpeg() -> Option<PathBuf> {
             .unwrap_or_else(std::env::temp_dir)
             .join("OBS_Rust");
         let path = base.join(concat!("ffmpeg-", env!("OBSR_FFMPEG_HASH"), ".exe"));
-        if std::fs::metadata(&path).map(|m| m.len() == len).unwrap_or(false) {
+        if std::fs::metadata(&path)
+            .map(|m| m.len() == len)
+            .unwrap_or(false)
+        {
             return Some(path);
         }
         let _ = std::fs::create_dir_all(&base);

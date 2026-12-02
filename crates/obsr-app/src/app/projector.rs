@@ -7,6 +7,13 @@ use crate::locale::{tr, trf};
 use crate::theme::*;
 use eframe::egui::{Align2, FontId, StrokeKind};
 
+pub(super) struct Proj {
+    id: u64,
+    title: String,
+    tex: Option<TextureHandle>,
+    serial: u64,
+}
+
 impl App {
     pub(super) fn projectors(&mut self, ctx: &egui::Context) {
         self.engine
@@ -20,6 +27,112 @@ impl App {
         }
         if self.program_projector {
             self.program_projector_window(ctx);
+        }
+        self.view_projectors(ctx);
+    }
+
+    pub(super) fn open_projector(&mut self, target: obsr_win::ViewTarget) {
+        let id = self.next_proj;
+        self.next_proj += 1;
+        let title = match &target {
+            obsr_win::ViewTarget::Scene(n) => trf("Projector.Title.Scene", &[n]),
+            obsr_win::ViewTarget::Source(n) => trf("Projector.Title.Source", &[n]),
+            obsr_win::ViewTarget::Preview => {
+                format!("{} - {}", tr("Projector.Title"), tr("StudioMode.Preview"))
+            }
+            obsr_win::ViewTarget::Program => {
+                format!("{} - {}", tr("Projector.Title"), tr("StudioMode.Program"))
+            }
+        };
+        self.engine.set_view(id, Some((target, 1280)));
+        self.projs.push(Proj {
+            id,
+            title,
+            tex: None,
+            serial: 0,
+        });
+    }
+
+    /// Scene / source / preview projectors (OBSProjector with a source).
+    fn view_projectors(&mut self, ctx: &egui::Context) {
+        if self.projs.is_empty() {
+            return;
+        }
+        let frames = self.engine.shared.view_frames.lock().clone();
+        let mut close = Vec::new();
+        for p in &mut self.projs {
+            if let Some(f) = frames.get(&p.id) {
+                if f.serial != p.serial
+                    && f.width > 0
+                    && f.rgba.len() == (f.width * f.height * 4) as usize
+                {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [f.width as usize, f.height as usize],
+                        &f.rgba,
+                    );
+                    match &mut p.tex {
+                        Some(t) => t.set(img, TextureOptions::LINEAR),
+                        None => {
+                            p.tex = Some(ctx.load_texture(
+                                format!("proj-{}", p.id),
+                                img,
+                                TextureOptions::LINEAR,
+                            ))
+                        }
+                    }
+                    p.serial = f.serial;
+                }
+            }
+            let tex = p.tex.clone();
+            let mut toggle_full = false;
+            let closed = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of(("obs-projector", p.id)),
+                egui::ViewportBuilder::default()
+                    .with_title(&p.title)
+                    .with_inner_size([960.0, 540.0]),
+                |ui, _| {
+                    let ctx = ui.ctx().clone();
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(Color32::BLACK))
+                        .show(ui, |ui| {
+                            let full = ui.max_rect();
+                            if let Some(t) = &tex {
+                                let sz = t.size_vec2();
+                                let k = (full.width() / sz.x).min(full.height() / sz.y);
+                                ui.painter().image(
+                                    t.id(),
+                                    Rect::from_center_size(full.center(), sz * k),
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            let r = ui.interact(full, ui.scope_id().with("vproj"), Sense::click());
+                            if r.double_clicked() {
+                                toggle_full = true;
+                            }
+                            r.context_menu(|ui| {
+                                if ui.button(trf("Projector.Display", &["1"])).clicked() {
+                                    toggle_full = true;
+                                    ui.close();
+                                }
+                            });
+                        });
+                    if toggle_full {
+                        let f = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!f));
+                    }
+                    ctx.input(|i| {
+                        i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)
+                    })
+                },
+            );
+            if closed {
+                close.push(p.id);
+            }
+        }
+        for id in close {
+            self.engine.set_view(id, None);
+            self.projs.retain(|p| p.id != id);
         }
     }
 

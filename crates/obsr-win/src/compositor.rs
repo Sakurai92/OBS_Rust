@@ -326,6 +326,8 @@ pub enum Canvas {
     TransB,
     /// Scene thumbnails for the multiview (one scene per frame).
     Multiview,
+    /// Scene / source projectors and screenshots (one view at a time).
+    View,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -526,6 +528,7 @@ pub struct Compositor {
         ID3D11RenderTargetView,
     )>,
     previews: HashMap<Canvas, (Target, ID3D11Texture2D)>,
+    view: Option<Target>,
     filters: HashMap<String, FilterTargets>,
     images: HashMap<String, Option<StaticTex>>,
     /// Directory holding luma_wipes/*.png
@@ -645,6 +648,7 @@ impl Compositor {
             readback: None,
             nv12: None,
             previews: HashMap::new(),
+            view: None,
             filters: HashMap::new(),
             images: HashMap::new(),
             data_dir,
@@ -715,6 +719,12 @@ impl Compositor {
                 }
                 self.studio.as_ref().unwrap()
             }
+            Canvas::View => {
+                if self.view.is_none() {
+                    self.view = Some(Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                }
+                self.view.as_ref().unwrap()
+            }
             Canvas::Multiview => {
                 if self.multiview.is_none() {
                     self.multiview =
@@ -744,6 +754,14 @@ impl Compositor {
     pub fn release_studio(&mut self) {
         self.studio = None;
         self.previews.remove(&Canvas::Studio);
+    }
+    /// MEMORY: free the view canvas when no projector/screenshot needs it.
+    pub fn release_view(&mut self) {
+        self.view = None;
+        self.previews.remove(&Canvas::View);
+    }
+    pub fn canvas_size(&self) -> (u32, u32) {
+        self.canvas
     }
     /// MEMORY: free the multiview canvas when no multiview is open.
     pub fn release_multiview(&mut self) {
