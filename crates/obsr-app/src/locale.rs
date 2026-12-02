@@ -37,7 +37,14 @@ fn parse(text: &'static str) -> HashMap<&'static str, String> {
 fn tables() -> &'static (HashMap<&'static str, String>, HashMap<&'static str, String>) {
     static T: OnceLock<(HashMap<&'static str, String>, HashMap<&'static str, String>)> =
         OnceLock::new();
-    T.get_or_init(|| (parse(JA), parse(EN)))
+    T.get_or_init(|| {
+        let mut ja = parse(JA);
+        // frontend-tools plugin strings (自動シーンスイッチャー, 出力タイマー, スクリプト)
+        ja.extend(parse(include_str!(
+            "../assets/locale/frontend-tools.ja-JP.ini"
+        )));
+        (ja, parse(EN))
+    })
 }
 
 /// Translated string for an OBS locale key (Japanese, falling back to English).

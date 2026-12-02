@@ -13,6 +13,7 @@ path = "src/main.rs"
 obsr-core = { path = "../obsr-core" }
 log.workspace = true
 serde_json.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 
 [target.'cfg(windows)'.dependencies]
 obsr-win = { path = "../obsr-win" }

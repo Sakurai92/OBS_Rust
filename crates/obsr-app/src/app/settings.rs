@@ -23,7 +23,7 @@ const PAGES: [(&str, fn() -> egui::ImageSource<'static>); 9] = [
 /// QGroupBox in Yami: base-coloured rounded box with a bold title.
 pub(super) fn group(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(BG_BASE)
+        .fill(BG_BASE())
         .corner_radius(RADIUS)
         .inner_margin(egui::Margin {
             left: 10,
@@ -82,7 +82,7 @@ impl App {
             |ui, _| {
                 let ctx = ui.ctx().clone();
                 egui::Panel::bottom("settings-buttons")
-                    .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(8))
+                    .frame(egui::Frame::new().fill(BG_WINDOW()).inner_margin(8))
                     .show_separator_line(false)
                     .show(ui, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -100,13 +100,13 @@ impl App {
                     .exact_size(170.0)
                     .frame(
                         egui::Frame::new()
-                            .fill(BG_WINDOW)
+                            .fill(BG_WINDOW())
                             .inner_margin(egui::Margin::same(6)),
                     )
                     .show_separator_line(false)
                     .show(ui, |ui| {
                         egui::Frame::new()
-                            .fill(BG_BASE)
+                            .fill(BG_BASE())
                             .corner_radius(RADIUS)
                             .inner_margin(3)
                             .show(ui, |ui| {
@@ -130,7 +130,7 @@ impl App {
                                         egui::Align2::LEFT_CENTER,
                                         tr(key),
                                         egui::FontId::proportional(FONT_BASE),
-                                        TEXT,
+                                        TEXT(),
                                     );
                                     if resp.clicked() {
                                         d.tab = i as u8;
@@ -141,7 +141,7 @@ impl App {
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(BG_WINDOW)
+                            .fill(BG_WINDOW())
                             .inner_margin(egui::Margin::same(6)),
                     )
                     .show(ui, |ui| {
@@ -184,6 +184,9 @@ impl App {
         self.apply_hotkeys(&d.hotkeys);
         self.paths.save_websocket(&d.websocket);
         self.paths.save_general(&d.general);
+        if self.general.theme != d.general.theme {
+            crate::theme::request(&d.general.theme);
+        }
         self.general = d.general.clone();
         self.apply_websocket(&d.websocket);
     }
@@ -311,9 +314,32 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
             });
         }
         1 => {
-            group(ui, tr("Basic.Settings.Appearance"), |ui| {
-                form_row(ui, "テーマ", |ui| {
-                    ui.label("Yami (既定)");
+            let g = &mut d.general;
+            group(ui, tr("Basic.Settings.Appearance.General"), |ui| {
+                form_row(ui, tr("Basic.Settings.Appearance.General.Theme"), |ui| {
+                    egui::ComboBox::from_id_salt("theme")
+                        .width(ui.available_width() - 10.0)
+                        .selected_text("Yami")
+                        .show_ui(ui, |ui| {
+                            let _ = ui.selectable_label(true, "Yami");
+                        });
+                });
+                form_row(ui, tr("Basic.Settings.Appearance.General.Variant"), |ui| {
+                    let cur = crate::theme::THEMES
+                        .iter()
+                        .find(|t| t.0 == g.theme)
+                        .map(|t| t.1)
+                        .unwrap_or("Yami");
+                    egui::ComboBox::from_id_salt("variant")
+                        .width(ui.available_width() - 10.0)
+                        .selected_text(cur)
+                        .show_ui(ui, |ui| {
+                            for (id, name) in crate::theme::THEMES {
+                                if ui.selectable_label(g.theme == id, name).clicked() {
+                                    g.theme = id.to_string();
+                                }
+                            }
+                        });
                 });
             });
         }
@@ -563,7 +589,7 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
             group(ui, tr("Basic.Settings.Hotkeys"), |ui| {
                 ui.label(
                     RichText::new("例: Ctrl+Shift+R、F9、Alt+1（ゲーム中でも使えます）")
-                        .color(TEXT_MUTED),
+                        .color(TEXT_MUTED()),
                 );
                 ui.add_space(4.0);
                 form_row(ui, tr("Basic.Settings.Hotkeys.Filter"), |ui| {
@@ -632,7 +658,7 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                         );
                     },
                 );
-                ui.label(egui::RichText::new("エンコード済みのデータだけを保持するので、メモリ使用量は (ビットレート × 秒数) 程度です").color(TEXT_MUTED));
+                ui.label(egui::RichText::new("エンコード済みのデータだけを保持するので、メモリ使用量は (ビットレート × 秒数) 程度です").color(TEXT_MUTED()));
             });
             group(
                 ui,

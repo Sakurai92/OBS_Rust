@@ -1703,6 +1703,7 @@ dependencies = [
  "obsr-core",
  "obsr-win",
  "raw-window-handle",
+ "regex",
  "rfd",
  "serde_json",
  "windows",

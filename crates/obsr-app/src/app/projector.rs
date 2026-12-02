@@ -83,7 +83,7 @@ impl App {
                                     label: &str,
                                     border: Option<Color32>| {
                             let inner = r.shrink(2.0);
-                            p.rect_filled(inner, 0.0, GREY8);
+                            p.rect_filled(inner, 0.0, GREY8());
                             if let Some(t) = tex {
                                 let sz = t.size_vec2();
                                 let k = (inner.width() / sz.x).min(inner.height() / sz.y);
@@ -113,7 +113,7 @@ impl App {
                                 p.rect_stroke(
                                     inner,
                                     0.0,
-                                    Stroke::new(1.0, GREY4),
+                                    Stroke::new(1.0, GREY4()),
                                     StrokeKind::Inside,
                                 );
                             }

@@ -26,6 +26,7 @@ mod collections;
 mod docks;
 mod projector;
 mod settings;
+mod tools;
 mod transform;
 
 /// Log to %APPDATA%\obs-rust\logs\obs-rust.log (previous run kept as .prev.log)
@@ -378,6 +379,8 @@ struct App {
     program_projector: bool,
     thumbs: std::collections::HashMap<String, (TextureHandle, u64)>,
     opened_dialogs: std::collections::HashSet<String>,
+    tools: tools::Tools,
+    scripts_open: bool,
     profile_name: String,
     transform_dialog: bool,
     prompt: Option<(collections::Prompt, String)>,
@@ -473,6 +476,8 @@ impl App {
             program_projector: false,
             thumbs: Default::default(),
             opened_dialogs: Default::default(),
+            tools: Default::default(),
+            scripts_open: false,
             profile_name: String::new(),
             transform_dialog: false,
             prompt: None,
@@ -485,6 +490,7 @@ impl App {
         };
         app.profile_name = app.paths.profile_name();
         app.general = app.paths.load_general();
+        crate::theme::request(&app.general.theme);
         if app.general.open_stats_on_startup {
             app.stats_window = true;
         }
@@ -886,7 +892,7 @@ impl App {
             Sense::click_and_drag(),
         );
         let painter = ui.painter_at(outer);
-        painter.rect_filled(outer, 0.0, crate::theme::BG_PREVIEW);
+        painter.rect_filled(outer, 0.0, crate::theme::BG_PREVIEW());
         match tex {
             Some(t) => {
                 painter.image(
@@ -1961,7 +1967,7 @@ impl App {
                                         }
                                     });
                             } else {
-                                ui.label(egui::RichText::new("音声は、映像デバイスと同じ名前の録音デバイスから自動で取り込みます").color(crate::theme::TEXT_MUTED));
+                                ui.label(egui::RichText::new("音声は、映像デバイスと同じ名前の録音デバイスから自動で取り込みます").color(crate::theme::TEXT_MUTED()));
                             }
                         }
                         let cur = s
@@ -2095,7 +2101,7 @@ impl App {
                         if ui.button("ウィンドウ一覧を更新").clicked() {
                             self.windows = capture::windows();
                         }
-                        ui.label(egui::RichText::new("選んだウィンドウのアプリ（子プロセスを含む）の音声だけを取り込みます。Windows 10 2004 以降が必要です。").color(crate::theme::TEXT_MUTED));
+                        ui.label(egui::RichText::new("選んだウィンドウのアプリ（子プロセスを含む）の音声だけを取り込みます。Windows 10 2004 以降が必要です。").color(crate::theme::TEXT_MUTED()));
                     }
                     "slideshow" | "slideshow_v2" => slideshow_props(ui, &mut s),
                     id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
@@ -2539,7 +2545,7 @@ fn slideshow_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json
         .unwrap_or_default();
     let mut remove = None;
     egui::Frame::new()
-        .fill(crate::theme::BG_BASE)
+        .fill(crate::theme::BG_BASE())
         .corner_radius(4)
         .inner_margin(4)
         .show(ui, |ui| {
@@ -2891,7 +2897,7 @@ fn dialog(
             egui::Panel::bottom(("dlg-buttons", key))
                 .frame(
                     egui::Frame::new()
-                        .fill(crate::theme::BG_WINDOW)
+                        .fill(crate::theme::BG_WINDOW())
                         .inner_margin(8),
                 )
                 .show_separator_line(false)
@@ -2915,7 +2921,7 @@ fn dialog(
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(crate::theme::BG_WINDOW)
+                    .fill(crate::theme::BG_WINDOW())
                     .inner_margin(10),
             )
             .show(ui, |ui| {
@@ -2955,7 +2961,8 @@ impl eframe::App for App {
         if self.engine.shared.dirty.swap(false, Ordering::Relaxed) {
             self.dirty = true;
         }
-        let plain = egui::Frame::new().fill(BG_WINDOW);
+        crate::theme::poll(ui.ctx());
+        let plain = egui::Frame::new().fill(BG_WINDOW());
         egui::Panel::top("menu")
             .frame(plain.inner_margin(egui::Margin::symmetric(0, 0)))
             .show_separator_line(false)
@@ -2968,7 +2975,7 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     let r = ui.max_rect();
                     ui.painter()
-                        .line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, BORDER));
+                        .line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, BORDER()));
                     self.status_bar(ui)
                 });
         }
@@ -3016,7 +3023,7 @@ impl eframe::App for App {
                     Pos2::new(full.max.x - 16.0, full.max.y - bar_h - zoom_h - 6.0),
                 );
                 let p = ui.painter();
-                p.rect_filled(frame, 0.0, crate::theme::BG_PREVIEW);
+                p.rect_filled(frame, 0.0, crate::theme::BG_PREVIEW());
                 let vbar = Rect::from_min_max(
                     Pos2::new(frame.max.x + 1.0, frame.min.y),
                     Pos2::new(full.max.x, frame.max.y),
@@ -3024,7 +3031,7 @@ impl eframe::App for App {
                 p.rect_stroke(
                     vbar,
                     0.0,
-                    Stroke::new(1.0, crate::theme::BG_BASE),
+                    Stroke::new(1.0, crate::theme::BG_BASE()),
                     egui::StrokeKind::Inside,
                 );
                 p.line_segment(
@@ -3032,7 +3039,7 @@ impl eframe::App for App {
                         Pos2::new(frame.min.x, frame.max.y + 0.5),
                         Pos2::new(frame.max.x, frame.max.y + 0.5),
                     ],
-                    Stroke::new(1.0, crate::theme::BG_BASE),
+                    Stroke::new(1.0, crate::theme::BG_BASE()),
                 );
                 let mut pui =
                     ui.new_child(egui::UiBuilder::new().max_rect(frame).id_salt("preview"));
@@ -3046,7 +3053,7 @@ impl eframe::App for App {
                     let bar =
                         Rect::from_min_max(Pos2::new(full.min.x, full.max.y - bar_h), full.max);
                     ui.painter()
-                        .rect_filled(bar, crate::theme::RADIUS, crate::theme::BG_BASE);
+                        .rect_filled(bar, crate::theme::RADIUS, crate::theme::BG_BASE());
                     let mut bui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(bar.shrink2(EVec2::new(4.0, 6.0)))
@@ -3056,6 +3063,8 @@ impl eframe::App for App {
                     self.context_bar(&mut bui);
                 }
             });
+        self.tools_tick();
+        self.tools_dialogs(&ctx);
         self.dialogs(&ctx);
         self.projectors(&ctx);
         self.transform_window(&ctx);

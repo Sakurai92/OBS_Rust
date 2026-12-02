@@ -30,7 +30,7 @@ pub(super) fn dock(
     body: impl FnOnce(&mut Ui),
     toolbar: Option<&mut dyn FnMut(&mut Ui)>,
 ) {
-    dock_with_bg(ui, rect, title, BG_BASE, body, toolbar)
+    dock_with_bg(ui, rect, title, BG_BASE(), body, toolbar)
 }
 
 pub(super) fn dock_with_bg(
@@ -52,8 +52,8 @@ pub(super) fn dock_with_bg(
             sw: 0,
             se: 0,
         },
-        GREY5,
-        Stroke::new(1.0, GREY4),
+        GREY5(),
+        Stroke::new(1.0, GREY4()),
         StrokeKind::Inside,
     );
     p.text(
@@ -61,7 +61,7 @@ pub(super) fn dock_with_bg(
         Align2::LEFT_CENTER,
         title,
         FontId::new(FONT_SMALL, theme::bold()),
-        TEXT,
+        TEXT(),
     );
     icons::img(icons::popout(), 12.0).paint_at(
         ui,
@@ -79,8 +79,8 @@ pub(super) fn dock_with_bg(
             sw: r,
             se: r,
         },
-        BG_BASE,
-        Stroke::new(1.0, BORDER),
+        BG_BASE(),
+        Stroke::new(1.0, BORDER()),
         StrokeKind::Inside,
     );
     let tb = toolbar.is_some().then(|| {
@@ -90,7 +90,7 @@ pub(super) fn dock_with_bg(
         )
     });
     let content_bottom = tb.map(|t| t.min.y).unwrap_or(body_rect.max.y - 1.0);
-    if bg != BG_BASE {
+    if bg != BG_BASE() {
         // the mixer's scroll area is transparent (window colour) inside a 1px frame
         p.rect_filled(
             Rect::from_min_max(
@@ -102,7 +102,7 @@ pub(super) fn dock_with_bg(
         );
     }
     if let Some(tb) = tb {
-        p.line_segment([tb.left_top(), tb.right_top()], Stroke::new(1.0, BORDER));
+        p.line_segment([tb.left_top(), tb.right_top()], Stroke::new(1.0, BORDER()));
     }
     let content = Rect::from_min_max(
         body_rect.min + EVec2::new(3.0, 2.0),
@@ -140,20 +140,20 @@ pub(super) fn tool_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if !enabled {
-            p.rect_filled(rect.shrink(1.0), RADIUS, GREY7);
+            p.rect_filled(rect.shrink(1.0), RADIUS, GREY7());
         } else if resp.is_pointer_button_down_on() {
             p.rect(
                 rect.shrink(1.0),
                 RADIUS,
-                GREY7,
-                Stroke::new(1.0, GREY1),
+                GREY7(),
+                Stroke::new(1.0, GREY1()),
                 StrokeKind::Inside,
             );
         } else if resp.hovered() {
             p.rect_stroke(
                 rect.shrink(1.0),
                 RADIUS,
-                Stroke::new(1.0, GREY1),
+                Stroke::new(1.0, GREY1()),
                 StrokeKind::Inside,
             );
         }
@@ -174,7 +174,7 @@ pub(super) fn tool_separator(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(EVec2::new(7.0, 20.0), Sense::hover());
     ui.painter().line_segment(
         [rect.center_top(), rect.center_bottom()],
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, BORDER()),
     );
 }
 
@@ -185,9 +185,9 @@ pub(super) fn list_item(ui: &mut Ui, selected: bool, id: egui::Id) -> (Rect, egu
     let rect = Rect::from_min_size(outer.min, EVec2::new(w, ROW_H));
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     let (fill, stroke) = match (selected, resp.hovered()) {
-        (true, true) => (PRIMARY_LIGHT, PRIMARY_LIGHTER),
-        (true, false) => (PRIMARY, PRIMARY_LIGHT),
-        (false, true) => (GREY4, GREY3),
+        (true, true) => (PRIMARY_LIGHT(), PRIMARY_LIGHTER()),
+        (true, false) => (PRIMARY(), PRIMARY_LIGHT()),
+        (false, true) => (GREY4(), GREY3()),
         (false, false) => (Color32::TRANSPARENT, Color32::TRANSPARENT),
     };
     ui.painter().rect(
@@ -215,7 +215,7 @@ fn icon_check(
         ui.painter().rect_stroke(
             rect,
             RADIUS,
-            Stroke::new(1.0, PRIMARY_LIGHTER),
+            Stroke::new(1.0, PRIMARY_LIGHTER()),
             StrokeKind::Inside,
         );
     }
@@ -284,6 +284,8 @@ impl App {
                 self.collection_menu(ui)
             });
             ui.menu_button(tr("Basic.MainMenu.Tools"), |ui| {
+                self.tools_menu(ui);
+                ui.separator();
                 if ui.button("WebSocket サーバー設定").clicked() {
                     self.open_settings();
                     if let Some(s) = &mut self.settings {
@@ -669,7 +671,7 @@ impl App {
                                 *name == current,
                                 ui.scope_id().with(("scene", name)),
                             );
-                            row_text(ui, r, 6.0, name, TEXT);
+                            row_text(ui, r, 6.0, name, TEXT());
                             if studio && *name == program {
                                 // OBS marks the program scene with a red border in studio mode
                                 ui.painter().rect_stroke(
@@ -858,7 +860,7 @@ impl App {
                                     Align2::CENTER_CENTER,
                                     line,
                                     FontId::proportional(FONT_BASE),
-                                    TEXT,
+                                    TEXT(),
                                 );
                             }
                         }
@@ -887,7 +889,7 @@ impl App {
                                 text_rect,
                                 x,
                                 name,
-                                if *visible { TEXT } else { TEXT_MUTED },
+                                if *visible { TEXT() } else { TEXT_MUTED() },
                             );
                             let lock_r = Rect::from_center_size(
                                 Pos2::new(r.max.x - 16.0, r.center().y),
@@ -956,7 +958,7 @@ impl App {
                                         r,
                                         x,
                                         &cname,
-                                        if cvis { TEXT } else { TEXT_MUTED },
+                                        if cvis { TEXT() } else { TEXT_MUTED() },
                                     );
                                     let eye = Rect::from_center_size(
                                         Pos2::new(r.max.x - 40.0, r.center().y),
@@ -1169,7 +1171,7 @@ impl App {
             ui,
             rect,
             tr("Mixer"),
-            BG_WINDOW,
+            BG_WINDOW(),
             |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("mixer")
@@ -1285,13 +1287,13 @@ impl App {
         let x0 = r.min.x;
         let y0 = r.min.y;
         let strip = Rect::from_min_max(r.min, Pos2::new(r.max.x - 1.0, r.max.y));
-        p.rect_filled(strip, 0.0, BG_BASE);
+        p.rect_filled(strip, 0.0, BG_BASE());
         p.line_segment(
             [
                 Pos2::new(r.max.x - 0.5, r.min.y),
                 Pos2::new(r.max.x - 0.5, r.max.y),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, BORDER()),
         );
         // category header
         let head = Rect::from_min_size(Pos2::new(x0 + 1.0, y0 + 1.0), EVec2::new(88.0, 13.0));
@@ -1305,7 +1307,7 @@ impl App {
                 "Basic.AudioMixer.Category.Active"
             }),
             FontId::new(10.0, theme::bold()),
-            TEXT,
+            TEXT(),
         );
         // name + dropdown (VolumeName)
         let name_r = Rect::from_min_size(Pos2::new(x0 + 1.0, y0 + 15.0), EVec2::new(88.0, 20.0));
@@ -1318,8 +1320,8 @@ impl App {
             p.rect(
                 name_r,
                 RADIUS,
-                GREY3,
-                Stroke::new(1.0, GREY1),
+                GREY3(),
+                Stroke::new(1.0, GREY1()),
                 StrokeKind::Inside,
             );
         }
@@ -1332,7 +1334,7 @@ impl App {
             Align2::LEFT_CENTER,
             &s.name,
             FontId::proportional(12.0),
-            if s.muted { TEXT_MUTED } else { TEXT },
+            if s.muted { TEXT_MUTED() } else { TEXT() },
         );
         let a = Pos2::new(name_r.max.x - 9.0, name_r.center().y);
         p.add(egui::Shape::convex_polygon(
@@ -1341,7 +1343,7 @@ impl App {
                 a + EVec2::new(4.0, -2.0),
                 a + EVec2::new(0.0, 2.5),
             ],
-            TEXT,
+            TEXT(),
             Stroke::NONE,
         ));
         if nr.clicked() || nr.secondary_clicked() {
@@ -1358,7 +1360,7 @@ impl App {
                 "-inf dB".into()
             },
             FontId::proportional(10.0),
-            TEXT_MUTED,
+            TEXT_MUTED(),
         );
         // fader + ticks
         let top = y0 + 58.0;
@@ -1369,7 +1371,7 @@ impl App {
             let y = bottom - fader.db_to_def(db) * (bottom - top);
             p.line_segment(
                 [Pos2::new(cx - 6.0, y), Pos2::new(cx + 6.0, y)],
-                Stroke::new(1.0, GREY1),
+                Stroke::new(1.0, GREY1()),
             );
         }
         let groove = Rect::from_min_max(Pos2::new(cx - 2.0, top), Pos2::new(cx + 2.0, bottom));
@@ -1409,7 +1411,7 @@ impl App {
         p.rect_filled(
             Rect::from_min_max(groove.min, Pos2::new(groove.max.x, hy)),
             2.0,
-            BG_WINDOW,
+            BG_WINDOW(),
         );
         p.rect_filled(
             Rect::from_min_max(Pos2::new(groove.min.x, hy), groove.max),
@@ -1496,7 +1498,7 @@ impl App {
             )
             .on_hover_text(tr("Mute"));
         if mresp.hovered() {
-            p.rect_filled(mute_r, RADIUS, GREY3);
+            p.rect_filled(mute_r, RADIUS, GREY3());
         }
         icons::img(
             if s.muted {
@@ -1521,7 +1523,7 @@ impl App {
         if monitoring {
             p.rect_filled(mon_r, RADIUS, hex_color(0x1E8528));
         } else if oresp.hovered() {
-            p.rect_filled(mon_r, RADIUS, GREY3);
+            p.rect_filled(mon_r, RADIUS, GREY3());
         }
         icons::img(
             if monitoring {
@@ -1889,8 +1891,8 @@ impl App {
         let bordered = |ui: &mut Ui, icon: egui::ImageSource<'static>, label: &str| -> bool {
             let b = egui::Button::image_and_text(icons::img(icon, 16.0), label)
                 .min_size(EVec2::new(92.0, 32.0))
-                .fill(BG_BASE)
-                .stroke(Stroke::new(1.0, GREY4));
+                .fill(BG_BASE())
+                .stroke(Stroke::new(1.0, GREY4()));
             ui.add_enabled(enabled, b).clicked()
         };
         if bordered(ui, icons::gear(), tr("Properties")) {
@@ -1923,19 +1925,19 @@ impl App {
         let sep = |ui: &mut Ui| {
             let (r, _) =
                 ui.allocate_exact_size(EVec2::new(1.0, rect.height() - 4.0), Sense::hover());
-            ui.painter().rect_filled(r, 0.0, BG_BASE);
+            ui.painter().rect_filled(r, 0.0, BG_BASE());
         };
         let btn = |ui: &mut Ui, w: f32, text: &str| -> egui::Response {
             let (r, resp) = ui.allocate_exact_size(EVec2::new(w, rect.height()), Sense::click());
             if resp.hovered() {
-                ui.painter().rect_filled(r.shrink(1.0), 2.0, GREY3);
+                ui.painter().rect_filled(r.shrink(1.0), 2.0, GREY3());
             }
             ui.painter().text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 text,
                 FontId::proportional(9.5),
-                TEXT,
+                TEXT(),
             );
             resp
         };
@@ -1951,7 +1953,7 @@ impl App {
                 mr.center() - EVec2::new(4.0, 0.0),
                 mr.center() + EVec2::new(4.0, 0.0),
             ],
-            Stroke::new(1.0, TEXT),
+            Stroke::new(1.0, TEXT()),
         );
         let scale = self.preview_scale;
         if mresp.clicked() {
@@ -1963,7 +1965,7 @@ impl App {
             Align2::CENTER_CENTER,
             format!("{:.0}%", scale * 100.0),
             small.clone(),
-            TEXT_MUTED,
+            TEXT_MUTED(),
         );
         if btn(ui, 24.0, "+").clicked() {
             self.preview_zoom = Some((scale * 1.1).min(10.0));
@@ -1979,7 +1981,7 @@ impl App {
                 .to_string()
         };
         let lw = ui.fonts_mut(|f| {
-            f.layout_no_wrap(label.clone(), small.clone(), TEXT)
+            f.layout_no_wrap(label.clone(), small.clone(), TEXT())
                 .size()
                 .x
         }) + 16.0;
@@ -1989,7 +1991,7 @@ impl App {
             Align2::CENTER_CENTER,
             &label,
             small,
-            TEXT_MUTED,
+            TEXT_MUTED(),
         );
         sep(ui);
         let dr = btn(ui, 26.0, "▼");
@@ -2046,7 +2048,7 @@ impl App {
                 Pos2::new(rest.max.x - 16.0, rect.max.y - 2.0),
             );
             ui.painter()
-                .rect_stroke(track, 0.0, Stroke::new(1.0, BG_BASE), StrokeKind::Inside);
+                .rect_stroke(track, 0.0, Stroke::new(1.0, BG_BASE()), StrokeKind::Inside);
         }
     }
 
@@ -2228,7 +2230,7 @@ impl App {
                     let x = ui.cursor().min.x;
                     ui.painter().line_segment(
                         [Pos2::new(x, r.min.y + 3.0), Pos2::new(x, r.max.y - 3.0)],
-                        Stroke::new(1.0, BORDER),
+                        Stroke::new(1.0, BORDER()),
                     );
                 };
                 seg(ui, &mut |ui| {
@@ -2310,15 +2312,15 @@ fn transition_label(t: Option<&Transition>, name: &str) -> String {
 fn control_button(ui: &mut Ui, label: &str, active: bool, w: f32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(EVec2::new(w, 32.0), Sense::click());
     let (fill, stroke) = if resp.is_pointer_button_down_on() {
-        (GREY7, GREY1)
+        (GREY7(), GREY1())
     } else if active && resp.hovered() {
-        (PRIMARY_LIGHT, PRIMARY_LIGHTER)
+        (PRIMARY_LIGHT(), PRIMARY_LIGHTER())
     } else if active {
-        (PRIMARY, PRIMARY_LIGHT)
+        (PRIMARY(), PRIMARY_LIGHT())
     } else if resp.hovered() {
-        (GREY3, GREY1)
+        (GREY3(), GREY1())
     } else {
-        (GREY4, GREY4)
+        (GREY4(), GREY4())
     };
     ui.painter().rect(
         rect,
@@ -2332,7 +2334,7 @@ fn control_button(ui: &mut Ui, label: &str, active: bool, w: f32) -> bool {
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(FONT_BASE),
-        TEXT,
+        TEXT(),
     );
     resp.clicked()
 }
@@ -2346,13 +2348,13 @@ fn icon_square_button(
     let (rect, resp) = ui.allocate_exact_size(EVec2::new(32.0, 32.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     let (fill, stroke) = if resp.is_pointer_button_down_on() {
-        (GREY7, GREY1)
+        (GREY7(), GREY1())
     } else if active {
-        (PRIMARY, PRIMARY_LIGHT)
+        (PRIMARY(), PRIMARY_LIGHT())
     } else if resp.hovered() {
-        (GREY3, GREY1)
+        (GREY3(), GREY1())
     } else {
-        (GREY4, GREY4)
+        (GREY4(), GREY4())
     };
     ui.painter().rect(
         rect,
@@ -2429,14 +2431,14 @@ pub(super) fn spin_box(
     let dn_r = Rect::from_min_max(Pos2::new(rect.max.x - btn_w, rect.center().y), rect.max);
     let p = ui.painter().clone();
     let border = if resp.hovered() || editing.is_some() {
-        GREY1
+        GREY1()
     } else {
-        GREY4
+        GREY4()
     };
     p.rect(
         rect,
         RADIUS,
-        GREY4,
+        GREY4(),
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
@@ -2471,7 +2473,7 @@ pub(super) fn spin_box(
             Align2::LEFT_CENTER,
             format!("{value}{suffix}"),
             FontId::proportional(FONT_BASE),
-            TEXT,
+            TEXT(),
         );
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
@@ -2504,7 +2506,7 @@ pub(super) fn spin_box(
     for (r, icon) in [(up_r, icons::up()), (dn_r, icons::down())] {
         let hov = ui.rect_contains_pointer(r);
         if hov {
-            p.rect_filled(r.shrink(1.0), 2.0, GREY3);
+            p.rect_filled(r.shrink(1.0), 2.0, GREY3());
         }
         icons::img(icon, 10.0).paint_at(ui, Rect::from_center_size(r.center(), EVec2::splat(10.0)));
     }
