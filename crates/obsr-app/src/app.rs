@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+mod collections;
 mod docks;
 mod projector;
 mod settings;
@@ -347,6 +348,9 @@ struct App {
     opened_dialogs: std::collections::HashSet<String>,
     profile_name: String,
     transform_dialog: bool,
+    prompt: Option<(collections::Prompt, String)>,
+    /// (is profile, name) awaiting "削除の確認".
+    remove_confirm: Option<(bool, String)>,
     general: crate::paths::GeneralSettings,
     /// Pending confirmation (OBS' "配信開始？" etc.): (output, starting).
     confirm: Option<(OutputKind, bool)>,
@@ -439,6 +443,8 @@ impl App {
             opened_dialogs: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
+            prompt: None,
+            remove_confirm: None,
             general: Default::default(),
             confirm: None,
             hidden_from_capture: None,
@@ -641,9 +647,20 @@ impl App {
         {
             match SceneCollection::load(&f) {
                 Ok(c) => {
-                    *self.engine.shared.collection.lock() = c;
-                    self.selected_item = None;
-                    self.save_now();
+                    // imported as its own collection (OBS' Import), then switched to
+                    let name = if c.name.is_empty() {
+                        f.file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        c.name.clone()
+                    };
+                    let stem = self.paths.new_collection_stem(&name);
+                    if let Err(e) = c.save(&self.paths.collection_path(&stem)) {
+                        self.msg(e.to_string());
+                        return;
+                    }
+                    self.switch_collection(&stem, &name);
                     self.msg(format!("読み込みました: {}", f.display()));
                 }
                 Err(e) => self.msg(format!("読み込み失敗: {e}")),
@@ -1590,6 +1607,7 @@ impl App {
                 }
             }
         }
+        self.collection_dialogs(ctx);
         self.props_window(ctx);
         self.filters_window(ctx);
         self.transition_window(ctx);

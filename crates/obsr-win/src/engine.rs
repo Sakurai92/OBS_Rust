@@ -339,6 +339,21 @@ impl Engine {
         Ok(())
     }
 
+    /// After loading another scene collection: show its program scene
+    /// immediately (no transition from a scene that no longer exists).
+    pub fn reset_program(&self) {
+        *self.shared.transition.lock() = None;
+        let mut c = self.shared.collection.lock();
+        if c.scene(&c.current_program_scene).is_none() {
+            c.current_program_scene = c.current_scene.clone();
+        }
+        if c.scene(&c.current_scene).is_none() {
+            let first = c.scene_order.first().cloned().unwrap_or_default();
+            c.current_scene = first.clone();
+            c.current_program_scene = first;
+        }
+    }
+
     /// Media source controls ("play" | "pause" | "stop" | "restart").
     pub fn media_control(&self, source: &str, action: &str) {
         if let Some(p) = crate::media::player(source) {

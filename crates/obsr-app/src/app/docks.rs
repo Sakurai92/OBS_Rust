@@ -279,37 +279,9 @@ impl App {
                     }
                 }
             });
-            ui.menu_button(tr("Basic.MainMenu.Profile"), |ui| {
-                let name = self.paths.profile_name();
-                let _ = ui.radio(true, name);
-                ui.separator();
-                ui.add_enabled(false, egui::Button::new(tr("New")));
-                ui.add_enabled(false, egui::Button::new(tr("Duplicate")));
-                ui.add_enabled(false, egui::Button::new(tr("Rename")));
-                ui.add_enabled(false, egui::Button::new(tr("Remove")));
-            });
+            ui.menu_button(tr("Basic.MainMenu.Profile"), |ui| self.profile_menu(ui));
             ui.menu_button(tr("Basic.MainMenu.SceneCollection"), |ui| {
-                let name = self.engine.shared.collection.lock().name.clone();
-                let _ = ui.radio(true, name);
-                ui.separator();
-                if ui.button(tr("Basic.MainMenu.Import")).clicked() {
-                    ui.close();
-                    self.import_collection();
-                }
-                if ui.button(tr("Basic.MainMenu.Export")).clicked() {
-                    ui.close();
-                    if let Some(f) = rfd::FileDialog::new()
-                        .add_filter("JSON", &["json"])
-                        .set_file_name("scenes.json")
-                        .save_file()
-                    {
-                        let c = self.engine.shared.collection.lock().clone();
-                        match c.save(&f) {
-                            Ok(()) => self.msg(format!("{}", f.display())),
-                            Err(e) => self.msg(e.to_string()),
-                        }
-                    }
-                }
+                self.collection_menu(ui)
             });
             ui.menu_button(tr("Basic.MainMenu.Tools"), |ui| {
                 if ui.button("WebSocket サーバー設定").clicked() {

@@ -176,6 +176,162 @@ impl Paths {
         let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
+    // ---------------------------------------------------------- collections
+
+    fn scenes_dir(&self) -> PathBuf {
+        self.root().join("basic").join("scenes")
+    }
+
+    fn profiles_dir(&self) -> PathBuf {
+        self.root().join("basic").join("profiles")
+    }
+
+    /// (display name, file stem) of every scene collection, sorted by name.
+    pub fn list_collections(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = std::fs::read_dir(self.scenes_dir())
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                            return None;
+                        }
+                        let stem = p.file_stem()?.to_string_lossy().into_owned();
+                        let name = std::fs::read_to_string(&p)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from))
+                            .unwrap_or_else(|| stem.clone());
+                        Some((name, stem))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    pub fn collection_stem(&self) -> String {
+        self.collection_file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Use another collection file (global.ini [Basic] SceneCollectionFile).
+    pub fn set_collection(&mut self, stem: &str, name: &str) {
+        self.collection_file = self.scenes_dir().join(format!("{stem}.json"));
+        let mut g = Ini::load(&self.global_ini).unwrap_or_default();
+        g.set("Basic", "SceneCollectionFile", stem);
+        g.set("Basic", "SceneCollection", name);
+        let _ = std::fs::write(&self.global_ini, g.to_string());
+    }
+
+    /// A free file stem for a new collection / profile (OBS GetUnusedSceneCollectionFile).
+    pub fn unused_stem(dir: &Path, name: &str, ext: &str) -> String {
+        let base: String = name
+            .chars()
+            .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+            .collect();
+        let base = if base.trim().is_empty() {
+            "Untitled".to_string()
+        } else {
+            base
+        };
+        let exists = |s: &str| dir.join(format!("{s}{ext}")).exists();
+        if !exists(&base) {
+            return base;
+        }
+        (2..)
+            .map(|i| format!("{base} {i}"))
+            .find(|s| !exists(s))
+            .unwrap()
+    }
+
+    pub fn new_collection_stem(&self, name: &str) -> String {
+        let _ = std::fs::create_dir_all(self.scenes_dir());
+        Self::unused_stem(&self.scenes_dir(), name, ".json")
+    }
+
+    pub fn collection_path(&self, stem: &str) -> PathBuf {
+        self.scenes_dir().join(format!("{stem}.json"))
+    }
+
+    pub fn remove_collection(&self, stem: &str) {
+        let _ = std::fs::remove_file(self.collection_path(stem));
+    }
+
+    // ---------------------------------------------------------- profiles
+
+    /// (display name, directory name) of every profile.
+    pub fn list_profiles(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = std::fs::read_dir(self.profiles_dir())
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| {
+                        let dir = e.file_name().to_string_lossy().into_owned();
+                        let name = Ini::load(&e.path().join("basic.ini"))
+                            .ok()
+                            .and_then(|i| i.get("General", "Name").map(String::from))
+                            .unwrap_or_else(|| dir.clone());
+                        (name, dir)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    pub fn set_profile(&mut self, dir: &str) {
+        self.profile_dir = self.profiles_dir().join(dir);
+        let mut g = Ini::load(&self.global_ini).unwrap_or_default();
+        g.set("Basic", "ProfileDir", dir);
+        g.set("Basic", "Profile", self.profile_name());
+        let _ = std::fs::write(&self.global_ini, g.to_string());
+    }
+
+    /// Create a profile directory (copying `from` when duplicating) named `name`.
+    pub fn create_profile(&self, name: &str, from: Option<&Path>) -> String {
+        let _ = std::fs::create_dir_all(self.profiles_dir());
+        let dir = Self::unused_stem(&self.profiles_dir(), name, "");
+        let path = self.profiles_dir().join(&dir);
+        let _ = std::fs::create_dir_all(&path);
+        if let Some(src) = from {
+            if let Ok(rd) = std::fs::read_dir(src) {
+                for e in rd.flatten() {
+                    if e.path().is_file() {
+                        let _ = std::fs::copy(e.path(), path.join(e.file_name()));
+                    }
+                }
+            }
+        }
+        let ini_path = path.join("basic.ini");
+        let mut ini = Ini::load(&ini_path).unwrap_or_default();
+        ini.set("General", "Name", name);
+        let _ = std::fs::write(&ini_path, ini.to_string());
+        dir
+    }
+
+    pub fn rename_profile(&self, dir: &str, name: &str) {
+        let ini_path = self.profiles_dir().join(dir).join("basic.ini");
+        let mut ini = Ini::load(&ini_path).unwrap_or_default();
+        ini.set("General", "Name", name);
+        let _ = std::fs::write(&ini_path, ini.to_string());
+    }
+
+    pub fn remove_profile(&self, dir: &str) {
+        let _ = std::fs::remove_dir_all(self.profiles_dir().join(dir));
+    }
+
+    pub fn profile_dir_name(&self) -> String {
+        self.profile_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
     /// obs-websocket server settings, stored in global.ini [OBSWebSocket]
     /// (OBS keeps them in plugin_config/obs-websocket/config.json).
     pub fn load_websocket(&self) -> WebSocketConfig {
