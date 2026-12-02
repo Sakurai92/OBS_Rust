@@ -78,6 +78,8 @@ pub struct Profile {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub replay_buffer_seconds: u32,
+    /// "Enable Replay Buffer" (SimpleOutput/AdvOut RecRB): shows the button.
+    pub replay_buffer_enabled: bool,
     pub stream_server: String,
     pub stream_key: String,
 }
@@ -101,6 +103,7 @@ impl Default for Profile {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             replay_buffer_seconds: 20,
+            replay_buffer_enabled: false,
             stream_server: String::new(),
             stream_key: String::new(),
         }
@@ -178,6 +181,7 @@ impl Profile {
                 .unwrap_or(&p.stream_encoder)
                 .to_string();
             p.replay_buffer_seconds = ini.get_u32("SimpleOutput", "RecRBTime").unwrap_or(20);
+            p.replay_buffer_enabled = ini.get("SimpleOutput", "RecRB") == Some("true");
         } else {
             p.rec_path = ini.get("AdvOut", "RecFilePath").unwrap_or("").to_string();
             p.rec_format = ini
@@ -194,6 +198,7 @@ impl Profile {
                 .unwrap_or("none")
                 .to_string();
             p.replay_buffer_seconds = ini.get_u32("AdvOut", "RecRBTime").unwrap_or(20);
+            p.replay_buffer_enabled = ini.get("AdvOut", "RecRB") == Some("true");
         }
         if let Some(svc) = service {
             p.stream_server = svc
@@ -226,6 +231,15 @@ impl Profile {
         ini.set("SimpleOutput", "ABitrate", self.audio_bitrate_kbps);
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
+        ini.set(
+            "SimpleOutput",
+            "RecRB",
+            if self.replay_buffer_enabled {
+                "true"
+            } else {
+                "false"
+            },
+        );
     }
 }
 

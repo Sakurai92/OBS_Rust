@@ -49,6 +49,8 @@ pub struct EngineStats {
     pub last_error: Option<String>,
     /// Bytes allocated by the core for frames/audio (for the memory display).
     pub core_bytes: usize,
+    /// Streaming output bitrate over the last second.
+    pub stream_kbps: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +112,12 @@ pub struct Shared {
     /// Notifications for the UI (replay saved, errors...).
     pub messages: Mutex<Vec<String>>,
     pub monitoring_device: Mutex<String>,
+    /// Pending media source commands (source, action) for the graphics thread.
+    pub media_commands: Mutex<Vec<(String, String)>>,
+    /// Last finished recording / saved replay.
+    pub last_output_path: Mutex<Option<PathBuf>>,
+    /// Set by remote control (obs-websocket) so the UI saves the collection.
+    pub dirty: AtomicBool,
     stop: AtomicBool,
     video: Mutex<Option<Arc<VideoOutput>>>,
     outputs: Mutex<HashMap<OutputKind, ActiveOutput>>,
@@ -140,6 +148,9 @@ impl Engine {
             encoder: Mutex::new(encoder),
             messages: Mutex::new(Vec::new()),
             monitoring_device: Mutex::new("default".into()),
+            media_commands: Mutex::new(Vec::new()),
+            last_output_path: Mutex::new(None),
+            dirty: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             video: Mutex::new(None),
             outputs: Mutex::new(HashMap::new()),
@@ -283,7 +294,11 @@ impl Engine {
 
     /// Stop an output; returns the recording path if any. Finalizing runs in the background.
     pub fn stop_output(&self, kind: OutputKind) -> Option<PathBuf> {
-        stop_output(&self.shared, kind)
+        let p = stop_output(&self.shared, kind);
+        if p.is_some() {
+            *self.shared.last_output_path.lock() = p.clone();
+        }
+        p
     }
 
     /// Save the replay buffer (like OBS' "Save Replay" hotkey). Runs in the background.
@@ -306,12 +321,33 @@ impl Engine {
                 p.replay_buffer_seconds,
                 &out,
             ) {
-                Ok(()) => format!("リプレイを保存しました: {}", out.display()),
+                Ok(()) => {
+                    *sh.last_output_path.lock() = Some(out.clone());
+                    format!("リプレイを保存しました: {}", out.display())
+                }
                 Err(e) => format!("リプレイの保存に失敗: {e}"),
             };
             sh.messages.lock().push(msg);
         });
         Ok(())
+    }
+
+    /// Media source controls ("play" | "pause" | "stop" | "restart").
+    pub fn media_control(&self, source: &str, action: &str) {
+        self.shared
+            .media_commands
+            .lock()
+            .push((source.to_string(), action.to_string()));
+    }
+
+    /// Bytes written so far by an active output.
+    pub fn output_bytes(&self, kind: OutputKind) -> u64 {
+        self.shared
+            .outputs
+            .lock()
+            .get(&kind)
+            .map(|o| o.out.bytes_written.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// Scene switch with the current transition (port of TransitionToScene).
@@ -653,6 +689,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let mut next = now_ns();
     let mut frame_count = 0u64;
     let mut fps_t0 = now_ns();
+    let mut last_stream_bytes = 0u64;
     let mut last_preview = 0u64;
     let mut preview_serial = 0u64;
 
@@ -906,7 +943,20 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 .as_ref()
                 .map(|m| m.allocated_bytes())
                 .unwrap_or(0);
+            let stream_bytes = shared
+                .outputs
+                .lock()
+                .get(&OutputKind::Streaming)
+                .map(|o| {
+                    o.out
+                        .bytes_written
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .unwrap_or(0);
             let mut st = shared.stats.lock();
+            st.stream_kbps =
+                stream_bytes.saturating_sub(last_stream_bytes) * 8 * 1_000_000 / el.max(1);
+            last_stream_bytes = stream_bytes;
             st.fps = frame_count as f64 * 1e9 / el as f64;
             st.render_ms = render_ms;
             st.skipped_frames = video.skipped_frames();
@@ -1117,6 +1167,25 @@ fn audio_thread(shared: &Arc<Shared>) {
     }
 }
 
+/// User + kernel CPU time of this process in 100 ns units.
+pub fn process_cpu_time_100ns() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut a, mut b, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).is_err() {
+            return 0;
+        }
+    }
+    let f = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    f(k) + f(u)
+}
+
 /// Working set of this process in bytes (what Task Manager shows as memory).
 pub fn process_memory_bytes() -> u64 {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -1236,5 +1305,136 @@ mod tests {
         }
         drop(engine);
         let _ = std::fs::remove_dir_all(rec_dir);
+    }
+}
+
+/// obs-websocket backend over the engine.
+pub struct WebSocketBackend {
+    pub engine: Arc<Engine>,
+    cpu: Mutex<(u64, u64, f64)>,
+}
+
+impl WebSocketBackend {
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self {
+            engine,
+            cpu: Mutex::new((now_ns(), process_cpu_time_100ns(), 0.0)),
+        }
+    }
+}
+
+fn ws_kind(o: obsr_core::websocket::Output) -> Option<OutputKind> {
+    use obsr_core::websocket::Output as O;
+    match o {
+        O::Record => Some(OutputKind::Recording),
+        O::Stream => Some(OutputKind::Streaming),
+        O::ReplayBuffer => Some(OutputKind::ReplayBuffer),
+        O::VirtualCam => None,
+    }
+}
+
+impl obsr_core::websocket::ObsBackend for WebSocketBackend {
+    fn collection(&self) -> &Mutex<SceneCollection> {
+        &self.engine.shared.collection
+    }
+    fn output_active(&self, o: obsr_core::websocket::Output) -> bool {
+        ws_kind(o)
+            .map(|k| self.engine.is_active(k))
+            .unwrap_or(false)
+    }
+    fn output_start(&self, o: obsr_core::websocket::Output) -> Result<(), String> {
+        match ws_kind(o) {
+            Some(k) => self.engine.start_output(k),
+            None => Err("virtual camera is not available".into()),
+        }
+    }
+    fn output_stop(&self, o: obsr_core::websocket::Output) -> Result<(), String> {
+        match ws_kind(o) {
+            Some(k) => {
+                self.engine.stop_output(k);
+                Ok(())
+            }
+            None => Err("virtual camera is not available".into()),
+        }
+    }
+    fn output_duration_ns(&self, o: obsr_core::websocket::Output) -> u64 {
+        let st = self.engine.shared.stats.lock();
+        let since = match ws_kind(o) {
+            Some(OutputKind::Recording) => st.recording_since,
+            Some(OutputKind::Streaming) => st.streaming_since,
+            Some(OutputKind::ReplayBuffer) => st.replay_since,
+            None => None,
+        };
+        since.map(|s| now_ns().saturating_sub(s)).unwrap_or(0)
+    }
+    fn output_bytes(&self, o: obsr_core::websocket::Output) -> u64 {
+        ws_kind(o).map(|k| self.engine.output_bytes(k)).unwrap_or(0)
+    }
+    fn save_replay(&self) -> Result<(), String> {
+        self.engine.save_replay()
+    }
+    fn last_recording(&self) -> Option<String> {
+        self.engine
+            .shared
+            .last_output_path
+            .lock()
+            .as_ref()
+            .map(|p| p.display().to_string())
+    }
+    fn set_program_scene(&self, name: &str) {
+        self.engine.transition_to(name);
+    }
+    fn studio_mode(&self) -> bool {
+        self.engine.shared.studio_mode.load(Ordering::Relaxed)
+    }
+    fn set_studio_mode(&self, on: bool) {
+        let was = self.engine.shared.studio_mode.swap(on, Ordering::Relaxed);
+        if was && !on {
+            let mut c = self.engine.shared.collection.lock();
+            c.current_scene = c.current_program_scene.clone();
+        }
+    }
+    fn video(&self) -> (u32, u32, u32, u32, u32, u32) {
+        let p = self.engine.shared.profile.lock();
+        (
+            p.base_width,
+            p.base_height,
+            p.output_width,
+            p.output_height,
+            p.fps_num,
+            p.fps_den,
+        )
+    }
+    fn stats(&self) -> (f64, f64, f64, f64, u64, u64) {
+        let cpu = {
+            let mut c = self.cpu.lock();
+            let (t, b) = (now_ns(), process_cpu_time_100ns());
+            if t - c.0 > 500_000_000 {
+                let cores = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1) as f64;
+                c.2 = (b - c.1) as f64 * 100.0 / ((t - c.0) as f64 / 100.0) / cores * 100.0 / 100.0;
+                *c = (t, b, c.2);
+            }
+            c.2
+        };
+        let st = self.engine.shared.stats.lock();
+        (
+            st.fps,
+            st.render_ms,
+            cpu,
+            process_memory_bytes() as f64 / 1048576.0,
+            st.skipped_frames,
+            st.total_frames,
+        )
+    }
+    fn profile_name(&self) -> String {
+        String::new()
+    }
+    fn media_action(&self, input: &str, action: &str) {
+        self.engine.media_control(input, action);
+    }
+    fn mark_dirty(&self) {
+        self.engine.shared.dirty.store(true, Ordering::Relaxed);
     }
 }

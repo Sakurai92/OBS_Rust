@@ -1,0 +1,448 @@
+//! Settings dialog laid out like OBSBasicSettings.ui: page list with icons
+//! on the left, group boxes on the right, OK / キャンセル / 適用 at the bottom.
+//! Opens as its own OS window, like OBS.
+
+use super::*;
+use crate::icons;
+use crate::locale::tr;
+use crate::theme::*;
+use eframe::egui::{Align, Layout, RichText, StrokeKind, Ui};
+
+const PAGES: [(&str, fn() -> egui::ImageSource<'static>); 9] = [
+    ("Basic.Settings.General", icons::set_general),
+    ("Basic.Settings.Appearance", icons::set_appearance),
+    ("Basic.Settings.Stream", icons::set_stream),
+    ("Basic.Settings.Output", icons::set_output),
+    ("Basic.Settings.Audio", icons::set_audio),
+    ("Basic.Settings.Video", icons::set_video),
+    ("Basic.Settings.Hotkeys", icons::set_hotkeys),
+    ("Basic.Settings.Accessibility", icons::set_accessibility),
+    ("Basic.Settings.Advanced", icons::set_advanced),
+];
+
+/// QGroupBox in Yami: base-coloured rounded box with a bold title.
+pub(super) fn group(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(BG_BASE)
+        .corner_radius(RADIUS)
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 6,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).font(egui::FontId::new(FONT_BASE, bold())));
+            ui.add_space(6.0);
+            body(ui);
+        });
+    ui.add_space(6.0);
+}
+
+/// Two-column form row (QFormLayout): right-aligned label, field.
+pub(super) fn form_row(ui: &mut Ui, label: &str, field: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        let w = 200.0;
+        ui.allocate_ui_with_layout(
+            EVec2::new(w, 24.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
+        ui.add_space(8.0);
+        field(ui);
+    });
+}
+
+impl App {
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.settings.take() else {
+            return;
+        };
+        let mut result = 0u8; // 1 = OK, 2 = cancel, 3 = apply
+        let out_devices = self.out_devices.clone();
+        let closed = ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("obs-settings"),
+            egui::ViewportBuilder::default()
+                .with_title(tr("Basic.Settings"))
+                .with_inner_size([900.0, 640.0])
+                .with_min_inner_size([700.0, 480.0]),
+            |ui, _| {
+                let ctx = ui.ctx().clone();
+                egui::Panel::bottom("settings-buttons")
+                    .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(8))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for (k, v) in [("Apply", 3u8), ("Cancel", 2), ("OK", 1)] {
+                                if ui
+                                    .add(egui::Button::new(tr(k)).min_size(EVec2::new(90.0, 26.0)))
+                                    .clicked()
+                                {
+                                    result = v;
+                                }
+                            }
+                        });
+                    });
+                egui::Panel::left("settings-pages")
+                    .exact_size(170.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG_WINDOW)
+                            .inner_margin(egui::Margin::same(6)),
+                    )
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .fill(BG_BASE)
+                            .corner_radius(RADIUS)
+                            .inner_margin(3)
+                            .show(ui, |ui| {
+                                ui.set_min_height(ui.available_height());
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                for (i, (key, icon)) in PAGES.iter().enumerate() {
+                                    let (r, resp) = docks::list_item(
+                                        ui,
+                                        d.tab as usize == i,
+                                        ui.scope_id().with(("page", i)),
+                                    );
+                                    icons::img(icon(), 16.0).paint_at(
+                                        ui,
+                                        Rect::from_min_size(
+                                            Pos2::new(r.min.x + 8.0, r.center().y - 8.0),
+                                            EVec2::splat(16.0),
+                                        ),
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(r.min.x + 32.0, r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        tr(key),
+                                        egui::FontId::proportional(FONT_BASE),
+                                        TEXT,
+                                    );
+                                    if resp.clicked() {
+                                        d.tab = i as u8;
+                                    }
+                                }
+                            });
+                    });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG_WINDOW)
+                            .inner_margin(egui::Margin::same(6)),
+                    )
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| {
+                                settings_page(ui, &mut d, &out_devices);
+                            });
+                    });
+                ctx.input(|i| i.viewport().close_requested())
+            },
+        );
+        if result == 1 || result == 3 {
+            self.apply_settings(&d);
+        }
+        if result == 1 || result == 2 || closed {
+            return;
+        }
+        self.settings = Some(d);
+    }
+
+    fn apply_settings(&mut self, d: &SettingsDraft) {
+        let cur = self.engine.shared.profile.lock().clone();
+        let mut live = d.profile.clone();
+        // video changes need a restart (same as OBS while outputs are active)
+        live.base_width = cur.base_width;
+        live.base_height = cur.base_height;
+        live.output_width = cur.output_width;
+        live.output_height = cur.output_height;
+        live.fps_num = cur.fps_num;
+        live.fps_den = cur.fps_den;
+        *self.engine.shared.profile.lock() = live;
+        *self.engine.shared.encoder.lock() = d.encoder;
+        *self.engine.shared.monitoring_device.lock() = d.monitoring.clone();
+        if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
+            self.msg(format!("設定を保存できません: {e}"));
+        }
+        self.paths.save_hotkeys(&d.hotkeys);
+        self.apply_hotkeys(&d.hotkeys);
+        self.paths.save_websocket(&d.websocket);
+        self.apply_websocket(&d.websocket);
+    }
+}
+
+fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::AudioDevice]) {
+    let p = &mut d.profile;
+    match d.tab {
+        0 => {
+            group(ui, tr("Basic.Settings.General"), |ui| {
+                form_row(ui, tr("Basic.Settings.General.Language"), |ui| {
+                    ui.label("日本語 - Japanese");
+                });
+            });
+            group(ui, tr("Basic.Settings.Output"), |ui| {
+                ui.label("OBS_Rust は OBS Studio の設定ファイル（basic.ini / シーンコレクション）と互換です。");
+            });
+        }
+        1 => {
+            group(ui, tr("Basic.Settings.Appearance"), |ui| {
+                form_row(ui, "テーマ", |ui| {
+                    ui.label("Yami (既定)");
+                });
+            });
+        }
+        2 => {
+            group(ui, tr("Basic.Settings.Stream.Destination"), |ui| {
+                form_row(ui, tr("Basic.AutoConfig.StreamPage.Service"), |ui| {
+                    ui.label(tr("Basic.Settings.Stream.ServiceCustomServer"));
+                });
+                form_row(ui, tr("Basic.AutoConfig.StreamPage.Server"), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut p.stream_server)
+                            .hint_text("rtmp://live.twitch.tv/app")
+                            .desired_width(ui.available_width() - 10.0),
+                    );
+                });
+                form_row(ui, tr("Basic.AutoConfig.StreamPage.StreamKey"), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut p.stream_key)
+                            .password(true)
+                            .desired_width(ui.available_width() - 10.0),
+                    );
+                });
+            });
+        }
+        3 => {
+            group(ui, tr("Basic.Settings.Output.Adv.Streaming"), |ui| {
+                form_row(ui, tr("Basic.Settings.Output.VideoBitrate"), |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut p.video_bitrate_kbps)
+                            .range(200..=100000)
+                            .suffix(" Kbps")
+                            .speed(50),
+                    );
+                });
+                form_row(ui, tr("Basic.Settings.Output.Encoder.Video"), |ui| {
+                    egui::ComboBox::from_id_salt("enc")
+                        .width(320.0)
+                        .selected_text(d.encoder.label())
+                        .show_ui(ui, |ui| {
+                            for e in VideoEncoder::ALL {
+                                ui.selectable_value(&mut d.encoder, e, e.label());
+                            }
+                        });
+                });
+                form_row(ui, tr("Basic.Settings.Output.AudioBitrate"), |ui| {
+                    egui::ComboBox::from_id_salt("ab")
+                        .width(120.0)
+                        .selected_text(format!("{}", p.audio_bitrate_kbps))
+                        .show_ui(ui, |ui| {
+                            for b in [64u32, 96, 128, 160, 192, 256, 320] {
+                                ui.selectable_value(&mut p.audio_bitrate_kbps, b, b.to_string());
+                            }
+                        });
+                });
+            });
+            group(ui, tr("Basic.Settings.Output.Adv.Recording"), |ui| {
+                form_row(ui, tr("Basic.Settings.Output.Simple.SavePath"), |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut p.rec_path).desired_width(320.0));
+                    if ui.button(tr("Browse")).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                            p.rec_path = f.display().to_string();
+                        }
+                    }
+                });
+                form_row(
+                    ui,
+                    tr("Basic.Settings.Output.Simple.RecordingQuality"),
+                    |ui| {
+                        ui.label(tr("Basic.Settings.Output.Simple.RecordingQuality.Stream"));
+                    },
+                );
+                form_row(ui, tr("Basic.Settings.Output.Format"), |ui| {
+                    let label = |f: &str| match f {
+                        "mkv" => "Matroska Video (.mkv)",
+                        "hybrid_mp4" => "Hybrid MP4 (.mp4)",
+                        "mp4" => "MPEG-4 (.mp4)",
+                        "mov" => "QuickTime (.mov)",
+                        "flv" => "Flash Video (.flv)",
+                        "ts" => "MPEG-TS (.ts)",
+                        _ => "?",
+                    };
+                    egui::ComboBox::from_id_salt("fmt")
+                        .width(220.0)
+                        .selected_text(label(&p.rec_format))
+                        .show_ui(ui, |ui| {
+                            for f in ["mkv", "hybrid_mp4", "mp4", "mov", "flv", "ts"] {
+                                ui.selectable_value(&mut p.rec_format, f.to_string(), label(f));
+                            }
+                        });
+                });
+            });
+            group(ui, "リプレイバッファ", |ui| {
+                ui.checkbox(
+                    &mut p.replay_buffer_enabled,
+                    tr("Basic.Settings.Output.UseReplayBuffer"),
+                );
+                if p.replay_buffer_enabled {
+                    form_row(
+                        ui,
+                        tr("Basic.Settings.Output.ReplayBuffer.SecondsMax"),
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut p.replay_buffer_seconds)
+                                    .range(5..=21600)
+                                    .suffix(" s"),
+                            );
+                        },
+                    );
+                }
+            });
+        }
+        4 => {
+            group(ui, tr("Basic.Settings.General"), |ui| {
+                form_row(ui, tr("Basic.Settings.Audio.SampleRate"), |ui| {
+                    ui.label(format!("{} kHz", p.sample_rate as f32 / 1000.0));
+                });
+                form_row(ui, tr("Basic.Settings.Audio.Channels"), |ui| {
+                    ui.label(if p.channels == 1 {
+                        "モノラル"
+                    } else {
+                        "ステレオ"
+                    });
+                });
+            });
+        }
+        5 => {
+            group(ui, tr("Basic.Settings.Video"), |ui| {
+                let res = |ui: &mut Ui, w: &mut u32, h: &mut u32| {
+                    ui.add(egui::DragValue::new(w).range(16..=8192));
+                    ui.label("x");
+                    ui.add(egui::DragValue::new(h).range(16..=8192));
+                };
+                form_row(ui, tr("Basic.Settings.Video.BaseResolution"), |ui| {
+                    res(ui, &mut p.base_width, &mut p.base_height)
+                });
+                form_row(ui, tr("Basic.Settings.Video.ScaledResolution"), |ui| {
+                    res(ui, &mut p.output_width, &mut p.output_height)
+                });
+                form_row(ui, tr("Basic.Settings.Video.FPSCommon"), |ui| {
+                    let now = format!("{:.2}", p.fps_num as f64 / p.fps_den.max(1) as f64);
+                    egui::ComboBox::from_id_salt("fps")
+                        .width(120.0)
+                        .selected_text(now)
+                        .show_ui(ui, |ui| {
+                            for (n, dd, l) in [
+                                (10, 1, "10"),
+                                (20, 1, "20"),
+                                (24000, 1001, "23.976"),
+                                (24, 1, "24"),
+                                (25, 1, "25"),
+                                (30000, 1001, "29.97"),
+                                (30, 1, "30"),
+                                (48, 1, "48"),
+                                (50, 1, "50"),
+                                (60000, 1001, "59.94"),
+                                (60, 1, "60"),
+                            ] {
+                                if ui
+                                    .selectable_label(p.fps_num == n && p.fps_den == dd, l)
+                                    .clicked()
+                                {
+                                    p.fps_num = n;
+                                    p.fps_den = dd;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr("Basic.Settings.ProgramRestart")).color(YELLOW2));
+            });
+        }
+        6 => {
+            group(ui, tr("Basic.Settings.Hotkeys"), |ui| {
+                ui.label(
+                    RichText::new("例: Ctrl+Shift+R、F9、Alt+1（ゲーム中でも使えます）")
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                for (action, combo) in d.hotkeys.iter_mut() {
+                    let label = HOTKEY_ACTIONS
+                        .iter()
+                        .find(|(a, _)| a == action)
+                        .map(|(_, l)| l.to_string())
+                        .unwrap_or_else(|| {
+                            format!("シーン「{}」に切替", action.trim_start_matches("scene:"))
+                        });
+                    form_row(ui, &label, |ui| {
+                        ui.add(egui::TextEdit::singleline(combo).desired_width(220.0));
+                    });
+                }
+            });
+        }
+        7 => {
+            group(ui, tr("Basic.Settings.Accessibility"), |ui| {
+                ui.label("色の設定は Yami テーマの既定値を使用しています。");
+            });
+        }
+        _ => {
+            group(ui, tr("Basic.Settings.Audio"), |ui| {
+                form_row(
+                    ui,
+                    tr("Basic.Settings.Advanced.Audio.MonitoringDevice"),
+                    |ui| {
+                        let cur = if d.monitoring == "default" {
+                            tr("Basic.Settings.Advanced.Audio.MonitoringDevice.Default").to_string()
+                        } else {
+                            out_devices
+                                .iter()
+                                .find(|x| x.id == d.monitoring)
+                                .map(|x| x.name.clone())
+                                .unwrap_or(d.monitoring.clone())
+                        };
+                        egui::ComboBox::from_id_salt("mon")
+                            .selected_text(cur)
+                            .width(320.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut d.monitoring,
+                                    "default".to_string(),
+                                    tr("Basic.Settings.Advanced.Audio.MonitoringDevice.Default"),
+                                );
+                                for x in out_devices {
+                                    ui.selectable_value(&mut d.monitoring, x.id.clone(), &x.name);
+                                }
+                            });
+                    },
+                );
+            });
+            group(
+                ui,
+                "WebSocket サーバー (obs-websocket 5.x 互換)",
+                |ui| {
+                    let w = &mut d.websocket;
+                    ui.checkbox(&mut w.enabled, "WebSocket サーバーを有効にする");
+                    form_row(ui, "サーバーポート", |ui| {
+                        ui.add(egui::DragValue::new(&mut w.port).range(1024..=65535));
+                    });
+                    ui.checkbox(&mut w.auth, "認証を有効にする");
+                    if w.auth {
+                        form_row(ui, "サーバーパスワード", |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut w.password)
+                                    .password(true)
+                                    .desired_width(220.0),
+                            );
+                        });
+                    }
+                },
+            );
+        }
+    }
+    let _ = StrokeKind::Inside;
+}

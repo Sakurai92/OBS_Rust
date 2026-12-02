@@ -429,6 +429,31 @@ impl SceneCollection {
         }
     }
 
+    /// OBS "Duplicate scene": same items (references to the same sources).
+    pub fn duplicate_scene(&mut self, from: &str, to: &str) {
+        let Some(mut sc) = self.scene(from).cloned() else {
+            return;
+        };
+        if self.source(to).is_some() {
+            return;
+        }
+        sc.name = to.to_string();
+        let mut src = self
+            .source(from)
+            .cloned()
+            .unwrap_or_else(|| Source::new("scene", to));
+        src.name = to.to_string();
+        self.sources.push(src);
+        self.scenes.push(sc);
+        let pos = self
+            .scene_order
+            .iter()
+            .position(|s| s == from)
+            .map(|i| i + 1)
+            .unwrap_or(self.scene_order.len());
+        self.scene_order.insert(pos, to.to_string());
+    }
+
     pub fn remove_scene(&mut self, name: &str) {
         self.scenes.retain(|s| s.name != name);
         self.sources.retain(|s| s.name != name);

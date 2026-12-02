@@ -7,9 +7,14 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod icons;
+mod locale;
+#[cfg(windows)]
 mod paths;
 #[cfg(windows)]
 mod props;
+#[cfg(windows)]
+mod theme;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {

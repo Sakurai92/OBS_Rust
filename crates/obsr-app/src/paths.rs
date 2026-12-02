@@ -36,6 +36,25 @@ fn obs_current(root: &Path) -> (Option<String>, Option<String>) {
 }
 
 impl Paths {
+    /// %APPDATA%\\obs-rust
+    pub fn root(&self) -> PathBuf {
+        self.global_ini
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    pub fn profile_dir(&self) -> PathBuf {
+        self.profile_dir.clone()
+    }
+
+    pub fn profile_name(&self) -> String {
+        self.profile_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
     pub fn load_or_init() -> (Paths, SceneCollection, Profile, Option<String>) {
         let root = appdata().join("obs-rust");
         let gpath = root.join("global.ini");
@@ -151,12 +170,63 @@ impl Paths {
         let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
+    /// obs-websocket server settings, stored in global.ini [OBSWebSocket]
+    /// (OBS keeps them in plugin_config/obs-websocket/config.json).
+    pub fn load_websocket(&self) -> WebSocketConfig {
+        let ini = Ini::load(&self.global_ini).unwrap_or_default();
+        let mut c = WebSocketConfig::default();
+        if let Some(v) = ini.get("OBSWebSocket", "ServerEnabled") {
+            c.enabled = v == "true";
+        }
+        if let Some(v) = ini
+            .get("OBSWebSocket", "ServerPort")
+            .and_then(|v| v.parse().ok())
+        {
+            c.port = v;
+        }
+        if let Some(v) = ini.get("OBSWebSocket", "AuthRequired") {
+            c.auth = v == "true";
+        }
+        if let Some(v) = ini.get("OBSWebSocket", "ServerPassword") {
+            c.password = v.to_string();
+        }
+        c
+    }
+
+    pub fn save_websocket(&self, c: &WebSocketConfig) {
+        let mut ini = Ini::load(&self.global_ini).unwrap_or_default();
+        ini.set("OBSWebSocket", "ServerEnabled", c.enabled);
+        ini.set("OBSWebSocket", "ServerPort", c.port);
+        ini.set("OBSWebSocket", "AuthRequired", c.auth);
+        ini.set("OBSWebSocket", "ServerPassword", &c.password);
+        let _ = std::fs::write(&self.global_ini, ini.to_string());
+    }
+
     pub fn save_collection(&self, c: &SceneCollection) {
         if let Some(d) = self.collection_file.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         if let Err(e) = c.save(&self.collection_file) {
             log::error!("save collection: {e}");
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebSocketConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub auth: bool,
+    pub password: String,
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 4455,
+            auth: true,
+            password: String::new(),
         }
     }
 }

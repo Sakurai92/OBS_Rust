@@ -15,6 +15,7 @@ pub mod scene;
 pub mod source;
 pub mod video_filters;
 pub mod video_io;
+pub mod websocket;
 
 pub use audio::{AudioMixer, SourceAudio};
 pub use collection::SceneCollection;

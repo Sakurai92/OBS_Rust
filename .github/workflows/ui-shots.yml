@@ -9,6 +9,9 @@ on:
   push:
     branches: [dev]
 
+permissions:
+  contents: write
+
 jobs:
   shots:
     runs-on: windows-latest
@@ -43,6 +46,26 @@ jobs:
           $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
           '@ | Set-Content shot.ps1
+          # bigger desktop (the runner starts at 1024x768)
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public class Disp {
+            [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+            public struct DEVMODE { [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public int dmFields;
+              public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName;
+              public short dmLogPixels; public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency,
+              dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight; }
+            [DllImport("user32.dll")] public static extern int EnumDisplaySettings(string d, int m, ref DEVMODE dm);
+            [DllImport("user32.dll")] public static extern int ChangeDisplaySettings(ref DEVMODE dm, int f);
+            public static int Set(int w, int h) { DEVMODE dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(dm);
+              EnumDisplaySettings(null, -1, ref dm); dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmFields = 0x180000;
+              return ChangeDisplaySettings(ref dm, 0); }
+          }
+          "@
+          "set 1600x900: " + [Disp]::Set(1600, 900)
           Add-Type -AssemblyName System.Windows.Forms
           "screen: " + [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
       - name: Reference OBS screenshot
@@ -70,8 +93,19 @@ jobs:
           ./shot.ps1 "$PWD/shots/obs-rust.png"
           Get-Process obs-rust -ErrorAction SilentlyContinue | Stop-Process -Force
           Copy-Item "$env:APPDATA/obs-rust/logs/obs-rust.log" shots/ -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@v4
+      - name: Publish screenshots to the ui-shots branch
         if: always()
-        with:
-          name: ui-shots
-          path: shots
+        shell: pwsh
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          $tmp = "$env:RUNNER_TEMP/shots-branch"
+          git clone --depth 1 --branch ui-shots "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" $tmp 2>$null
+          if (-not (Test-Path $tmp)) {
+            git init $tmp; git -C $tmp checkout -b ui-shots
+            git -C $tmp remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          }
+          Copy-Item shots/* $tmp -Force
+          git -C $tmp add -A
+          git -C $tmp -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "screenshots ${{ github.sha }}"
+          git -C $tmp push origin ui-shots
