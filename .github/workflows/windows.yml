@@ -1,9 +1,16 @@
 name: windows
 
+# Free tier friendly: one run per push (no duplicate pull_request run),
+# docs-only changes skipped, superseded runs cancelled.
 on:
   push:
-  pull_request:
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:

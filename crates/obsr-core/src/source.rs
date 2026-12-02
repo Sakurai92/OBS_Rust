@@ -37,7 +37,7 @@ pub fn source_caps(id: &str) -> (SourceKind, u32) {
         | "wasapi_output_capture"
         | "wasapi_process_output_capture"
         | "asio_input_capture" => (SourceKind::Input, AUDIO),
-        "dshow_input" | "ffmpeg_source" | "vlc_source" | "browser_source" => {
+        "dshow_input" | "ffmpeg_source" | "vlc_source" | "browser_source" | "decklink-input" => {
             (SourceKind::Input, VIDEO | AUDIO | ASYNC)
         }
         "fade_transition"

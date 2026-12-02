@@ -85,7 +85,7 @@ pub fn for_source(id: &str) -> ImageSource<'static> {
         "image_source" => src_image(),
         "color_source" | "color_source_v2" | "color_source_v3" => src_brush(),
         "slideshow" | "slideshow_v2" => src_slideshow(),
-        "dshow_input" | "av_capture_input" => src_camera(),
+        "dshow_input" | "av_capture_input" | "decklink-input" => src_camera(),
         "wasapi_input_capture" | "asio_input_capture" => src_mic(),
         "wasapi_output_capture" => src_speaker(),
         "wasapi_process_output_capture" => src_app_audio(),

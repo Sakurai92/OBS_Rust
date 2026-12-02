@@ -1206,6 +1206,9 @@ fn create_input(
         "browser_source" => Some(Box::new(crate::browser::BrowserSource::new(
             dev, name, settings,
         ))),
+        "decklink-input" => Some(Box::new(crate::decklink::DeckLinkSource::new(
+            dev, name, settings,
+        ))),
         id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2_source") => {
             Some(Box::new(TextSource::new(dev, settings)))
         }
@@ -1224,6 +1227,7 @@ fn is_input_id(id: &str) -> bool {
             | "game_capture"
             | "image_source"
             | "browser_source"
+            | "decklink-input"
             | "dshow_input"
             | "ffmpeg_source"
             | "slideshow"
@@ -2144,6 +2148,32 @@ fn audio_thread(shared: &Arc<Shared>) {
                 let mut resampler: Option<Resampler> = None;
                 let mut buf = Vec::new();
                 player.set_audio_sink(Box::new(move |ts, src_rate, planes| {
+                    let r = resampler
+                        .get_or_insert_with(|| Resampler::new(src_rate, rate, planes.len()));
+                    r.process(planes, &mut buf);
+                    let refs: Vec<&[f32]> = buf.iter().map(|p| p.as_slice()).collect();
+                    if let Some(m) = sh.mixer.lock().as_mut() {
+                        if let Some(src) = m.source_mut(&name) {
+                            src.push(rate, ts, &refs);
+                        }
+                    }
+                }));
+            }
+            // DeckLink audio: same path (the card delivers it with its frames)
+            for s in wanted.iter().filter(|s| s.id == "decklink-input") {
+                let Some(dl) = crate::decklink::input(&s.name) else {
+                    continue;
+                };
+                let g = dl.audio_generation.load(Ordering::SeqCst) + (1 << 40);
+                if media_sinks.get(&s.name) == Some(&g) {
+                    continue;
+                }
+                media_sinks.insert(s.name.clone(), g);
+                let sh = shared.clone();
+                let name = s.name.clone();
+                let mut resampler: Option<Resampler> = None;
+                let mut buf = Vec::new();
+                dl.set_audio_sink(Box::new(move |ts, src_rate, planes| {
                     let r = resampler
                         .get_or_insert_with(|| Resampler::new(src_rate, rate, planes.len()));
                     r.process(planes, &mut buf);

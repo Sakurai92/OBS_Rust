@@ -4,10 +4,9 @@ name: ui-shots
 # can be compared side by side. Runs on a GPU-less runner: OBS renders with
 # D3D11 WARP, OBS_Rust's egui window with Mesa llvmpipe (OpenGL).
 
+# manual only (Actions free tier)
 on:
   workflow_dispatch:
-  push:
-    branches: [dev]
 
 permissions:
   contents: write

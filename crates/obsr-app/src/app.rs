@@ -102,6 +102,7 @@ pub fn run() -> eframe::Result {
 /// Source types offered in the "+" menu (OBS id, label as in OBS' ja-JP locale).
 /// Same order as OBS' menu on a Japanese system.
 const ADDABLE: &[(&str, &str)] = &[
+    ("decklink-input", "Blackmagic デバイス"),
     (
         "wasapi_process_output_capture",
         "アプリケーション音声キャプチャ (ベータ)",
@@ -2498,6 +2499,35 @@ impl App {
                     }
                     "ffmpeg_source" => media_props(ui, &mut s),
                     "browser_source" => browser_props(ui, &mut s),
+                    "decklink-input" => {
+                        let devs = obsr_win::decklink::devices();
+                        let cur = s
+                            .get("device_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        egui::ComboBox::from_label("デバイス")
+                            .width(300.0)
+                            .selected_text(if cur.is_empty() { "（未選択）".to_string() } else { cur.clone() })
+                            .show_ui(ui, |ui| {
+                                if devs.is_empty() {
+                                    ui.label("DeckLink デバイスが見つかりません（Desktop Video ドライバが必要です）");
+                                }
+                                for d in &devs {
+                                    if ui.selectable_label(&cur == d, d).clicked() {
+                                        s.insert("device_name".into(), d.clone().into());
+                                        s.insert("device_hash".into(), d.clone().into());
+                                        s.insert("mode_id".into(), (-1i64).into());
+                                    }
+                                }
+                            });
+                        ui.label(
+                            egui::RichText::new(
+                                "解像度とフレームレートは入力信号から自動検出します",
+                            )
+                            .color(crate::theme::TEXT_MUTED()),
+                        );
+                    }
                     "asio_input_capture" => {
                         let drivers = obsr_win::asio::drivers();
                         let cur = s

@@ -26,6 +26,8 @@ pub mod compositor;
 #[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
+pub mod decklink;
+#[cfg(windows)]
 pub mod engine;
 #[cfg(windows)]
 pub mod game_capture;
