@@ -69,6 +69,8 @@ struct ActiveOutput {
     /// Texture path: NVENC codec used by the graphics thread.
     nvenc: Option<crate::nvenc::Codec>,
     path: Option<PathBuf>,
+    /// encoder / track settings this output was started with
+    plan: obsr_core::profile::OutputPlan,
 }
 
 /// NVENC codec for the selected encoder, if the texture path can be used.
@@ -220,12 +222,66 @@ impl Engine {
             .clone()
             .ok_or("映像がまだ初期化されていません")?;
         let p = self.shared.profile.lock().clone();
+        let plan = match kind {
+            OutputKind::Streaming => p.stream_plan(),
+            OutputKind::Recording => p.rec_plan(),
+            OutputKind::ReplayBuffer => {
+                let mut pl = p.rec_plan();
+                if pl.custom.is_some() || pl.lossless {
+                    pl = p.stream_plan();
+                }
+                pl
+            }
+        };
         let (target, path) = match kind {
+            OutputKind::Recording if plan.custom.is_some() => {
+                let c = plan.custom.as_ref().unwrap();
+                if c.to_file {
+                    let dir = if c.path.is_empty() {
+                        rec_dir(&p)
+                    } else {
+                        PathBuf::from(&c.path)
+                    };
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
+                    let base =
+                        obsr_core::profile::format_filename(&p.filename_format, local_time(), &p);
+                    let ext = if c.extension.is_empty() {
+                        "mp4"
+                    } else {
+                        &c.extension
+                    };
+                    let path = dir.join(format!("{base}.{ext}"));
+                    (
+                        Target::Custom {
+                            dest: path.display().to_string(),
+                            format: c.format.clone(),
+                        },
+                        Some(path),
+                    )
+                } else {
+                    if c.url.is_empty() {
+                        return Err("カスタム出力の URL が設定されていません".into());
+                    }
+                    (
+                        Target::Custom {
+                            dest: c.url.clone(),
+                            format: c.format.clone(),
+                        },
+                        None,
+                    )
+                }
+            }
             OutputKind::Recording => {
                 let dir = rec_dir(&p);
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
-                let ext = OutputConfig::file_extension(&p.rec_format);
+                let fmt = if plan.lossless {
+                    "avi"
+                } else {
+                    p.rec_format.as_str()
+                };
+                let ext = OutputConfig::file_extension(fmt);
                 let base =
                     obsr_core::profile::format_filename(&p.filename_format, local_time(), &p);
                 let mut path = dir.join(format!("{base}.{ext}"));
@@ -238,7 +294,7 @@ impl Engine {
                 (
                     Target::File {
                         path: path.clone(),
-                        format: p.rec_format.clone(),
+                        format: fmt.to_string(),
                     },
                     Some(path),
                 )
@@ -257,11 +313,17 @@ impl Engine {
                         None,
                     )
                 } else {
-                    let url = if srv.starts_with("srt://") || p.stream_key.is_empty() {
+                    let mut url = if srv.starts_with("srt://") || p.stream_key.is_empty() {
                         srv.clone()
                     } else {
                         format!("{}/{}", srv.trim_end_matches('/'), p.stream_key)
                     };
+                    // custom server authentication (rtmp://user:pass@host/app)
+                    if p.stream_service.is_empty() && p.use_auth && !p.auth_user.is_empty() {
+                        if let Some(i) = url.find("://") {
+                            url.insert_str(i + 3, &format!("{}:{}@", p.auth_user, p.auth_pass));
+                        }
+                    }
                     (Target::Stream { url }, None)
                 }
             }
@@ -280,8 +342,21 @@ impl Engine {
                 )
             }
         };
-        let encoder = *self.shared.encoder.lock();
-        let nvenc = nvenc_codec(encoder);
+        let encoder = if plan.lossless {
+            VideoEncoder::Utvideo
+        } else {
+            VideoEncoder::from_obs_id(&plan.encoder)
+        };
+        let scaled = plan
+            .rescale
+            .filter(|r| *r != (p.output_width, p.output_height))
+            .is_some();
+        // NVENC texture path unless the frame has to be scaled or encoded by a custom encoder
+        let nvenc = if scaled || plan.custom.is_some() {
+            None
+        } else {
+            nvenc_codec(encoder)
+        };
         let cfg = OutputConfig {
             encoded: nvenc.map(|c| c.fourcc().to_string()),
             delay_secs: if kind == OutputKind::Streaming && p.delay_enabled {
@@ -294,15 +369,21 @@ impl Engine {
                 p.full_range,
             ),
             enc: crate::ffmpeg_out::EncOpts {
-                rate_control: p.rate_control.clone(),
-                cqp: p.cqp,
-                keyint_sec: p.keyint_sec,
-                preset: p.preset.clone(),
-                profile: p.h264_profile.clone(),
+                rate_control: plan.rate_control.clone(),
+                cqp: plan.cqp,
+                keyint_sec: plan.keyint_sec,
+                preset: plan.preset.clone(),
+                profile: plan.profile.clone(),
                 bframes: match nvenc {
                     Some(crate::nvenc::Codec::Av1) | None => 0,
-                    Some(_) => p.bframes,
+                    Some(_) => plan.bframes,
                 },
+                tracks: plan.tracks.clone(),
+                audio_codec: plan.audio_codec.clone(),
+                x264_opts: plan.x264_opts.clone(),
+                mux_custom: plan.mux_custom.clone(),
+                rescale: plan.rescale,
+                custom: plan.custom.clone(),
             },
             split_secs: if kind == OutputKind::Recording && p.split_file {
                 if p.split_by_size {
@@ -324,12 +405,18 @@ impl Engine {
             sample_rate: p.sample_rate,
             channels: p.channels,
             encoder,
-            video_bitrate_kbps: p.video_bitrate_kbps,
-            audio_bitrate_kbps: p.audio_bitrate_kbps,
+            video_bitrate_kbps: plan.bitrate,
+            audio_bitrate_kbps: plan
+                .tracks
+                .first()
+                .map(|t| t.1)
+                .unwrap_or(p.audio_bitrate_kbps),
         };
         let out = FfmpegOutput::start(&cfg).map_err(|e| e.to_string())?;
         if let Some(m) = self.shared.mixer.lock().as_mut() {
-            m.set_track_active(0, true);
+            for &t in &out.tracks {
+                m.set_track_active(t, true);
+            }
         }
         // MEMORY: the NVENC path never connects to the raw video output, so the
         // raw frame cache and GPU readback stay unallocated.
@@ -354,6 +441,7 @@ impl Engine {
                 video_input,
                 nvenc,
                 path,
+                plan,
             },
         );
         let mut st = self.shared.stats.lock();
@@ -388,7 +476,22 @@ impl Engine {
         let _ = std::fs::create_dir_all(&dir);
         let ext = OutputConfig::file_extension(&p.rec_format);
         let ext = if ext == "flv" { "mkv" } else { ext };
-        let out = dir.join(format!("Replay {}.{}", local_timestamp(), ext));
+        // GetFormatString: prefix + filename format + suffix
+        let mut name = obsr_core::profile::format_filename(&p.filename_format, local_time(), &p);
+        if !p.rb_prefix.is_empty() {
+            let mut pre = p.rb_prefix.clone();
+            if !pre.ends_with(' ') {
+                pre.push(' ');
+            }
+            name.insert_str(0, &pre);
+        }
+        if !p.rb_suffix.is_empty() {
+            if !p.rb_suffix.starts_with(' ') {
+                name.push(' ');
+            }
+            name.push_str(&p.rb_suffix);
+        }
+        let out = dir.join(format!("{name}.{ext}"));
         let sh = self.shared.clone();
         std::thread::spawn(move || {
             let msg = match save_replay(
@@ -722,9 +825,18 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     if let (Some(v), Some(id)) = (shared.video.lock().as_ref(), o.video_input) {
         v.disconnect(id);
     }
-    if shared.outputs.lock().is_empty() {
+    {
+        // tracks no other output still uses are no longer mixed
+        let used: u32 = shared
+            .outputs
+            .lock()
+            .values()
+            .flat_map(|a| a.out.tracks.clone())
+            .fold(0, |m, t| m | (1 << t));
         if let Some(m) = shared.mixer.lock().as_mut() {
-            m.set_track_active(0, false);
+            for t in 0..6 {
+                m.set_track_active(t, used & (1 << t) != 0);
+            }
         }
     }
     let mut st = shared.stats.lock();
@@ -1726,15 +1838,21 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         }
         comp.convert_output();
         // ---- NVENC texture encoding (one session per output)
-        let enc_outs: Vec<(OutputKind, crate::nvenc::Codec, Arc<FfmpegOutput>)> = shared
+        #[allow(clippy::type_complexity)]
+        let enc_outs: Vec<(
+            OutputKind,
+            crate::nvenc::Codec,
+            Arc<FfmpegOutput>,
+            obsr_core::profile::OutputPlan,
+        )> = shared
             .outputs
             .lock()
             .iter()
-            .filter_map(|(k, o)| o.nvenc.map(|c| (*k, c, o.out.clone())))
+            .filter_map(|(k, o)| o.nvenc.map(|c| (*k, c, o.out.clone(), o.plan.clone())))
             .collect();
-        encoders.retain(|k, _| enc_outs.iter().any(|(ek, _, _)| ek == k));
+        encoders.retain(|k, _| enc_outs.iter().any(|(ek, _, _, _)| ek == k));
         if let Some(tex) = comp.convert_nv12(!enc_outs.is_empty())? {
-            for (kind, codec, out) in &enc_outs {
+            for (kind, codec, out, plan) in &enc_outs {
                 if !encoders.contains_key(kind) {
                     let p = shared.profile.lock().clone();
                     let settings = crate::nvenc::EncoderSettings {
@@ -1743,22 +1861,27 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         height: output.1,
                         fps_num: p.fps_num,
                         fps_den: p.fps_den,
-                        bitrate_kbps: p.video_bitrate_kbps,
-                        gop: (if p.keyint_sec == 0 { 2 } else { p.keyint_sec }) * p.fps_num
+                        bitrate_kbps: plan.bitrate,
+                        gop: (if plan.keyint_sec == 0 {
+                            2
+                        } else {
+                            plan.keyint_sec
+                        }) * p.fps_num
                             / p.fps_den.max(1),
-                        rate_control: p.rate_control.clone(),
-                        cqp: p.cqp,
-                        preset: p.preset.trim_start_matches('p').parse().unwrap_or(5),
-                        profile: p.h264_profile.clone(),
-                        bframes: p.bframes,
+                        rate_control: plan.rate_control.clone(),
+                        cqp: plan.cqp,
+                        preset: plan.preset.trim_start_matches('p').parse().unwrap_or(5),
+                        profile: plan.profile.clone(),
+                        bframes: plan.bframes,
                     };
                     match crate::nvenc::NvencEncoder::new(&dev.device, &settings) {
                         Ok(e) => {
                             log::info!(
-                                "NVENC {codec:?} {}x{} {} kbps",
+                                "NVENC {codec:?} {}x{} {} kbps ({:?})",
                                 output.0,
                                 output.1,
-                                p.video_bitrate_kbps
+                                plan.bitrate,
+                                kind
                             );
                             encoders.insert(*kind, e);
                         }
@@ -2217,10 +2340,8 @@ fn audio_thread(shared: &Arc<Shared>) {
                 .collect();
             let channels = m.channels;
             let mix = m.tick();
-            if let Some(track) = mix.tracks[0] {
-                for o in &outs {
-                    o.write_audio(track);
-                }
+            for o in &outs {
+                o.write_tracks(&mix.tracks);
             }
             match mix.monitor {
                 Some(mon) => {

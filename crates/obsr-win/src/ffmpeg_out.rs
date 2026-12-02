@@ -25,6 +25,14 @@ pub enum VideoEncoder {
     QsvH264,
     AmfH264,
     X264,
+    QsvHevc,
+    QsvAv1,
+    AmfHevc,
+    AmfAv1,
+    SvtAv1,
+    AomAv1,
+    /// Simple output "Lossless" (utvideo in AVI)
+    Utvideo,
 }
 
 impl VideoEncoder {
@@ -43,7 +51,14 @@ impl VideoEncoder {
                 Self::NvencAv1
             }
             "qsv" | "obs_qsv11" | "obs_qsv11_v2" => Self::QsvH264,
+            "qsv_hevc" | "obs_qsv11_hevc" => Self::QsvHevc,
+            "qsv_av1" | "obs_qsv11_av1" => Self::QsvAv1,
             "amd" | "h264_texture_amf" => Self::AmfH264,
+            "amd_hevc" | "h265_texture_amf" => Self::AmfHevc,
+            "amd_av1" | "av1_texture_amf" => Self::AmfAv1,
+            "ffmpeg_svt_av1" => Self::SvtAv1,
+            "ffmpeg_aom_av1" => Self::AomAv1,
+            "utvideo" => Self::Utvideo,
             _ => Self::X264,
         }
     }
@@ -56,7 +71,38 @@ impl VideoEncoder {
             Self::QsvH264 => "qsv",
             Self::AmfH264 => "amd",
             Self::X264 => "x264",
+            Self::QsvHevc => "qsv_hevc",
+            Self::QsvAv1 => "qsv_av1",
+            Self::AmfHevc => "amd_hevc",
+            Self::AmfAv1 => "amd_av1",
+            Self::SvtAv1 => "ffmpeg_svt_av1",
+            Self::AomAv1 => "ffmpeg_aom_av1",
+            Self::Utvideo => "utvideo",
         }
+    }
+    /// OBS advanced-output encoder id.
+    pub fn adv_id(self) -> &'static str {
+        match self {
+            Self::NvencH264 => "obs_nvenc_h264_tex",
+            Self::NvencHevc => "obs_nvenc_hevc_tex",
+            Self::NvencAv1 => "obs_nvenc_av1_tex",
+            Self::QsvH264 => "obs_qsv11_v2",
+            Self::QsvHevc => "obs_qsv11_hevc",
+            Self::QsvAv1 => "obs_qsv11_av1",
+            Self::AmfH264 => "h264_texture_amf",
+            Self::AmfHevc => "h265_texture_amf",
+            Self::AmfAv1 => "av1_texture_amf",
+            Self::SvtAv1 => "ffmpeg_svt_av1",
+            Self::AomAv1 => "ffmpeg_aom_av1",
+            Self::X264 => "obs_x264",
+            Self::Utvideo => "utvideo",
+        }
+    }
+    pub fn is_hardware(self) -> bool {
+        !matches!(
+            self,
+            Self::X264 | Self::SvtAv1 | Self::AomAv1 | Self::Utvideo
+        )
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -64,17 +110,31 @@ impl VideoEncoder {
             Self::NvencHevc => "NVIDIA NVENC HEVC",
             Self::NvencAv1 => "NVIDIA NVENC AV1",
             Self::QsvH264 => "Intel QSV H.264",
-            Self::AmfH264 => "AMD AMF H.264",
-            Self::X264 => "x264 (ソフトウェア)",
+            Self::AmfH264 => "AMD HW H.264 (AVC)",
+            Self::X264 => "x264",
+            Self::QsvHevc => "QuickSync HEVC",
+            Self::QsvAv1 => "QuickSync AV1",
+            Self::AmfHevc => "AMD HW H.265 (HEVC)",
+            Self::AmfAv1 => "AMD HW AV1",
+            Self::SvtAv1 => "SVT-AV1",
+            Self::AomAv1 => "AOM AV1",
+            Self::Utvideo => "UtVideo",
         }
     }
-    pub const ALL: [VideoEncoder; 6] = [
+    /// Advanced output's encoder list (OBS order).
+    pub const ALL: [VideoEncoder; 12] = [
+        Self::X264,
         Self::NvencH264,
         Self::NvencHevc,
         Self::NvencAv1,
         Self::QsvH264,
+        Self::QsvHevc,
+        Self::QsvAv1,
         Self::AmfH264,
-        Self::X264,
+        Self::AmfHevc,
+        Self::AmfAv1,
+        Self::SvtAv1,
+        Self::AomAv1,
     ];
 }
 
@@ -86,6 +146,8 @@ pub enum Target {
     Stream { url: String },
     /// WHIP (WebRTC) endpoint, bearer token = stream key.
     Whip { url: String, token: String },
+    /// Custom FFmpeg output: file path or URL with an ffmpeg muxer name (may be empty).
+    Custom { dest: String, format: String },
     /// Replay buffer: rolling MPEG-TS segments on disk (see `save_replay`).
     /// MEMORY: libobs keeps the replay in RAM (up to the configured MB);
     /// here it lives in a temp folder, so RAM use does not grow with length.
@@ -109,6 +171,18 @@ pub struct EncOpts {
     pub profile: String,
     /// B-frames in the pre-encoded (NVENC) stream
     pub bframes: u32,
+    /// audio tracks: (mixer track index, bitrate kbps, name); empty = track 1
+    pub tracks: Vec<(usize, u32, String)>,
+    /// "aac" | "opus" | "pcm_s16le"
+    pub audio_codec: String,
+    /// x264 custom options ("key=value key=value")
+    pub x264_opts: String,
+    /// muxer options ("key=value key=value")
+    pub mux_custom: String,
+    /// scale the output before encoding (raw path only)
+    pub rescale: Option<(u32, u32)>,
+    /// advanced recording type "Custom Output (FFmpeg)"
+    pub custom: Option<obsr_core::profile::FfCustom>,
 }
 
 impl Default for EncOpts {
@@ -120,6 +194,12 @@ impl Default for EncOpts {
             preset: "p5".into(),
             profile: "high".into(),
             bframes: 0,
+            tracks: Vec::new(),
+            audio_codec: "aac".into(),
+            x264_opts: String::new(),
+            mux_custom: String::new(),
+            rescale: None,
+            custom: None,
         }
     }
 }
@@ -153,6 +233,15 @@ pub struct OutputConfig {
 }
 
 impl OutputConfig {
+    /// Audio tracks to send (at least track 1).
+    pub fn tracks(&self) -> Vec<(usize, u32, String)> {
+        if self.enc.tracks.is_empty() {
+            vec![(0, self.audio_bitrate_kbps, String::new())]
+        } else {
+            self.enc.tracks.clone()
+        }
+    }
+
     pub fn args(&self, audio_port: u16) -> Vec<String> {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
         let ks = if self.enc.keyint_sec == 0 {
@@ -162,6 +251,8 @@ impl OutputConfig {
         };
         let gop = (ks * self.fps_num / self.fps_den.max(1)).max(1).to_string();
         let vb = format!("{}k", self.video_bitrate_kbps);
+        let tracks = self.tracks();
+        let total_ch = self.channels * tracks.len();
         let mut a: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y"]
             .into_iter()
             .map(String::from)
@@ -170,6 +261,8 @@ impl OutputConfig {
             [
                 // audio first: ffmpeg probes inputs in order, and the audio
                 // socket must be connected before video is fed through stdin.
+                // Several tracks arrive interleaved as one wide stream and are
+                // split again with pan filters.
                 "-probesize",
                 "32",
                 "-analyzeduration",
@@ -179,13 +272,14 @@ impl OutputConfig {
                 "-ar",
                 &self.sample_rate.to_string(),
                 "-ac",
-                &self.channels.to_string(),
+                &total_ch.to_string(),
                 "-i",
                 &format!("tcp://127.0.0.1:{audio_port}"),
             ]
             .iter()
             .map(|s| s.to_string()),
         );
+        let custom = self.enc.custom.as_ref();
         if self.encoded.is_some() {
             // pre-encoded elementary stream from NVENC: ffmpeg only muxes
             a.extend(
@@ -230,38 +324,100 @@ impl OutputConfig {
                 .iter()
                 .map(|s| s.to_string()),
             );
-            self.encoder_args(&mut a, &vb, &gop);
-        }
-        let (mtx, prim, trc) = self.color.0.ffmpeg_names();
-        a.extend(
-            [
-                "-color_range",
-                if self.color.1 { "pc" } else { "tv" },
-                "-colorspace",
-                mtx,
-                "-color_primaries",
-                prim,
-                "-color_trc",
-                trc,
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-        a.extend(
-            [
-                "-c:a",
-                // WebRTC (WHIP) needs Opus
-                if matches!(self.target, Target::Whip { .. }) {
-                    "libopus"
+            let rescale = match custom {
+                Some(c) if c.use_rescale => Some(c.rescale),
+                Some(_) => None,
+                None => self.enc.rescale,
+            };
+            if let Some((w, h)) = rescale.filter(|r| *r != (self.width, self.height)) {
+                a.extend(["-vf".to_string(), format!("scale={w}:{h}:flags=bicubic")]);
+            }
+            if let Some(c) = custom {
+                if c.vencoder.is_empty() {
+                    a.push("-vn".into());
                 } else {
-                    "aac"
-                },
-                "-b:a",
-                &format!("{}k", self.audio_bitrate_kbps),
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
+                    a.extend(["-c:v".to_string(), c.vencoder.clone()]);
+                    if c.vbitrate > 0 {
+                        a.extend(["-b:v".to_string(), format!("{}k", c.vbitrate)]);
+                    }
+                    a.extend(["-g".to_string(), c.gop.max(1).to_string()]);
+                    a.extend(option_args(&c.vcustom));
+                }
+            } else {
+                self.encoder_args(&mut a, &vb, &gop);
+            }
+        }
+        if custom.is_none() {
+            let (mtx, prim, trc) = self.color.0.ffmpeg_names();
+            a.extend(
+                [
+                    "-color_range",
+                    if self.color.1 { "pc" } else { "tv" },
+                    "-colorspace",
+                    mtx,
+                    "-color_primaries",
+                    prim,
+                    "-color_trc",
+                    trc,
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        }
+        // audio tracks
+        if tracks.len() > 1 {
+            let layout = match self.channels {
+                1 => "mono",
+                3 => "2.1",
+                4 => "4.0",
+                5 => "4.1",
+                6 => "5.1",
+                8 => "7.1",
+                _ => "stereo",
+            };
+            let fc: Vec<String> = (0..tracks.len())
+                .map(|k| {
+                    let m: Vec<String> = (0..self.channels)
+                        .map(|c| format!("c{c}=c{}", k * self.channels + c))
+                        .collect();
+                    format!("[0:a]pan={layout}|{}[a{k}]", m.join("|"))
+                })
+                .collect();
+            a.extend(["-filter_complex".to_string(), fc.join(";")]);
+            a.extend(["-map".to_string(), "1:v?".to_string()]);
+            for k in 0..tracks.len() {
+                a.extend(["-map".to_string(), format!("[a{k}]")]);
+            }
+        }
+        let acodec = if let Some(c) = custom {
+            c.aencoder.clone()
+        } else if matches!(self.target, Target::Whip { .. }) {
+            // WebRTC (WHIP) needs Opus
+            "libopus".into()
+        } else {
+            match self.enc.audio_codec.as_str() {
+                "opus" => "libopus".into(),
+                "pcm_s16le" => "pcm_s16le".into(),
+                _ => "aac".into(),
+            }
+        };
+        a.extend(["-c:a".to_string(), acodec.clone()]);
+        if !acodec.starts_with("pcm") {
+            for (k, (_, kbps, _)) in tracks.iter().enumerate() {
+                a.extend([format!("-b:a:{k}"), format!("{kbps}k")]);
+            }
+        }
+        for (k, (_, _, name)) in tracks.iter().enumerate() {
+            if !name.is_empty() {
+                a.extend([format!("-metadata:s:a:{k}"), format!("title={name}")]);
+            }
+        }
+        if let Some(c) = custom {
+            a.extend(option_args(&c.acustom));
+            a.extend(option_args(&c.mux_custom));
+        } else {
+            a.extend(option_args(&self.enc.mux_custom));
+        }
         self.target_args(&mut a);
         a
     }
@@ -327,6 +483,16 @@ impl OutputConfig {
             VideoEncoder::X264 => vec![
                 "-c:v", "libx264", "-preset", x_preset, "-pix_fmt", "yuv420p",
             ],
+            VideoEncoder::QsvHevc => vec!["-c:v", "hevc_qsv", "-preset", "medium"],
+            VideoEncoder::QsvAv1 => vec!["-c:v", "av1_qsv", "-preset", "medium"],
+            VideoEncoder::AmfHevc => vec!["-c:v", "hevc_amf", "-quality", "balanced", "-rc", "cbr"],
+            VideoEncoder::AmfAv1 => vec!["-c:v", "av1_amf", "-quality", "balanced", "-rc", "cbr"],
+            VideoEncoder::SvtAv1 => vec!["-c:v", "libsvtav1", "-preset", "8"],
+            VideoEncoder::AomAv1 => vec!["-c:v", "libaom-av1", "-cpu-used", "8", "-row-mt", "1"],
+            VideoEncoder::Utvideo => {
+                a.extend(["-c:v".to_string(), "utvideo".to_string()]);
+                return;
+            }
         };
         let mut enc: Vec<String> = enc.iter().map(|s| s.to_string()).collect();
         // rate control: the encoders' own -rc flags are replaced for VBR / CQP
@@ -375,6 +541,10 @@ impl OutputConfig {
             ]),
         }
         a.extend(["-g".to_string(), gop.to_string()]);
+        if self.encoder == VideoEncoder::X264 && !self.enc.x264_opts.trim().is_empty() {
+            let opts: Vec<&str> = self.enc.x264_opts.split_whitespace().collect();
+            a.extend(["-x264-params".to_string(), opts.join(":")]);
+        }
     }
 
     /// Where the network output finally goes (args after `-c copy`).
@@ -419,6 +589,7 @@ impl OutputConfig {
                         &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
                     ),
                     "mov" => ("mov", &[]),
+                    "avi" => ("avi", &[]),
                     "flv" => ("flv", &[]),
                     "ts" | "mpegts" => ("mpegts", &[]),
                     _ => ("matroska", &[]),
@@ -483,6 +654,12 @@ impl OutputConfig {
                 );
                 a.push(dir.join("rb%04d.ts").display().to_string());
             }
+            Target::Custom { dest, format } => {
+                if !format.is_empty() {
+                    a.extend(["-f".to_string(), format.clone()]);
+                }
+                a.push(dest.clone());
+            }
             Target::Whip { url, token } => {
                 // ffmpeg 8's WHIP muxer (OBS' outputs/whip-output.cpp equivalent)
                 if !token.is_empty() {
@@ -507,9 +684,24 @@ impl OutputConfig {
             "mov" => "mov",
             "flv" => "flv",
             "ts" | "mpegts" => "ts",
+            "avi" => "avi",
             _ => "mkv",
         }
     }
+}
+
+/// OBS-style "key=value key=value" option text → ffmpeg `-key value` arguments.
+pub fn option_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for kv in text.split_whitespace() {
+        if let Some((k, v)) = kv.split_once('=') {
+            if !k.is_empty() {
+                out.push(format!("-{}", k.trim_start_matches('-')));
+                out.push(v.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -532,6 +724,8 @@ pub struct FfmpegOutput {
     audio_tx: parking_lot::Mutex<Option<SyncSender<Vec<u8>>>>,
     writers: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
     channels: usize,
+    /// mixer tracks sent to ffmpeg, interleaved in this order
+    pub tracks: Vec<usize>,
     failed: Arc<AtomicBool>,
     pub dropped_frames: AtomicU64,
     /// Recording pause: nothing is written, timestamps continue seamlessly
@@ -654,6 +848,7 @@ impl FfmpegOutput {
             audio_tx: parking_lot::Mutex::new(Some(atx)),
             writers: parking_lot::Mutex::new(writers),
             channels: cfg.channels,
+            tracks: cfg.tracks().iter().map(|t| t.0).collect(),
             failed,
             dropped_frames: AtomicU64::new(0),
             paused: std::sync::atomic::AtomicBool::new(false),
@@ -764,18 +959,35 @@ impl FfmpegOutput {
         }
     }
 
-    /// Queue one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
+    /// Queue one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`) of track 1.
     pub fn write_audio(&self, planar: &[f32]) {
+        let mut t: [Option<&[f32]>; 6] = Default::default();
+        for &i in &self.tracks {
+            t[i] = Some(planar);
+        }
+        self.write_tracks(&t);
+    }
+
+    /// Queue one mixer tick of every track this output uses (missing = silence).
+    pub fn write_tracks(&self, tracks: &[Option<&[f32]>]) {
         if self.paused.load(Ordering::Relaxed) {
             return;
         }
         let Some(tx) = self.audio_tx.lock().clone() else {
             return;
         };
-        let mut buf = Vec::with_capacity(planar.len() * 4);
+        let mut buf =
+            Vec::with_capacity(self.tracks.len() * self.channels * AUDIO_OUTPUT_FRAMES * 4);
         for i in 0..AUDIO_OUTPUT_FRAMES {
-            for ch in 0..self.channels {
-                buf.extend_from_slice(&planar[ch * AUDIO_OUTPUT_FRAMES + i].to_le_bytes());
+            for &t in &self.tracks {
+                let planar = tracks.get(t).copied().flatten();
+                for ch in 0..self.channels {
+                    let v = planar
+                        .and_then(|p| p.get(ch * AUDIO_OUTPUT_FRAMES + i))
+                        .copied()
+                        .unwrap_or(0.0);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
             }
         }
         match tx.try_send(buf) {
@@ -999,7 +1211,7 @@ pub fn save_replay(
         "-i",
     ])
     .arg(&list)
-    .args(["-c", "copy"])
+    .args(["-map", "0", "-c", "copy"])
     .arg(out)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
