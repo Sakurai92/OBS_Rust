@@ -1,28 +1,18 @@
-[2026-12-02T06:23:54.182Z INFO  obs_rust::app] OBS_Rust 0.1.0 starting
-[2026-12-02T06:23:54.296Z ERROR obsr_win::d3d] HLSL compile error ("vs_item"): D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(143,11-14): error X3000: syntax error: unexpected token 'line'
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,22-25): error X3000: syntax error: unexpected token 'line'
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,17-31): error X3013: 'fmod': no matching 0 parameter intrinsic function
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,17-31): error X3013: Possible intrinsic functions are:
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,17-31): error X3013:     fmod(float|half|min10float|min16float, float|half|min10float|min16float)
-    
-[2026-12-02T06:23:54.301Z ERROR obsr_win::engine] graphics thread: HLSL "vs_item": D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(143,11-14): error X3000: syntax error: unexpected token 'line'
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,22-25): error X3000: syntax error: unexpected token 'line'
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,17-31): error X3013: 'fmod': no matching 0 parameter intrinsic function
-    D:\a\OBS_Rust\OBS_Rust\target\release\Shader@0x00007FF6955E31A0(146,17-31): error X3013: Possible intr (0x80004005)
-[2026-12-02T06:23:54.309Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
-[2026-12-02T06:23:54.309Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
-[2026-12-02T06:23:54.309Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
-[2026-12-02T06:23:54.346Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
-[2026-12-02T06:23:54.346Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
-[2026-12-02T06:23:54.346Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
-[2026-12-02T06:23:54.376Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:23:54.376Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:23:57.515Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:23:57.516Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:00.649Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:00.649Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:03.771Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:03.771Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:04.393Z INFO  obsr_win::engine] audio heartbeat: tick 470, sources [デスクトップ音声:[], マイク:[]], outputs 0
-[2026-12-02T06:24:06.926Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:06.926Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:24:57.008Z INFO  obs_rust::app] OBS_Rust 0.1.0 starting
+[2026-12-02T06:24:57.185Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
+[2026-12-02T06:24:57.185Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
+[2026-12-02T06:24:57.185Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
+[2026-12-02T06:24:57.247Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:24:57.247Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:24:57.286Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
+[2026-12-02T06:24:57.286Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
+[2026-12-02T06:24:57.288Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
+[2026-12-02T06:25:00.757Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:00.758Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:04.193Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:04.194Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:07.257Z INFO  obsr_win::engine] audio heartbeat: tick 470, sources [デスクトップ音声:[], マイク:[]], outputs 0
+[2026-12-02T06:25:07.649Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:07.649Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:11.151Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:25:11.151Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
