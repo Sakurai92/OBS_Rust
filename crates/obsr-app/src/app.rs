@@ -668,7 +668,7 @@ impl App {
                     })
                 };
                 self.selected_item = hit.map(|h| h.0);
-                if resp.drag_started() {
+                if resp.drag_started() && !self.preview_locked {
                     self.drag = hit.map(|(id, pos)| Drag {
                         item: id,
                         start_pos: pos,
@@ -808,6 +808,32 @@ impl App {
                 }
             }
             resp.context_menu(|ui| self.item_menu(ui, id));
+        } else {
+            // OBS' preview context menu without a selected item
+            resp.context_menu(|ui| {
+                use crate::locale::tr;
+                let scene = self.engine.shared.collection.lock().current_scene.clone();
+                ui.menu_button(tr("Add"), |ui| self.add_source_menu(ui, &scene));
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.preview_locked,
+                        tr("Basic.MainMenu.Edit.LockPreview"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Projector.Open.Program")).clicked() {
+                    self.program_projector = true;
+                    ui.close();
+                }
+                if ui.button(tr("Projector.Open.Multiview")).clicked() {
+                    self.multiview = true;
+                    ui.close();
+                }
+            });
         }
     }
 

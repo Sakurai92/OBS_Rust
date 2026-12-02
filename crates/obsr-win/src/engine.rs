@@ -1488,7 +1488,12 @@ mod tests {
         };
         let rec_dir = PathBuf::from(&p.rec_path);
         let engine = Engine::start(c, p);
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        // first frames can take a while on a cold runner (font enumeration, shader compile)
+        let t0 = std::time::Instant::now();
+        while engine.shared.preview.lock().serial == 0 && t0.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
             engine.shared.stats.lock().last_error.is_none(),
             "{:?}",
