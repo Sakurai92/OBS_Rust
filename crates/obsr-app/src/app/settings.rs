@@ -649,6 +649,49 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
             });
         }
         _ => {
+            {
+                let p = &mut d.profile;
+                group(ui, tr("Basic.Settings.Video"), |ui| {
+                    form_row(ui, tr("Basic.Settings.Advanced.Video.ColorFormat"), |ui| {
+                        ui.label("NV12 (8-bit, 4:2:0, 2 planes)");
+                    });
+                    form_row(ui, tr("Basic.Settings.Advanced.Video.ColorSpace"), |ui| {
+                        egui::ComboBox::from_id_salt("cspace")
+                            .selected_text(match p.color_space.as_str() {
+                                "601" => "Rec. 601",
+                                "sRGB" => "sRGB",
+                                _ => "Rec. 709",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (v, l) in
+                                    [("sRGB", "sRGB"), ("709", "Rec. 709"), ("601", "Rec. 601")]
+                                {
+                                    ui.selectable_value(&mut p.color_space, v.to_string(), l);
+                                }
+                            });
+                    });
+                    form_row(ui, tr("Basic.Settings.Advanced.Video.ColorRange"), |ui| {
+                        egui::ComboBox::from_id_salt("crange")
+                            .selected_text(if p.full_range {
+                                tr("Basic.Settings.Advanced.Video.ColorRange.Full")
+                            } else {
+                                tr("Basic.Settings.Advanced.Video.ColorRange.Partial")
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut p.full_range,
+                                    false,
+                                    tr("Basic.Settings.Advanced.Video.ColorRange.Partial"),
+                                );
+                                ui.selectable_value(
+                                    &mut p.full_range,
+                                    true,
+                                    tr("Basic.Settings.Advanced.Video.ColorRange.Full"),
+                                );
+                            });
+                    });
+                });
+            }
             group(ui, tr("Basic.Settings.Audio"), |ui| {
                 form_row(
                     ui,

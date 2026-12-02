@@ -85,6 +85,9 @@ pub struct Profile {
     /// Automatic file splitting ([AdvOut] RecSplitFile, RecSplitFileType
     /// "Time"/"Size", RecSplitFileTime minutes, RecSplitFileSize MB).
     pub split_file: bool,
+    /// [Video] ColorSpace ("601", "709", "sRGB") and ColorRange ("Partial"/"Full")
+    pub color_space: String,
+    pub full_range: bool,
     pub split_by_size: bool,
     pub split_minutes: u32,
     pub split_mb: u32,
@@ -117,6 +120,8 @@ impl Default for Profile {
             replay_buffer_enabled: false,
             delay_enabled: false,
             split_file: false,
+            color_space: "709".into(),
+            full_range: false,
             split_by_size: false,
             split_minutes: 15,
             split_mb: 2048,
@@ -135,6 +140,8 @@ impl Profile {
         p.delay_enabled = ini.get("Output", "DelayEnable") == Some("true");
         p.delay_secs = ini.get_u32("Output", "DelaySec").unwrap_or(20);
         p.split_file = ini.get("AdvOut", "RecSplitFile") == Some("true");
+        p.color_space = ini.get("Video", "ColorSpace").unwrap_or("709").to_string();
+        p.full_range = ini.get("Video", "ColorRange") == Some("Full");
         p.split_by_size = ini.get("AdvOut", "RecSplitFileType") == Some("Size");
         p.split_minutes = ini
             .get_u32("AdvOut", "RecSplitFileTime")
@@ -274,6 +281,13 @@ impl Profile {
             if self.delay_enabled { "true" } else { "false" },
         );
         ini.set("Output", "DelaySec", self.delay_secs);
+        ini.set("Video", "ColorSpace", &self.color_space);
+        ini.set(
+            "Video",
+            "ColorRange",
+            if self.full_range { "Full" } else { "Partial" },
+        );
+        ini.set("Video", "ColorFormat", "NV12");
         ini.set(
             "AdvOut",
             "RecSplitFile",

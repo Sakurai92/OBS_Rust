@@ -76,16 +76,17 @@ float4 ps_copy(VOut i) : SV_Target { return float4(tex.Sample(samp, i.uv).rgb, 1
 float4 ps_copy_a(VOut i) : SV_Target { return tex.Sample(samp, i.uv); }
 float4 ps_copy_wrap(VOut i) : SV_Target { return tex.Sample(sampwrap, i.uv); }
 
-// BT.709 limited range (OBS default "Rec. 709" / "Partial")
+// RGB → YUV (OBS' color space / range): fp0 = Y coeffs + y scale,
+// fp1 = U coeffs + uv scale, fp2 = V coeffs + y offset
 float ps_y(VOut i) : SV_Target {
     float3 rgb = tex.Sample(samp, i.uv).rgb;
-    return dot(rgb, float3(0.2126, 0.7152, 0.0722)) * (219.0 / 255.0) + (16.0 / 255.0);
+    return dot(rgb, fp0.xyz) * fp0.w + fp2.w;
 }
 float2 ps_uv(VOut i) : SV_Target {
     float3 rgb = tex.Sample(samp, i.uv).rgb;
-    float u = dot(rgb, float3(-0.1146, -0.3854, 0.5));
-    float v = dot(rgb, float3(0.5, -0.4542, -0.0458));
-    return float2(u, v) * (224.0 / 255.0) + (128.0 / 255.0);
+    float u = dot(rgb, fp1.xyz);
+    float v = dot(rgb, fp2.xyz);
+    return float2(u, v) * fp1.w + (128.0 / 255.0);
 }
 
 // ---- filters (obs-filters/data/*.effect), straight alpha
@@ -500,7 +501,54 @@ struct Shaders {
     ps_luma_wipe: ID3D11PixelShader,
 }
 
+/// OBS' Settings → Advanced → Video: color space and range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    Rec601,
+    #[default]
+    Rec709,
+    /// sRGB uses the Rec. 709 matrix (OBS: same primaries, sRGB transfer)
+    Srgb,
+}
+
+impl ColorSpace {
+    pub fn from_obs(s: &str) -> Self {
+        match s {
+            "601" => Self::Rec601,
+            "sRGB" => Self::Srgb,
+            _ => Self::Rec709,
+        }
+    }
+    /// ffmpeg -colorspace / -color_primaries / -color_trc names
+    pub fn ffmpeg_names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Rec601 => ("smpte170m", "smpte170m", "smpte170m"),
+            Self::Rec709 => ("bt709", "bt709", "bt709"),
+            Self::Srgb => ("bt709", "bt709", "iec61966-2-1"),
+        }
+    }
+}
+
+fn yuv_params(cs: ColorSpace, full: bool) -> PassCb {
+    let (kr, kb) = match cs {
+        ColorSpace::Rec601 => (0.299f32, 0.114f32),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let (ys, uvs, yo) = if full {
+        (1.0, 1.0, 0.0)
+    } else {
+        (219.0 / 255.0, 224.0 / 255.0, 16.0 / 255.0)
+    };
+    let mut cb = PassCb::default();
+    cb.fp[0] = [kr, kg, kb, ys];
+    cb.fp[1] = [-0.5 * kr / (1.0 - kb), -0.5 * kg / (1.0 - kb), 0.5, uvs];
+    cb.fp[2] = [0.5, -0.5 * kg / (1.0 - kr), -0.5 * kb / (1.0 - kr), yo];
+    cb
+}
+
 pub struct Compositor {
+    color: PassCb,
     dev: Device,
     sh: Shaders,
     cb: ID3D11Buffer,
@@ -622,6 +670,7 @@ impl Compositor {
             .and_then(|p| p.parent().map(|d| d.join("data")))
             .unwrap_or_else(|| "data".into());
         Ok(Self {
+            color: yuv_params(ColorSpace::Rec709, false),
             sh,
             cb: buffer(std::mem::size_of::<ItemCb>())?,
             pass_cb: buffer(std::mem::size_of::<PassCb>())?,
@@ -1202,11 +1251,16 @@ impl Compositor {
         Ok(())
     }
 
+    pub fn set_color(&mut self, cs: ColorSpace, full_range: bool) {
+        self.color = yuv_params(cs, full_range);
+    }
+
     /// render_convert_texture: scale the program canvas to output size and convert to NV12 planes.
     pub fn convert_output(&mut self) {
         let src = self.program.srv.clone();
         let vs = self.sh.vs_full.clone();
         let (y, uv) = (self.out_y.rtv.clone(), self.out_uv.rtv.clone());
+        let cb = self.color;
         self.pass(
             &vs,
             &self.sh.ps_y.clone(),
@@ -1214,7 +1268,7 @@ impl Compositor {
             &y,
             self.out_y.w,
             self.out_y.h,
-            None,
+            Some(&cb),
         );
         self.pass(
             &vs,
@@ -1223,7 +1277,7 @@ impl Compositor {
             &uv,
             self.out_uv.w,
             self.out_uv.h,
-            None,
+            Some(&cb),
         );
     }
 
@@ -1267,6 +1321,7 @@ impl Compositor {
         let src = self.program.srv.clone();
         let vs = self.sh.vs_full.clone();
         let (w, h) = self.output;
+        let cb = self.color;
         self.pass(
             &vs,
             &self.sh.ps_y.clone(),
@@ -1274,7 +1329,7 @@ impl Compositor {
             &y,
             w,
             h,
-            None,
+            Some(&cb),
         );
         self.pass(
             &vs,
@@ -1283,7 +1338,7 @@ impl Compositor {
             &uv,
             w.div_ceil(2),
             h.div_ceil(2),
-            None,
+            Some(&cb),
         );
         Ok(Some(tex))
     }

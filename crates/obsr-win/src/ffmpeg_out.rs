@@ -118,6 +118,8 @@ pub struct OutputConfig {
     pub delay_secs: u32,
     /// Recording: start a new file every N seconds (0 = one file).
     pub split_secs: u32,
+    /// color space / full range (signalled in the stream's VUI / container)
+    pub color: (crate::compositor::ColorSpace, bool),
 }
 
 impl OutputConfig {
@@ -190,6 +192,21 @@ impl OutputConfig {
             );
             self.encoder_args(&mut a, &vb, &gop);
         }
+        let (mtx, prim, trc) = self.color.0.ffmpeg_names();
+        a.extend(
+            [
+                "-color_range",
+                if self.color.1 { "pc" } else { "tv" },
+                "-colorspace",
+                mtx,
+                "-color_primaries",
+                prim,
+                "-color_trc",
+                trc,
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
         a.extend(
             [
                 "-c:a",
@@ -997,6 +1014,7 @@ mod tests {
             encoded: None,
             delay_secs: 0,
             split_secs: 0,
+            color: Default::default(),
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1066,6 +1084,7 @@ mod tests {
             encoded: Some("H264".into()),
             delay_secs: 0,
             split_secs: 0,
+            color: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let o2 = out.clone();
@@ -1143,6 +1162,7 @@ mod tests {
             encoded: None,
             delay_secs: 3,
             split_secs: 0,
+            color: Default::default(),
         };
         assert!(cfg.args(1).join(" ").ends_with("-f mpegts pipe:1"));
         let out = FfmpegOutput::start(&cfg).unwrap();
@@ -1200,6 +1220,7 @@ mod tests {
             encoded: None,
             delay_secs: 0,
             split_secs: 0,
+            color: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![100u8; 160 * 120];
@@ -1279,6 +1300,7 @@ mod tests {
             encoded: None,
             delay_secs: 0,
             split_secs: 0,
+            color: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];

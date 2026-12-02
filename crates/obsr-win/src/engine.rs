@@ -281,6 +281,10 @@ impl Engine {
             } else {
                 0
             },
+            color: (
+                crate::compositor::ColorSpace::from_obs(&p.color_space),
+                p.full_range,
+            ),
             split_secs: if kind == OutputKind::Recording && p.split_file {
                 if p.split_by_size {
                     // size → time with the configured bitrates (ffmpeg's segmenter splits by time)
@@ -1510,6 +1514,13 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         let live: Vec<ID3D11Texture2D> = raw.values().map(|f| f.0.clone()).collect();
         drop(frames);
         comp.trim_cache(&live);
+        {
+            let p = shared.profile.lock();
+            comp.set_color(
+                crate::compositor::ColorSpace::from_obs(&p.color_space),
+                p.full_range,
+            );
+        }
         comp.convert_output();
         // ---- NVENC texture encoding (one session per output)
         let enc_outs: Vec<(OutputKind, crate::nvenc::Codec, Arc<FfmpegOutput>)> = shared
