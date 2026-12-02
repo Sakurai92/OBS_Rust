@@ -107,8 +107,10 @@ pub struct OutputConfig {
     pub encoder: VideoEncoder,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
-    /// `Some("h264" | "hevc" | "obu")`: video arrives already encoded (NVENC
-    /// texture encoder) and ffmpeg only muxes it (`-c:v copy`).
+    /// `Some(fourcc)` ("H264" | "HEVC" | "AV01"): video arrives already encoded
+    /// (NVENC texture encoder). Access units are wrapped in IVF so ffmpeg gets
+    /// real timestamps (a raw elementary stream has none, and newer ffmpeg then
+    /// stops reading the audio input after a few seconds), and ffmpeg only muxes.
     pub encoded: Option<String>,
 }
 
@@ -141,7 +143,7 @@ impl OutputConfig {
             .iter()
             .map(|s| s.to_string()),
         );
-        if let Some(fmt) = &self.encoded {
+        if self.encoded.is_some() {
             // pre-encoded elementary stream from NVENC: ffmpeg only muxes
             a.extend(
                 [
@@ -150,9 +152,7 @@ impl OutputConfig {
                     "-analyzeduration",
                     "0",
                     "-f",
-                    fmt,
-                    "-framerate",
-                    &fps,
+                    "ivf",
                     "-i",
                     "pipe:0",
                     "-c:v",
@@ -344,6 +344,8 @@ pub struct FfmpegOutput {
     failed: Arc<AtomicBool>,
     pub dropped_frames: AtomicU64,
     pub dropped_audio: AtomicU64,
+    /// IVF header (sent before the first encoded frame) and frame counter.
+    ivf: parking_lot::Mutex<(Option<Vec<u8>>, u64)>,
     log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
@@ -450,6 +452,10 @@ impl FfmpegOutput {
             failed,
             dropped_frames: AtomicU64::new(0),
             dropped_audio: AtomicU64::new(0),
+            ivf: parking_lot::Mutex::new((
+                cfg.encoded.as_ref().map(|fourcc| ivf_header(fourcc, cfg)),
+                0,
+            )),
             log_lines: log_lines.clone(),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -507,7 +513,18 @@ impl FfmpegOutput {
         let Some(tx) = self.video_tx.lock().clone() else {
             return;
         };
-        match tx.try_send(data.to_vec()) {
+        let mut buf = Vec::with_capacity(data.len() + 44);
+        {
+            let mut ivf = self.ivf.lock();
+            if let Some(h) = ivf.0.take() {
+                buf.extend_from_slice(&h);
+            }
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&ivf.1.to_le_bytes());
+            ivf.1 += 1;
+        }
+        buf.extend_from_slice(data);
+        match tx.try_send(buf) {
             Ok(()) => {
                 self.bytes_written
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -576,6 +593,26 @@ impl FfmpegOutput {
         }
         log::warn!("ffmpeg output still referenced; not waiting for it");
     }
+}
+
+/// IVF file header; time base = 1/fps so a frame's pts is its index.
+fn ivf_header(fourcc: &str, cfg: &OutputConfig) -> Vec<u8> {
+    let mut h = Vec::with_capacity(32);
+    h.extend_from_slice(b"DKIF");
+    h.extend_from_slice(&0u16.to_le_bytes());
+    h.extend_from_slice(&32u16.to_le_bytes());
+    let mut cc = [b' '; 4];
+    for (d, s) in cc.iter_mut().zip(fourcc.bytes()) {
+        *d = s;
+    }
+    h.extend_from_slice(&cc);
+    h.extend_from_slice(&(cfg.width as u16).to_le_bytes());
+    h.extend_from_slice(&(cfg.height as u16).to_le_bytes());
+    h.extend_from_slice(&cfg.fps_num.to_le_bytes()); // rate
+    h.extend_from_slice(&cfg.fps_den.max(1).to_le_bytes()); // scale
+    h.extend_from_slice(&0u32.to_le_bytes()); // frame count (unknown)
+    h.extend_from_slice(&0u32.to_le_bytes());
+    h
 }
 
 /// Replay buffer save: concatenate the newest segments covering `seconds`
@@ -719,6 +756,8 @@ mod tests {
                 "0",
                 "-g",
                 "60",
+                "-x264-params",
+                "aud=1",
                 "-f",
                 "h264",
             ])
@@ -746,7 +785,7 @@ mod tests {
             encoder: VideoEncoder::NvencH264,
             video_bitrate_kbps: 1000,
             audio_bitrate_kbps: 128,
-            encoded: Some("h264".into()),
+            encoded: Some("H264".into()),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let o2 = out.clone();
@@ -755,8 +794,17 @@ mod tests {
                 o2.write_audio(&vec![0.0f32; 2 * AUDIO_OUTPUT_FRAMES]);
             }
         });
-        for chunk in bytes.chunks(4096) {
-            out.write_encoded(chunk);
+        // one access unit per write, split at the AUD NAL like NVENC delivers them
+        let mut starts: Vec<usize> = bytes
+            .windows(5)
+            .enumerate()
+            .filter(|(_, w)| w == &[0, 0, 0, 1, 9])
+            .map(|(i, _)| i)
+            .collect();
+        starts.push(bytes.len());
+        assert_eq!(starts.len() - 1, 60);
+        for w in starts.windows(2) {
+            out.write_encoded(&bytes[w[0]..w[1]]);
         }
         a.join().unwrap();
         assert!(!out.failed(), "{}", out.error_text());
@@ -775,6 +823,15 @@ mod tests {
             .unwrap();
         let txt = String::from_utf8_lossy(&probe.stdout).to_string();
         assert!(txt.contains("h264") && txt.contains("aac"), "{txt}");
+        // real timestamps: duration matches 60 frames @ 30 fps
+        let dur: f64 = txt
+            .lines()
+            .last()
+            .unwrap_or("0")
+            .trim()
+            .parse()
+            .unwrap_or(0.0);
+        assert!((dur - 2.0).abs() < 0.2, "{txt}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

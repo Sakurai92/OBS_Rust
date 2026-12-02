@@ -229,7 +229,7 @@ impl Engine {
         let encoder = *self.shared.encoder.lock();
         let nvenc = nvenc_codec(encoder);
         let cfg = OutputConfig {
-            encoded: nvenc.map(|c| c.ffmpeg_format().to_string()),
+            encoded: nvenc.map(|c| c.fourcc().to_string()),
             ffmpeg: find_ffmpeg(),
             target,
             width: p.output_width,

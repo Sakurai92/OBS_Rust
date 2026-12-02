@@ -22,12 +22,12 @@ pub enum Codec {
 }
 
 impl Codec {
-    /// ffmpeg demuxer for the elementary stream we produce.
-    pub fn ffmpeg_format(self) -> &'static str {
+    /// IVF fourcc of the codec (ffmpeg's IVF demuxer maps it to the decoder).
+    pub fn fourcc(self) -> &'static str {
         match self {
-            Codec::H264 => "h264",
-            Codec::Hevc => "hevc",
-            Codec::Av1 => "obu",
+            Codec::H264 => "H264",
+            Codec::Hevc => "HEVC",
+            Codec::Av1 => "AV01",
         }
     }
     fn guid(self) -> sys::GUID {
