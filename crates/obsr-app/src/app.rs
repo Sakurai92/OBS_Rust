@@ -326,6 +326,8 @@ struct App {
     preview_serial: u64,
     studio_serial: u64,
     selected_item: Option<i64>,
+    /// Ctrl+click multi-selection in the sources list (for grouping).
+    multi_sel: Vec<i64>,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
@@ -423,6 +425,7 @@ impl App {
             preview_serial: 0,
             studio_serial: 0,
             selected_item: None,
+            multi_sel: Vec::new(),
             drag: None,
             settings: None,
             props: None,
@@ -1411,6 +1414,27 @@ impl App {
             ui.close();
         }
         ui.separator();
+        if self.multi_sel.len() >= 2 && ui.button(tr("Basic.Main.GroupItems")).clicked() {
+            let ids = self.multi_sel.clone();
+            let name = self.unique_name("グループ");
+            let gid = self.with_coll(|c| c.group_items(&scene, &ids, &name));
+            self.selected_item = gid;
+            self.multi_sel.clear();
+            ui.close();
+        }
+        let is_group = {
+            let c = self.engine.shared.collection.lock();
+            c.scene(&scene)
+                .and_then(|s| s.items.iter().find(|i| i.id == id))
+                .and_then(|i| c.source(&i.source))
+                .map(|s| s.id == "group")
+                .unwrap_or(false)
+        };
+        if is_group && ui.button(tr("Basic.Main.Ungroup")).clicked() {
+            self.with_coll(|c| c.ungroup(&scene, id));
+            self.selected_item = None;
+            ui.close();
+        }
         ui.menu_button(tr("Basic.MainMenu.Edit.Order"), |ui| {
             self.order_menu(ui, id)
         });

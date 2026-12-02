@@ -238,11 +238,18 @@ impl SceneCollection {
             transition_duration_ms: i(&root, "transition_duration", 300) as u32,
             ..Default::default()
         };
+        // OBS keeps groups in their own "groups" array; they are scenes too
         for sv in root
             .get("sources")
             .and_then(|x| x.as_array())
             .into_iter()
             .flatten()
+            .chain(
+                root.get("groups")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten(),
+            )
         {
             let src = load_source(sv);
             if matches!(src.kind, SourceKind::Scene | SourceKind::Group) {
@@ -303,6 +310,7 @@ impl SceneCollection {
                     | "current_transition"
                     | "transition_duration"
                     | "transitions"
+                    | "groups"
             ) {
                 c.extra.insert(k.clone(), v.clone());
             }
@@ -358,8 +366,13 @@ impl SceneCollection {
 
     pub fn to_json(&self) -> Value {
         let mut sources = Vec::new();
+        let mut groups = Vec::new();
         for src in &self.sources {
-            sources.push(self.source_json(src));
+            if src.kind == SourceKind::Group {
+                groups.push(self.source_json(src));
+            } else {
+                sources.push(self.source_json(src));
+            }
         }
         let mut root = self.extra.clone();
         for (k, src) in &self.global_audio {
@@ -368,6 +381,7 @@ impl SceneCollection {
         root.insert("name".into(), json!(self.name));
 
         root.insert("sources".into(), Value::Array(sources));
+        root.insert("groups".into(), Value::Array(groups));
         root.insert(
             "scene_order".into(),
             Value::Array(
@@ -457,6 +471,87 @@ impl SceneCollection {
         self.scene_order.insert(pos, to.to_string());
     }
 
+    /// OBS "選択項目をグループ化": move items into a new group (identity
+    /// transform, so nothing moves on screen). Returns the group item id.
+    pub fn group_items(&mut self, scene: &str, ids: &[i64], name: &str) -> Option<i64> {
+        if ids.is_empty() || self.source(name).is_some() {
+            return None;
+        }
+        let sc = self.scene_mut(scene)?;
+        let top = sc.items.iter().rposition(|i| ids.contains(&i.id))?;
+        let moved: Vec<SceneItem> = sc
+            .items
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .cloned()
+            .collect();
+        let mut group = Scene::new(name);
+        for mut it in moved {
+            it.id = group.next_id;
+            group.next_id += 1;
+            group.items.push(it);
+        }
+        let mut gi = SceneItem::new(sc.next_id, name);
+        sc.next_id += 1;
+        let gid = gi.id;
+        gi.visible = true;
+        let insert_at = top + 1
+            - sc.items[..=top]
+                .iter()
+                .filter(|i| ids.contains(&i.id))
+                .count();
+        sc.items.retain(|i| !ids.contains(&i.id));
+        sc.items.insert(insert_at.min(sc.items.len()), gi);
+        self.sources.push(Source::new("group", name));
+        self.scenes.push(group);
+        Some(gid)
+    }
+
+    /// OBS "グループ解除": put the group's items back where the group was.
+    pub fn ungroup(&mut self, scene: &str, group_item: i64) -> bool {
+        let Some(sc) = self.scene(scene) else {
+            return false;
+        };
+        let Some(gi) = sc.items.iter().find(|i| i.id == group_item).cloned() else {
+            return false;
+        };
+        if self.source(&gi.source).map(|s| s.kind) != Some(SourceKind::Group) {
+            return false;
+        }
+        let inner = self
+            .scene(&gi.source)
+            .map(|g| g.items.clone())
+            .unwrap_or_default();
+        let sc = self.scene_mut(scene).unwrap();
+        let at = sc.items.iter().position(|i| i.id == group_item).unwrap();
+        sc.items.remove(at);
+        for (k, mut it) in inner.into_iter().enumerate() {
+            // compose the group's translation and scale (rotation is rare for groups)
+            it.pos = crate::Vec2::new(
+                gi.pos.x + it.pos.x * gi.scale.x,
+                gi.pos.y + it.pos.y * gi.scale.y,
+            );
+            it.scale = crate::Vec2::new(it.scale.x * gi.scale.x, it.scale.y * gi.scale.y);
+            it.rot += gi.rot;
+            it.visible = it.visible && gi.visible;
+            it.id = sc.next_id;
+            sc.next_id += 1;
+            it.last_width = u32::MAX;
+            sc.items.insert(at + k, it);
+        }
+        let name = gi.source.clone();
+        // the group source goes away when no scene uses it anymore
+        if !self
+            .scenes
+            .iter()
+            .any(|s| s.items.iter().any(|i| i.source == name))
+        {
+            self.scenes.retain(|s| s.name != name);
+            self.sources.retain(|s| s.name != name);
+        }
+        true
+    }
+
     pub fn remove_scene(&mut self, name: &str) {
         self.scenes.retain(|s| s.name != name);
         self.sources.retain(|s| s.name != name);
@@ -520,6 +615,36 @@ impl SceneCollection {
         };
         c.add_scene("Scene");
         c
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    #[test]
+    fn group_and_ungroup_keep_items() {
+        let mut c = SceneCollection::new_default("t");
+        let sc = c.scene_order[0].clone();
+        c.sources.push(Source::new("color_source_v3", "a"));
+        c.sources.push(Source::new("color_source_v3", "b"));
+        let a = c.scene_mut(&sc).unwrap().add("a").id;
+        c.scene_mut(&sc).unwrap().item_mut(a).unwrap().pos = crate::Vec2::new(10.0, 20.0);
+        let b = c.scene_mut(&sc).unwrap().add("b").id;
+        let g = c.group_items(&sc, &[a, b], "グループ").unwrap();
+        assert_eq!(c.scene(&sc).unwrap().items.len(), 1);
+        assert_eq!(c.scene("グループ").unwrap().items.len(), 2);
+        let json = c.to_json();
+        assert_eq!(json["groups"].as_array().unwrap().len(), 1);
+        let back = SceneCollection::from_json(&json.to_string()).unwrap();
+        assert_eq!(back.scene("グループ").unwrap().items.len(), 2);
+        assert!(c.ungroup(&sc, g));
+        let items = &c.scene(&sc).unwrap().items;
+        assert_eq!(
+            items.iter().map(|i| i.source.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(items[0].pos, crate::Vec2::new(10.0, 20.0));
+        assert!(c.source("グループ").is_none());
     }
 }
 

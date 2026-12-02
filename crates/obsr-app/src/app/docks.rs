@@ -764,6 +764,37 @@ impl App {
             (items, scene)
         };
         let sel = self.selected_item;
+        let multi = self.multi_sel.clone();
+        let mut child_toggle: Vec<(String, i64)> = Vec::new();
+        let children: std::collections::HashMap<String, Vec<(i64, String, bool, String)>> = {
+            let c = self.engine.shared.collection.lock();
+            items
+                .iter()
+                .filter(|it| it.4 == "group")
+                .map(|it| {
+                    let kids = c
+                        .scene(&it.1)
+                        .map(|g| {
+                            g.items
+                                .iter()
+                                .rev()
+                                .map(|i| {
+                                    (
+                                        i.id,
+                                        i.source.clone(),
+                                        i.visible,
+                                        c.source(&i.source)
+                                            .map(|s| s.id.clone())
+                                            .unwrap_or_default(),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (it.1.clone(), kids)
+                })
+                .collect()
+        };
         let show_icons = self.show_source_icons;
         let mut act: Vec<(i64, u8)> = Vec::new();
         let mut tb_act: Vec<(i64, u8)> = Vec::new();
@@ -832,8 +863,11 @@ impl App {
                             }
                         }
                         for (id, name, visible, locked, sid) in &items {
-                            let (r, resp) =
-                                list_item(ui, sel == Some(*id), ui.scope_id().with(("src", id)));
+                            let (r, resp) = list_item(
+                                ui,
+                                sel == Some(*id) || multi.contains(id),
+                                ui.scope_id().with(("src", id)),
+                            );
                             let mut x = 6.0;
                             if show_icons {
                                 icons::img(icons::for_source(sid), 16.0).paint_at(
@@ -882,7 +916,12 @@ impl App {
                             ) {
                                 act.push((*id, 8));
                             }
-                            if resp.clicked() || resp.secondary_clicked() {
+                            let ctrl = ui.input(|i| i.modifiers.ctrl);
+                            if resp.clicked() && ctrl {
+                                act.push((*id, 9)); // toggle multi-selection
+                            } else if resp.clicked()
+                                || (resp.secondary_clicked() && !multi.contains(id))
+                            {
                                 act.push((*id, 0));
                             }
                             if resp.double_clicked() {
@@ -890,6 +929,51 @@ impl App {
                             }
                             if resp.secondary_clicked() {
                                 ctx_menu_for = Some(*id);
+                            }
+                            // group children, indented (SourceTree)
+                            if sid == "group" {
+                                for (cid, cname, cvis, csid) in
+                                    children.get(name).cloned().unwrap_or_default()
+                                {
+                                    let (r, _) = list_item(
+                                        ui,
+                                        false,
+                                        ui.scope_id().with(("child", name, cid)),
+                                    );
+                                    let mut x = 30.0;
+                                    if show_icons {
+                                        icons::img(icons::for_source(&csid), 16.0).paint_at(
+                                            ui,
+                                            Rect::from_min_size(
+                                                Pos2::new(r.min.x + 30.0, r.center().y - 8.0),
+                                                EVec2::splat(16.0),
+                                            ),
+                                        );
+                                        x += 22.0;
+                                    }
+                                    row_text(
+                                        ui,
+                                        r,
+                                        x,
+                                        &cname,
+                                        if cvis { TEXT } else { TEXT_MUTED },
+                                    );
+                                    let eye = Rect::from_center_size(
+                                        Pos2::new(r.max.x - 40.0, r.center().y),
+                                        EVec2::splat(22.0),
+                                    );
+                                    if icon_check(
+                                        ui,
+                                        eye,
+                                        cvis,
+                                        icons::visible(),
+                                        icons::invisible(),
+                                        ui.scope_id().with(("ceye", name, cid)),
+                                        &cname,
+                                    ) {
+                                        child_toggle.push((name.clone(), cid));
+                                    }
+                                }
                             }
                         }
                         let rest = ui.available_rect_before_wrap();
@@ -907,6 +991,13 @@ impl App {
             if show_tb { Some(&mut toolbar) } else { None },
         );
         act.extend(tb_act);
+        for (group, cid) in child_toggle {
+            self.with_coll(|c| {
+                if let Some(it) = c.scene_mut(&group).and_then(|s| s.item_mut(cid)) {
+                    it.visible = !it.visible;
+                }
+            });
+        }
         let popup_id = ui.scope_id().with("src-ctx");
         if let Some(id) = ctx_menu_for {
             self.ctx_item = Some(id);
@@ -931,7 +1022,23 @@ impl App {
             });
         for (id, a) in act {
             match a {
-                0 => self.selected_item = (id >= 0).then_some(id),
+                0 => {
+                    self.selected_item = (id >= 0).then_some(id);
+                    self.multi_sel = (id >= 0).then_some(vec![id]).unwrap_or_default();
+                }
+                9 => {
+                    if let Some(p) = self.multi_sel.iter().position(|x| *x == id) {
+                        self.multi_sel.remove(p);
+                    } else {
+                        if self.multi_sel.is_empty() {
+                            if let Some(s) = self.selected_item {
+                                self.multi_sel.push(s);
+                            }
+                        }
+                        self.multi_sel.push(id);
+                    }
+                    self.selected_item = Some(id);
+                }
                 1 => {
                     self.selected_item = Some(id);
                     if let Some(n) = self.selected_source_name() {
