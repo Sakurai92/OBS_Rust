@@ -401,6 +401,7 @@ impl Paths {
             g.snap_distance = v;
         }
         g.projector_on_top = b("ProjectorAlwaysOnTop", g.projector_on_top);
+        g.swap_scenes = b("SwapScenesMode", g.swap_scenes);
         if let Some(t) = ini.get("Appearance", "Theme") {
             g.theme = t.to_string();
         }
@@ -425,6 +426,7 @@ impl Paths {
         set("SourceSnapping", g.source_snapping);
         set("CenterSnapping", g.center_snapping);
         set("ProjectorAlwaysOnTop", g.projector_on_top);
+        set("SwapScenesMode", g.swap_scenes);
         ini.set("BasicWindow", "SnapDistance", g.snap_distance);
         ini.set("Appearance", "Theme", &g.theme);
         let _ = std::fs::write(&self.global_ini, ini.to_string());
@@ -479,6 +481,8 @@ pub struct GeneralSettings {
     pub projector_on_top: bool,
     /// OBS theme id ([Appearance] Theme), e.g. com.obsproject.Yami.Grey
     pub theme: String,
+    /// QuickTransitions.SwapScenes ([BasicWindow] SwapScenesMode)
+    pub swap_scenes: bool,
 }
 
 impl Default for GeneralSettings {
@@ -500,6 +504,7 @@ impl Default for GeneralSettings {
             center_snapping: false,
             projector_on_top: false,
             theme: "com.obsproject.Yami.Original".into(),
+            swap_scenes: true,
         }
     }
 }

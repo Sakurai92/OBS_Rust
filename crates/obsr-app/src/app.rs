@@ -883,14 +883,9 @@ impl App {
                     self.canvas_view(ui, t.as_ref(), true);
                 });
                 ui.vertical(|ui| {
-                    ui.add_space(h / 2.0 - 20.0);
-                    if ui
-                        .add_sized([80.0, 32.0], egui::Button::new("トランジション"))
-                        .clicked()
-                    {
-                        let s = self.engine.shared.collection.lock().current_scene.clone();
-                        self.engine.transition_to(&s);
-                    }
+                    ui.set_width(90.0);
+                    ui.add_space((h / 2.0 - 120.0).max(0.0));
+                    self.studio_controls(ui);
                 });
                 ui.allocate_ui(EVec2::new(ui.available_width(), h), |ui| {
                     ui.vertical_centered(|ui| ui.strong("番組"));
@@ -901,6 +896,118 @@ impl App {
         } else {
             let t = self.preview.clone();
             self.canvas_view(ui, t.as_ref(), true);
+        }
+    }
+
+    /// Studio mode middle column (OBSBasic programOptions): transition
+    /// button, quick transitions, T-bar.
+    fn studio_controls(&mut self, ui: &mut egui::Ui) {
+        use crate::locale::tr;
+        let (preview, program, mut quick, transitions) = {
+            let c = self.engine.shared.collection.lock();
+            (
+                c.current_scene.clone(),
+                c.current_program_scene.clone(),
+                quick_transitions(&c),
+                c.transitions
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let do_transition = |app: &mut App, name: Option<&str>, dur: Option<u32>| {
+            app.engine.transition_with(&preview, name, dur);
+            if app.general.swap_scenes && preview != program {
+                let p = program.clone();
+                app.with_coll(|c| {
+                    if c.scene(&p).is_some() {
+                        c.current_scene = p;
+                    }
+                });
+            }
+        };
+        if ui
+            .add_sized([86.0, 32.0], egui::Button::new(tr("Transition")))
+            .clicked()
+        {
+            do_transition(self, None, None);
+        }
+        ui.horizontal(|ui| {
+            ui.menu_button("⚙", |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.general.swap_scenes,
+                        tr("QuickTransitions.SwapScenes"),
+                    )
+                    .changed()
+                {
+                    self.paths.save_general(&self.general);
+                }
+            });
+            ui.menu_button("+", |ui| {
+                for n in &transitions {
+                    if ui.button(n).clicked() {
+                        let id = quick.iter().map(|q| q.2).max().unwrap_or(0) + 1;
+                        quick.push((n.clone(), 300, id));
+                        let q = quick.clone();
+                        self.with_coll(|c| store_quick_transitions(c, &q));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        ui.label(egui::RichText::new(tr("QuickTransitions")).small());
+        let mut remove = None;
+        for (i, (name, dur, _)) in quick.iter_mut().enumerate() {
+            let label = if name == "Cut" || name == "カット" {
+                name.clone()
+            } else {
+                format!("{name} ({dur}ms)")
+            };
+            let r = ui.add_sized([86.0, 24.0], egui::Button::new(label));
+            if r.clicked() {
+                do_transition(self, Some(name.as_str()), Some(*dur));
+            }
+            let mut changed = false;
+            r.context_menu(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Basic.TransitionDuration"));
+                    changed |= ui
+                        .add(egui::DragValue::new(dur).range(50..=20000).suffix(" ms"))
+                        .changed();
+                });
+                if ui.button(tr("Remove")).clicked() {
+                    remove = Some(i);
+                    ui.close();
+                }
+            });
+            if changed {
+                let q = quick.clone();
+                self.with_coll(|c| store_quick_transitions(c, &q));
+                break;
+            }
+        }
+        if let Some(i) = remove {
+            quick.remove(i);
+            self.with_coll(|c| store_quick_transitions(c, &quick));
+        }
+        // T-bar (OBS 27+): drag to the end to finish, back to the start to cancel
+        ui.add_space(8.0);
+        let mut v = self.engine.tbar().unwrap_or(0.0);
+        let r = ui.add(
+            egui::Slider::new(&mut v, 0.0..=1.0)
+                .show_value(false)
+                .vertical(),
+        );
+        if r.dragged() || r.changed() {
+            self.engine.set_tbar(Some(v));
+        }
+        if r.drag_stopped()
+            || (!r.dragged()
+                && self.engine.tbar().is_some()
+                && !ui.ctx().input(|i| i.pointer.any_down()))
+        {
+            self.engine.set_tbar(None);
         }
     }
 
@@ -1485,6 +1592,71 @@ impl App {
             self.selected_item = None;
             ui.close();
         }
+        for (show, key, label) in [
+            (true, "show_transition", tr("ShowTransition")),
+            (false, "hide_transition", tr("HideTransition")),
+        ] {
+            let _ = show;
+            let cur = {
+                let c = self.engine.shared.collection.lock();
+                c.scene(&scene)
+                    .and_then(|s| s.items.iter().find(|i| i.id == id))
+                    .and_then(|i| i.extra.get(key).cloned())
+                    .unwrap_or_default()
+            };
+            let cur_id = cur
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut dur = cur
+                .get("duration")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(300)
+                .max(1) as u32;
+            let mut pick: Option<&str> = None;
+            let mut dur_changed = false;
+            ui.menu_button(label, |ui| {
+                for (tid, l) in [
+                    ("", "なし"),
+                    ("cut_transition", "カット"),
+                    ("fade_transition", "フェード"),
+                    ("swipe_transition", "スワイプ"),
+                    ("slide_transition", "スライド"),
+                ] {
+                    if ui.radio(cur_id == tid, l).clicked() {
+                        pick = Some(tid);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(tr("Basic.TransitionDuration"));
+                    dur_changed = ui
+                        .add(
+                            egui::DragValue::new(&mut dur)
+                                .range(50..=20000)
+                                .suffix(" ms"),
+                        )
+                        .changed();
+                });
+            });
+            if pick.is_some() || dur_changed {
+                let tid = pick.map(String::from).unwrap_or(cur_id);
+                let sc = scene.clone();
+                self.with_coll(|c| {
+                    if let Some(it) = c.scene_mut(&sc).and_then(|s| s.items.iter_mut().find(|i| i.id == id)) {
+                        let v = if tid.is_empty() {
+                            serde_json::json!({"duration": dur})
+                        } else {
+                            serde_json::json!({"id": tid, "versioned_id": tid, "name": tid, "transition": {}, "duration": dur})
+                        };
+                        it.extra.insert(key.into(), v);
+                    }
+                });
+            }
+        }
+        ui.separator();
         if let Some(n) = self.selected_source_name() {
             if ui.button(tr("Projector.Open.Source")).clicked() {
                 self.open_projector(obsr_win::ViewTarget::Source(n.clone()));
@@ -2863,6 +3035,65 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
         ],
         s,
     );
+}
+
+/// OBS' "quick_transitions" (name, duration ms, id) from the collection;
+/// defaults like a new OBS collection (Cut, Fade 300 ms).
+fn quick_transitions(c: &SceneCollection) -> Vec<(String, u32, i64)> {
+    match c.extra.get("quick_transitions").and_then(|v| v.as_array()) {
+        Some(a) => a
+            .iter()
+            .filter(|q| {
+                !q.get("fade_to_black")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .filter_map(|q| {
+                Some((
+                    q.get("name")?.as_str()?.to_string(),
+                    q.get("duration").and_then(|v| v.as_u64()).unwrap_or(300) as u32,
+                    q.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                ))
+            })
+            .collect(),
+        None => {
+            let name = |id: &str, d: &str| {
+                c.transitions
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| d.into())
+            };
+            vec![
+                (name("cut_transition", "Cut"), 300, 1),
+                (name("fade_transition", "Fade"), 300, 2),
+            ]
+        }
+    }
+}
+
+fn store_quick_transitions(c: &mut SceneCollection, q: &[(String, u32, i64)]) {
+    // keep OBS' fade-to-black entries untouched
+    let mut arr: Vec<serde_json::Value> = c
+        .extra
+        .get("quick_transitions")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|x| {
+                    x.get("fade_to_black")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for (n, d, id) in q {
+        arr.push(serde_json::json!({"name": n, "duration": d, "hotkeys": [], "id": id, "fade_to_black": false}));
+    }
+    c.extra
+        .insert("quick_transitions".into(), serde_json::Value::Array(arr));
 }
 
 fn source_any_mut<'a>(c: &'a mut SceneCollection, name: &str) -> Option<&'a mut Source> {

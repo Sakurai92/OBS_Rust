@@ -95,6 +95,8 @@ struct Transition {
     start: u64,
     duration: u64,
     kind: TransitionKind,
+    /// T-bar position while the user drags it
+    manual: Option<f32>,
 }
 
 const REPLAY_SEGMENT_SECS: u32 = 2;
@@ -490,22 +492,26 @@ impl Engine {
 
     /// Scene switch with the current transition (port of TransitionToScene).
     pub fn transition_to(&self, scene: &str) {
+        self.transition_with(scene, None, None);
+    }
+
+    /// Transition with another transition / duration (quick transitions).
+    pub fn transition_with(&self, scene: &str, name: Option<&str>, duration_ms: Option<u32>) {
         let mut c = self.shared.collection.lock();
         if c.current_program_scene == scene {
             return;
         }
         let from = std::mem::replace(&mut c.current_program_scene, scene.to_string());
-        let tr = c
-            .transitions
-            .iter()
-            .find(|t| t.name == c.current_transition)
-            .cloned();
+        let tname = name
+            .map(String::from)
+            .unwrap_or_else(|| c.current_transition.clone());
+        let tr = c.transitions.iter().find(|t| t.name == tname).cloned();
         let kind = match &tr {
             Some(t) => TransitionKind::from_obs(&t.id, &t.settings),
             // collections without a transitions list: "Fade" is fade, "Cut" is cut
-            None => (c.current_transition != "Cut").then_some(TransitionKind::Fade),
+            None => (tname != "Cut" && tname != "カット").then_some(TransitionKind::Fade),
         };
-        let mut dur = c.transition_duration_ms as u64 * 1_000_000;
+        let mut dur = duration_ms.unwrap_or(c.transition_duration_ms) as u64 * 1_000_000;
         let settings = tr.as_ref().map(|t| t.settings.clone()).unwrap_or_default();
         drop(c);
         // stinger: the transition lasts as long as the video; cut at the transition point
@@ -545,7 +551,65 @@ impl Engine {
             start: now_ns(),
             duration: dur,
             kind,
+            manual: None,
         });
+    }
+
+    /// Studio mode T-bar: `Some(0..=1)` while dragging, `None` on release.
+    /// Reaching the end finishes the transition; releasing at 0 cancels it.
+    pub fn set_tbar(&self, v: Option<f32>) {
+        // lock order: collection, then transition (same as the render loop)
+        let mut c = self.shared.collection.lock();
+        let mut tr = self.shared.transition.lock();
+        match v {
+            Some(p) => {
+                let p = p.clamp(0.0, 1.0);
+                if let Some(t) = tr.as_mut() {
+                    t.manual = Some(p);
+                } else if p > 0.0 {
+                    let to = c.current_scene.clone();
+                    if to == c.current_program_scene {
+                        return;
+                    }
+                    let from = std::mem::replace(&mut c.current_program_scene, to.clone());
+                    let t = c
+                        .transitions
+                        .iter()
+                        .find(|t| t.name == c.current_transition)
+                        .cloned();
+                    let kind = t
+                        .and_then(|t| TransitionKind::from_obs(&t.id, &t.settings))
+                        .filter(|k| !matches!(k, TransitionKind::Stinger { .. }))
+                        .unwrap_or(TransitionKind::Fade);
+                    *tr = Some(Transition {
+                        from,
+                        to,
+                        start: now_ns(),
+                        duration: 1,
+                        kind,
+                        manual: Some(p),
+                    });
+                }
+            }
+            None => {
+                if let Some(t) = tr.as_ref().filter(|t| t.manual.is_some()) {
+                    if t.manual.unwrap_or(0.0) <= 0.001 {
+                        c.current_program_scene = t.from.clone();
+                    }
+                    if t.manual.unwrap_or(0.0) <= 0.001 || t.manual.unwrap_or(0.0) >= 0.999 {
+                        *tr = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn tbar(&self) -> Option<f32> {
+        self.shared
+            .transition
+            .lock()
+            .as_ref()
+            .and_then(|t| t.manual)
     }
 }
 
@@ -743,6 +807,98 @@ fn video_filters(src: &obsr_core::Source) -> Vec<VideoFilter> {
         .collect()
 }
 
+struct ItemAnim {
+    show: bool,
+    start: u64,
+    dur: u64,
+    /// slide/swipe direction (unit vector), None = fade
+    dir: Option<(f32, f32)>,
+}
+
+thread_local! {
+    /// scene item show/hide transitions (render thread only)
+    static ITEM_VIS: std::cell::RefCell<HashMap<(String, i64), bool>> = Default::default();
+    static ITEM_ANIMS: std::cell::RefCell<HashMap<(String, i64), ItemAnim>> = Default::default();
+}
+
+/// OBS scene item show/hide transitions ("show_transition" / "hide_transition"
+/// in the item JSON): detects visibility changes and returns the item's
+/// (opacity, offset) while its transition runs. Fade and cut are exact;
+/// slide/swipe move the item in/out; other transitions fade.
+fn item_anim(
+    scene: &str,
+    id: i64,
+    visible: bool,
+    extra: &serde_json::Map<String, serde_json::Value>,
+    canvas: (u32, u32),
+) -> Option<(f32, (f32, f32))> {
+    let key = (scene.to_string(), id);
+    let prev = ITEM_VIS.with(|v| v.borrow_mut().insert(key.clone(), visible));
+    if prev.is_some_and(|p| p != visible) {
+        let t = extra.get(if visible {
+            "show_transition"
+        } else {
+            "hide_transition"
+        });
+        let tid = t
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !tid.is_empty() && tid != "cut_transition" {
+            let dur = t
+                .and_then(|t| t.get("duration"))
+                .and_then(|v| v.as_u64())
+                .filter(|d| *d > 0)
+                .unwrap_or(300);
+            let dir = matches!(tid, "slide_transition" | "swipe_transition").then(|| {
+                let d = t
+                    .and_then(|t| t.get("transition"))
+                    .and_then(|s| s.get("direction"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("left");
+                match d {
+                    "right" => (-1.0, 0.0),
+                    "up" => (0.0, 1.0),
+                    "down" => (0.0, -1.0),
+                    _ => (1.0, 0.0),
+                }
+            });
+            ITEM_ANIMS.with(|a| {
+                a.borrow_mut().insert(
+                    key.clone(),
+                    ItemAnim {
+                        show: visible,
+                        start: now_ns(),
+                        dur: dur * 1_000_000,
+                        dir,
+                    },
+                );
+            });
+        } else {
+            ITEM_ANIMS.with(|a| a.borrow_mut().remove(&key));
+        }
+    }
+    ITEM_ANIMS.with(|a| {
+        let mut a = a.borrow_mut();
+        let an = a.get(&key)?;
+        let p = ((now_ns() - an.start) as f64 / an.dur.max(1) as f64) as f32;
+        if p >= 1.0 || an.show != visible {
+            a.remove(&key);
+            return None;
+        }
+        let alpha = if an.show { p } else { 1.0 - p };
+        let off = match an.dir {
+            Some((dx, dy)) => {
+                // show: comes in moving along dir; hide: leaves along -dir... OBS slides keep the direction
+                let k = if an.show { 1.0 - p } else { -p };
+                (dx * k * canvas.0 as f32, dy * k * canvas.1 as f32)
+            }
+            None => (0.0, 0.0),
+        };
+        Some((if an.dir.is_some() { 1.0 } else { alpha }, off))
+    })
+}
+
 /// Update transforms and flatten a scene, recursing into nested scenes.
 #[allow(clippy::too_many_arguments)]
 fn flatten(
@@ -763,9 +919,13 @@ fn flatten(
     };
     let n = c.scenes[sc].items.len();
     for idx in 0..n {
-        let (src_name, visible) = {
+        let (src_name, visible, anim) = {
             let it = &c.scenes[sc].items[idx];
-            (it.source.clone(), it.visible)
+            (
+                it.source.clone(),
+                it.visible,
+                item_anim(scene, it.id, it.visible, &it.extra, canvas),
+            )
         };
         let Some(src) = c.source(&src_name).cloned() else {
             continue;
@@ -786,16 +946,21 @@ fn flatten(
         if it.needs_update(w, h) || it.box_scale == obsr_core::Vec2::ZERO {
             it.update_transform(w, h);
         }
-        if !visible || !src.enabled {
+        if (!visible && anim.is_none()) || !src.enabled {
             continue;
         }
+        let (anim_alpha, anim_off) = anim.unwrap_or((1.0, (0.0, 0.0)));
+        let opacity = opacity * anim_alpha;
         // An input that has not produced a frame yet has size 0. It must still be
         // listed so the graphics thread creates it (otherwise captures, cameras,
         // images and text never start); it is simply not drawn until it has a frame.
         if (w == 0 || h == 0) && !is_input_id(&src.id) {
             continue;
         }
-        let transform = it.draw_transform.then(parent);
+        let transform = it
+            .draw_transform
+            .then(parent)
+            .translate(anim_off.0, anim_off.1);
         let crop = it.total_crop();
         let (filter, blend) = (it.scale_filter, it.blend);
         match src.kind {
@@ -1055,9 +1220,10 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             let program = c.current_program_scene.clone();
             let mut tr = shared.transition.lock();
             if let Some(t) = tr.as_ref() {
-                let progress =
-                    ((now_ns() - t.start) as f64 / t.duration.max(1) as f64).min(1.0) as f32;
-                if progress >= 1.0 {
+                let progress = t.manual.unwrap_or(
+                    ((now_ns() - t.start) as f64 / t.duration.max(1) as f64).min(1.0) as f32,
+                );
+                if progress >= 1.0 && t.manual.is_none() {
                     *tr = None;
                 } else {
                     let (from, to) = (t.from.clone(), t.to.clone());

@@ -96,6 +96,9 @@ pub struct SceneItem {
     pub crop: Crop,
     pub scale_filter: ScaleFilter,
     pub blend: BlendType,
+    /// Keys not interpreted here (show_transition, hide_transition,
+    /// private_settings, ...), written back unchanged.
+    pub extra: serde_json::Map<String, serde_json::Value>,
 
     // ---- derived state (update_transform) ----
     pub bounds_crop: Crop,
@@ -125,6 +128,7 @@ impl SceneItem {
             crop: Crop::default(),
             scale_filter: ScaleFilter::Disable,
             blend: BlendType::Normal,
+            extra: serde_json::Map::new(),
             bounds_crop: Crop::default(),
             draw_transform: Affine2::IDENTITY,
             box_transform: Affine2::IDENTITY,
