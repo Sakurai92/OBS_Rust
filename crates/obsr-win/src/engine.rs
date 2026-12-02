@@ -550,9 +550,15 @@ impl Engine {
                                 .unwrap_or(0.0)
                                 / 1000.0
                         };
+                        let matte =
+                            match TransitionKind::from_obs("obs_stinger_transition", &settings) {
+                                Some(TransitionKind::Stinger { matte, .. }) => matte,
+                                _ => None,
+                            };
                         Some(TransitionKind::Stinger {
                             path,
                             point: (point_s / len).clamp(0.0, 1.0) as f32,
+                            matte,
                         })
                     }
                     None => Some(TransitionKind::Fade),
@@ -1192,6 +1198,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let mut last_preview = 0u64;
     let mut mv_index = 0usize;
     let mut stinger: Option<(String, MediaSource)> = None;
+    let mut matte_src: Option<MediaSource> = None;
     let mut preview_serial = 0u64;
 
     while !shared.stop.load(Ordering::Relaxed) {
@@ -1385,7 +1392,94 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         }
 
         // ---- draw program (with transition) and studio preview
-        if let Some((TransitionKind::Stinger { path, point }, t)) = &trans {
+        if let Some((
+            TransitionKind::Stinger {
+                path,
+                point,
+                matte: Some((layout, mpath, invert)),
+            },
+            t,
+        )) = &trans
+        {
+            // track matte: the matte mixes the two scenes, the color part goes on top
+            if stinger.as_ref().map(|s| &s.0 != path).unwrap_or(true) {
+                let mut settings = serde_json::Map::new();
+                settings.insert("local_file".into(), path.clone().into());
+                stinger = Some((
+                    path.clone(),
+                    MediaSource::new(&dev, STINGER_SOURCE, &settings),
+                ));
+                matte_src = (*layout == 2 && !mpath.is_empty()).then(|| {
+                    let mut ms = serde_json::Map::new();
+                    ms.insert("local_file".into(), mpath.clone().into());
+                    ms.insert("is_track_matte".into(), true.into());
+                    MediaSource::new(&dev, "__stinger_matte__", &ms)
+                });
+            }
+            let _ = (point, t);
+            let overlay = stinger.as_mut().and_then(|s| s.1.frame());
+            let matte_frame = if *layout == 2 {
+                matte_src.as_mut().and_then(|m| m.frame())
+            } else {
+                overlay.clone()
+            };
+            comp.render_scene(Canvas::TransA, &draw_list(&a, &frames))?;
+            comp.render_scene(Canvas::TransB, &draw_list(&b, &frames))?;
+            let uv = match layout {
+                0 => [0.5, 0.0, 0.5, 1.0],
+                1 => [0.0, 0.5, 1.0, 0.5],
+                _ => [0.0, 0.0, 1.0, 1.0],
+            };
+            match &matte_frame {
+                Some((m, _, _, _)) => comp.stinger_matte(m, uv, *invert)?,
+                None => comp.render_scene(Canvas::Program, &draw_list(&a, &frames))?,
+            }
+            if let (Some((tex, w, h, alpha)), true) = (&overlay, *layout != 3) {
+                let (cw, ch, crop) = match layout {
+                    0 => (
+                        *w / 2,
+                        *h,
+                        Crop {
+                            left: 0,
+                            top: 0,
+                            right: *w - *w / 2,
+                            bottom: 0,
+                        },
+                    ),
+                    1 => (
+                        *w,
+                        *h / 2,
+                        Crop {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: *h - *h / 2,
+                        },
+                    ),
+                    _ => (*w, *h, Crop::default()),
+                };
+                comp.draw_over(
+                    Canvas::Program,
+                    &[DrawItem {
+                        source: DrawSource::Texture {
+                            texture: tex,
+                            width: *w,
+                            height: *h,
+                        },
+                        transform: Affine2::IDENTITY.scale(
+                            canvas.0 as f32 / cw.max(1) as f32,
+                            canvas.1 as f32 / ch.max(1) as f32,
+                        ),
+                        crop,
+                        filter: ScaleFilter::Bilinear,
+                        blend: BlendType::Normal,
+                        opacity: 1.0,
+                        alpha: *alpha,
+                    }],
+                )?;
+            }
+        } else if let Some((TransitionKind::Stinger { path, point, .. }, t)) = &trans {
+            matte_src = None;
             if stinger.as_ref().map(|s| &s.0 != path).unwrap_or(true) {
                 let mut settings = serde_json::Map::new();
                 settings.insert("local_file".into(), path.clone().into());
@@ -1416,11 +1510,13 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             comp.release_transition();
         } else if let Some((kind, t)) = &trans {
             stinger = None;
+            matte_src = None;
             comp.render_scene(Canvas::TransA, &draw_list(&a, &frames))?;
             comp.render_scene(Canvas::TransB, &draw_list(&b, &frames))?;
             comp.transition(kind, *t)?;
         } else {
             stinger = None;
+            matte_src = None;
             comp.render_scene(Canvas::Program, &draw_list(&prog, &frames))?;
             comp.release_transition();
         }

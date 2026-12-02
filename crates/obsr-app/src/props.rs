@@ -12,6 +12,8 @@ pub enum Kind {
     /// OBS 0xAABBGGRR colour; bool = has alpha
     Color(u32, bool),
     Choice(&'static [(&'static str, &'static str)], &'static str),
+    /// integer-valued list (OBS_COMBO_FORMAT_INT)
+    IntChoice(&'static [(i64, &'static str)], i64),
     File,
 }
 
@@ -57,6 +59,12 @@ const MASK_TYPES: &[(&str, &str)] = &[
 const NS_METHODS: &[(&str, &str)] = &[
     ("speex", "Speex (低品質、CPU使用率低)"),
     ("rnnoise", "RNNoise (高品質、CPU使用率高)"),
+];
+const MATTE_LAYOUTS: &[(i64, &str)] = &[
+    (0, "横並び (スティンガー左, マット右)"),
+    (1, "縦並び (スティンガー上, マット下)"),
+    (2, "別のファイル"),
+    (3, "マスクのみ"),
 ];
 const DETECTORS: &[(&str, &str)] = &[("RMS", "RMS"), ("peak", "ピーク")];
 const PRESETS: &[(&str, &str)] = &[("expander", "エキスパンダー"), ("gate", "ゲート")];
@@ -290,6 +298,18 @@ pub fn params(id: &str) -> Vec<Param> {
                 "トランジションポイント (ミリ秒)",
                 Int(0, 120_000, 0),
             ),
+            p("track_matte_enabled", "トラックマットを使用", Bool(false)),
+            p(
+                "track_matte_layout",
+                "レイアウト",
+                IntChoice(MATTE_LAYOUTS, 0),
+            ),
+            p(
+                "track_matte_path",
+                "トラックマット動画ファイル（別ファイル時）",
+                File,
+            ),
+            p("invert_matte", "マットを反転", Bool(false)),
         ],
         _ => vec![],
     }
@@ -387,6 +407,24 @@ pub fn edit(
                             .selected_text(label)
                             .show_ui(ui, |ui| {
                                 for (k, l) in opts {
+                                    if ui.selectable_label(cur == *k, *l).clicked() {
+                                        s.insert(prm.key.into(), (*k).into());
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    }
+                    Kind::IntChoice(opts, d) => {
+                        let cur = s.get(prm.key).and_then(|v| v.as_i64()).unwrap_or(d);
+                        let label = opts
+                            .iter()
+                            .find(|(k, _)| *k == cur)
+                            .map(|(_, l)| *l)
+                            .unwrap_or("");
+                        egui::ComboBox::from_id_salt((id_salt, prm.key))
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for (k, l) in opts.iter() {
                                     if ui.selectable_label(cur == *k, *l).clicked() {
                                         s.insert(prm.key.into(), (*k).into());
                                         changed = true;

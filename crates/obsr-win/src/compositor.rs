@@ -188,6 +188,17 @@ float4 ps_deinterlace(VOut i) : SV_Target {
     return (up + dn) * 0.5;
 }
 
+// stinger_matte_transition.effect: lerp(A, B, luma(matte)); fp0 = matte uv
+// offset/scale, fp1.x = invert
+float4 ps_matte(VOut i) : SV_Target {
+    float4 a = tex.Sample(samp, i.uv);
+    float4 b = tex2.Sample(samp, i.uv);
+    float3 m = lumatex.Sample(samp, fp0.xy + i.uv * fp0.zw).rgb;
+    float l = dot(m, float3(0.2126, 0.7152, 0.0722));
+    l = fp1.x > 0.5 ? 1.0 - l : l;
+    return lerp(a, b, l);
+}
+
 float4 ps_sharp(VOut i) : SV_Target {
     float2 px = fp0.yz;
     float4 E = tex.Sample(samp, i.uv);
@@ -355,6 +366,9 @@ pub enum TransitionKind {
     Stinger {
         path: String,
         point: f32,
+        /// track matte: (layout 0 side-by-side / 1 stacked / 2 separate file /
+        /// 3 mask only, separate matte file, invert)
+        matte: Option<(u8, String, bool)>,
     },
 }
 
@@ -415,7 +429,30 @@ impl TransitionKind {
                     return None;
                 }
                 // the cut point is resolved against the video length in Engine::transition_to
-                Self::Stinger { path, point: 0.5 }
+                let matte = s
+                    .get("track_matte_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    .then(|| {
+                        (
+                            s.get("track_matte_layout")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0)
+                                .clamp(0, 3) as u8,
+                            s.get("track_matte_path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            s.get("invert_matte")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        )
+                    });
+                Self::Stinger {
+                    path,
+                    point: 0.5,
+                    matte,
+                }
             }
             _ => return None,
         })
@@ -495,6 +532,7 @@ struct Shaders {
     ps_luma_key: ID3D11PixelShader,
     ps_lut: ID3D11PixelShader,
     ps_deinterlace: ID3D11PixelShader,
+    ps_matte: ID3D11PixelShader,
     ps_sharp: ID3D11PixelShader,
     ps_mask: ID3D11PixelShader,
     ps_transition: ID3D11PixelShader,
@@ -660,6 +698,7 @@ impl Compositor {
             ps_luma_key: ps("ps_luma_key")?,
             ps_lut: ps("ps_lut")?,
             ps_deinterlace: ps("ps_deinterlace")?,
+            ps_matte: ps("ps_matte")?,
             ps_sharp: ps("ps_sharp")?,
             ps_mask: ps("ps_mask")?,
             ps_transition: ps("ps_transition")?,
@@ -824,9 +863,49 @@ impl Compositor {
 
     /// render_main_texture: draw scene items bottom-to-top onto a canvas.
     pub fn render_scene(&mut self, canvas: Canvas, items: &[DrawItem]) -> Result<()> {
+        self.draw_items(canvas, items, true)
+    }
+
+    /// Draw on top of what the canvas already holds (stinger over the matte mix).
+    pub fn draw_over(&mut self, canvas: Canvas, items: &[DrawItem]) -> Result<()> {
+        self.draw_items(canvas, items, false)
+    }
+
+    /// Track matte: Program = lerp(TransA, TransB, luma(matte)); `uv` =
+    /// (u0, v0, du, dv) of the matte inside its texture.
+    pub fn stinger_matte(
+        &mut self,
+        matte: &ID3D11Texture2D,
+        uv: [f32; 4],
+        invert: bool,
+    ) -> Result<()> {
+        let (_, a) = self.canvas_target(Canvas::TransA)?;
+        let (_, b) = self.canvas_target(Canvas::TransB)?;
+        let (rtv, _) = self.canvas_target(Canvas::Program)?;
+        let m = self.srv_for(matte)?;
+        let mut cb = PassCb::default();
+        cb.fp[0] = uv;
+        cb.fp[1] = [if invert { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        let vs = self.sh.vs_full.clone();
+        let (w, h) = self.canvas;
+        self.pass(
+            &vs,
+            &self.sh.ps_matte.clone(),
+            &[Some(a), Some(b), Some(m)],
+            &rtv,
+            w,
+            h,
+            Some(&cb),
+        );
+        Ok(())
+    }
+
+    fn draw_items(&mut self, canvas: Canvas, items: &[DrawItem], clear: bool) -> Result<()> {
         let ctx = self.dev.context.clone();
         let (rtv, _) = self.canvas_target(canvas)?;
-        unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        if clear {
+            unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        }
         self.set_target(&rtv, self.canvas.0, self.canvas.1);
         unsafe {
             ctx.VSSetShader(&self.sh.vs_item, None);
