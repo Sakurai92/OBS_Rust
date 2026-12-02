@@ -27,6 +27,8 @@ mod nvenc_sys;
 #[cfg(windows)]
 pub mod sources;
 #[cfg(windows)]
+pub mod virtualcam;
+#[cfg(windows)]
 pub mod wasapi;
 
 #[cfg(windows)]

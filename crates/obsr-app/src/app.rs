@@ -366,7 +366,6 @@ struct App {
     adv_audio: bool,
     stats_window: bool,
     multiview: bool,
-    vcam_active: bool,
     clipboard: Option<String>,
     filter_clipboard: Option<Vec<Filter>>,
     ctx_item: Option<i64>,
@@ -462,7 +461,6 @@ impl App {
             adv_audio: false,
             stats_window: false,
             multiview: false,
-            vcam_active: false,
             clipboard: None,
             filter_clipboard: None,
             ctx_item: None,
@@ -2935,6 +2933,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ws = None;
+        self.engine.stop_virtualcam();
         self.save_now();
     }
 }

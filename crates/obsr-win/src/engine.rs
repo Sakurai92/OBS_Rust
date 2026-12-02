@@ -122,6 +122,8 @@ pub struct Shared {
     pub monitoring_device: Mutex<String>,
     /// Push-to-talk / push-to-mute: sources forced silent right now.
     pub forced_mute: Mutex<std::collections::HashSet<String>>,
+    /// Virtual camera: (video connection id, queue).
+    vcam: Mutex<Option<u64>>,
     /// Last finished recording / saved replay.
     pub last_output_path: Mutex<Option<PathBuf>>,
     /// Set by remote control (obs-websocket) so the UI saves the collection.
@@ -159,6 +161,7 @@ impl Engine {
             messages: Mutex::new(Vec::new()),
             monitoring_device: Mutex::new("default".into()),
             last_output_path: Mutex::new(None),
+            vcam: Mutex::new(None),
             forced_mute: Mutex::new(Default::default()),
             dirty: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -390,6 +393,48 @@ impl Engine {
             .get(&OutputKind::Recording)
             .map(|o| o.out.paused.load(Ordering::Relaxed))
             .unwrap_or(false)
+    }
+
+    /// Start the virtual camera (raw NV12 output → OBS' shared memory queue).
+    pub fn start_virtualcam(&self) -> Result<(), String> {
+        if self.shared.vcam.lock().is_some() {
+            return Ok(());
+        }
+        if !crate::virtualcam::driver_installed() {
+            return Err("OBS の仮想カメラドライバが見つかりません。OBS Studio をインストールすると仮想カメラ（OBS Virtual Camera）が登録され、OBS_Rust から使えるようになります".into());
+        }
+        let video = self
+            .shared
+            .video
+            .lock()
+            .clone()
+            .ok_or("映像がまだ初期化されていません")?;
+        let p = self.shared.profile.lock().clone();
+        let interval = p.fps_den as u64 * 10_000_000 / p.fps_num.max(1) as u64;
+        let cam = crate::virtualcam::VirtualCam::create(p.output_width, p.output_height, interval)?;
+        let w = p.output_width;
+        let id = video.connect(
+            1,
+            Box::new(move |f| {
+                if f.data.len() >= 2 {
+                    cam.write(&f.data[0], &f.data[1], w, f.timestamp);
+                }
+            }),
+        );
+        *self.shared.vcam.lock() = Some(id);
+        Ok(())
+    }
+
+    pub fn stop_virtualcam(&self) {
+        if let Some(id) = self.shared.vcam.lock().take() {
+            if let Some(v) = self.shared.video.lock().clone() {
+                v.disconnect(id); // drops the queue: readers see "stopping"
+            }
+        }
+    }
+
+    pub fn virtualcam_active(&self) -> bool {
+        self.shared.vcam.lock().is_some()
     }
 
     /// Bytes written so far by an active output.
@@ -1593,12 +1638,12 @@ impl obsr_core::websocket::ObsBackend for WebSocketBackend {
     fn output_active(&self, o: obsr_core::websocket::Output) -> bool {
         ws_kind(o)
             .map(|k| self.engine.is_active(k))
-            .unwrap_or(false)
+            .unwrap_or_else(|| self.engine.virtualcam_active())
     }
     fn output_start(&self, o: obsr_core::websocket::Output) -> Result<(), String> {
         match ws_kind(o) {
             Some(k) => self.engine.start_output(k),
-            None => Err("virtual camera is not available".into()),
+            None => self.engine.start_virtualcam(),
         }
     }
     fn output_stop(&self, o: obsr_core::websocket::Output) -> Result<(), String> {
@@ -1607,7 +1652,10 @@ impl obsr_core::websocket::ObsBackend for WebSocketBackend {
                 self.engine.stop_output(k);
                 Ok(())
             }
-            None => Err("virtual camera is not available".into()),
+            None => {
+                self.engine.stop_virtualcam();
+                Ok(())
+            }
         }
     }
     fn output_duration_ns(&self, o: obsr_core::websocket::Output) -> u64 {

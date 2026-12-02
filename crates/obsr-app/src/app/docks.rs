@@ -1789,7 +1789,7 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let on = self.vcam_active;
+                    let on = self.engine.virtualcam_active();
                     if big(
                         ui,
                         tr(if on {
@@ -1808,7 +1808,7 @@ impl App {
                         tr("Basic.Main.VirtualCamConfig"),
                         false,
                     ) {
-                        act.push(4);
+                        act.push(10);
                     }
                 });
                 if big(ui, tr("Basic.TogglePreviewProgramMode"), studio, w) {
@@ -1833,7 +1833,13 @@ impl App {
                         self.msg(e);
                     }
                 }
-                4 => self.msg("仮想カメラは移植中です（OBS の仮想カメラドライバが必要）"),
+                4 => {
+                    if self.engine.virtualcam_active() {
+                        self.engine.stop_virtualcam();
+                    } else if let Err(e) = self.engine.start_virtualcam() {
+                        self.msg(e);
+                    }
+                }
                 5 => {
                     self.engine
                         .shared
@@ -1845,6 +1851,9 @@ impl App {
                 }
                 6 => self.open_settings(),
                 7 => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                10 => self.msg(
+                    "仮想カメラの出力: プログラム（出力解像度・FPS は 設定 → 映像 に従います）",
+                ),
                 9 => {
                     let p = self.engine.recording_paused();
                     self.engine.set_recording_paused(!p);
