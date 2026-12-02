@@ -16,6 +16,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"
 base64 = "0.22"
+webview2-com = "0.33"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
@@ -54,6 +55,8 @@ features = [
   "Win32_System_WinRT_Direct3D11",
   "Win32_System_WinRT_Graphics_Capture",
   "Win32_UI_WindowsAndMessaging",
+  "UI_Composition",
+  "System",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Media_MediaFoundation",
   "Win32_UI_Shell_PropertiesSystem",

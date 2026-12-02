@@ -773,6 +773,7 @@ fn create_input(
             let target_fallback = match &target {
                 CaptureTarget::Monitor(h) => Some(CaptureTarget::Monitor(*h)),
                 CaptureTarget::Window(h) => Some(CaptureTarget::Window(*h)),
+                CaptureTarget::Item(_) => None,
             };
             // OBS' "method": display 0 auto / 1 DXGI / 2 WGC, window 0 auto / 1 BitBlt / 2 WGC
             let method = settings.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -804,12 +805,13 @@ fn create_input(
                         Some(CaptureTarget::Window(h)) => Some(Box::new(
                             crate::capture_alt::BitBltCapture::start(dev, h, cursor),
                         )),
-                        None => None,
+                        Some(CaptureTarget::Item(_)) | None => None,
                     }
                 }
             }
         }
         "image_source" => Some(Box::new(ImageSource::new(dev, settings))),
+        "browser_source" => Some(Box::new(crate::browser::BrowserSource::new(dev, settings))),
         id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2_source") => {
             Some(Box::new(TextSource::new(dev, settings)))
         }
@@ -827,6 +829,7 @@ fn is_input_id(id: &str) -> bool {
             | "window_capture"
             | "game_capture"
             | "image_source"
+            | "browser_source"
             | "dshow_input"
             | "ffmpeg_source"
             | "slideshow"

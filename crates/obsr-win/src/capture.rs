@@ -161,6 +161,8 @@ pub fn find_window(obs_id: &str) -> Option<WindowInfo> {
 pub enum CaptureTarget {
     Monitor(isize),
     Window(isize),
+    /// e.g. a composition visual (browser source)
+    Item(GraphicsCaptureItem),
 }
 
 struct Latest {
@@ -185,6 +187,7 @@ impl WgcCapture {
             match target {
                 CaptureTarget::Monitor(h) => interop.CreateForMonitor(HMONITOR(h as _))?,
                 CaptureTarget::Window(h) => interop.CreateForWindow(HWND(h as _))?,
+                CaptureTarget::Item(i) => i,
             }
         };
         let size = item.Size()?;

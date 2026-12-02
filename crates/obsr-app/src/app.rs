@@ -108,6 +108,7 @@ const ADDABLE: &[(&str, &str)] = &[
     ("game_capture", "ゲームキャプチャ"),
     ("scene", "シーン"),
     ("text_gdiplus_v3", "テキスト (GDI+)"),
+    ("browser_source", "ブラウザ"),
     ("ffmpeg_source", "メディアソース"),
     ("dshow_input", "映像キャプチャデバイス"),
     ("image_source", "画像"),
@@ -2133,6 +2134,7 @@ impl App {
                         );
                     }
                     "ffmpeg_source" => media_props(ui, &mut s),
+                    "browser_source" => browser_props(ui, &mut s),
                     "wasapi_process_output_capture" => {
                         let cur = s
                             .get("window")
@@ -3001,6 +3003,85 @@ fn dialog(
         opened.remove(key);
     }
     (closed, ok, cancel)
+}
+
+/// obs-browser's properties (same keys and defaults).
+fn browser_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>) {
+    let mut local = s
+        .get("is_local_file")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if ui.checkbox(&mut local, "ローカルファイル").changed() {
+        s.insert("is_local_file".into(), local.into());
+    }
+    if local {
+        props::edit(
+            ui,
+            "brf",
+            &[props::Param {
+                key: "local_file",
+                label: "ローカルファイル",
+                kind: props::Kind::File,
+            }],
+            s,
+        );
+    } else {
+        let mut url = s
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://obsproject.com/browser-source")
+            .to_string();
+        ui.horizontal(|ui| {
+            ui.label("URL");
+            if ui
+                .add(egui::TextEdit::singleline(&mut url).desired_width(420.0))
+                .changed()
+            {
+                s.insert("url".into(), url.into());
+            }
+        });
+    }
+    for (k, l, d, max) in [
+        ("width", "幅", 800i64, 8192i64),
+        ("height", "高さ", 600, 8192),
+    ] {
+        let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+        ui.horizontal(|ui| {
+            ui.label(l);
+            if ui
+                .add(egui::DragValue::new(&mut v).range(1..=max))
+                .changed()
+            {
+                s.insert(k.into(), v.into());
+            }
+        });
+    }
+    ui.label("カスタム CSS");
+    let mut css = s
+        .get("css")
+        .and_then(|v| v.as_str())
+        .unwrap_or(obsr_win::browser::DEFAULT_CSS)
+        .to_string();
+    if ui
+        .add(
+            egui::TextEdit::multiline(&mut css)
+                .desired_width(480.0)
+                .desired_rows(4)
+                .code_editor(),
+        )
+        .changed()
+    {
+        s.insert("css".into(), css.into());
+    }
+    if ui.button("現在のページを更新").clicked() {
+        // any settings change recreates the page
+        let n = s.get("refresh_nonce").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+        s.insert("refresh_nonce".into(), n.into());
+    }
+    ui.label(
+        egui::RichText::new("Microsoft Edge WebView2 ランタイムで表示します（Windows 10/11 には標準で入っています）")
+            .color(crate::theme::TEXT_MUTED()),
+    );
 }
 
 /// obs-vst's properties: plug-in list, open/close interface, open when active.

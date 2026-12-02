@@ -10,6 +10,8 @@ pub mod lut;
 pub mod media;
 
 #[cfg(windows)]
+pub mod browser;
+#[cfg(windows)]
 pub mod camera;
 #[cfg(windows)]
 pub mod capture;
