@@ -1,0 +1,2 @@
+[2026-12-02T01:57:39.115Z INFO  obs_rust::app] OBS_Rust 0.1.0 starting
+[2026-12-02T01:57:49.702Z INFO  obsr_win::engine] audio heartbeat: tick 470, sources [], outputs 0
