@@ -92,6 +92,8 @@ pub struct Profile {
     pub keyint_sec: u32,
     pub preset: String,
     pub h264_profile: String,
+    /// NVENC "bf" (B-frames, OBS default 2)
+    pub bframes: u32,
     /// [Output] FilenameFormatting / OverwriteIfExists, [Video] AutoRemux
     pub filename_format: String,
     pub overwrite: bool,
@@ -142,6 +144,7 @@ impl Default for Profile {
             keyint_sec: 0,
             preset: "p5".into(),
             h264_profile: "high".into(),
+            bframes: 2,
             filename_format: "%CCYY-%MM-%DD %hh-%mm-%ss".into(),
             overwrite: false,
             auto_remux: true,
@@ -182,6 +185,9 @@ impl Profile {
         if let Some(p) = st("profile") {
             self.h264_profile = p;
         }
+        if let Some(b) = n("bf") {
+            self.bframes = b.min(4);
+        }
         if let Some(b) = n("bitrate") {
             self.video_bitrate_kbps = b;
         }
@@ -191,7 +197,7 @@ impl Profile {
         serde_json::json!({
             "rate_control": self.rate_control, "bitrate": self.video_bitrate_kbps,
             "cqp": self.cqp, "keyint_sec": self.keyint_sec, "preset2": self.preset,
-            "profile": self.h264_profile,
+            "profile": self.h264_profile, "bf": self.bframes,
         })
     }
 

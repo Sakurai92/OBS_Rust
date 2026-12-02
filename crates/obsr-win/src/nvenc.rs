@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,9 +223,18 @@ pub struct EncoderSettings {
     pub preset: u32,
     /// H.264 "high" / "main" / "baseline"
     pub profile: String,
+    /// B-frames (OBS default 2; 0 for AV1 here)
+    pub bframes: u32,
 }
 
 pub struct NvencEncoder {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    /// input copies + bitstream buffers, one per frame in flight (B-frames)
+    pool: Vec<(ID3D11Texture2D, sys::NV_ENC_OUTPUT_PTR)>,
+    slot: usize,
+    /// frames submitted but not output yet: (pool slot, mapped input)
+    pending: Vec<(usize, sys::NV_ENC_INPUT_PTR)>,
     /// Next frame is an IDR (after a recording pause).
     pub force_idr: bool,
     api: Api,
@@ -263,6 +273,7 @@ unsafe fn last_error(api: &Api, enc: *mut c_void, st: sys::NVENCSTATUS) -> Strin
 
 impl NvencEncoder {
     pub fn new(device: &ID3D11Device, s: &EncoderSettings) -> Result<Self, String> {
+        let ctx = unsafe { device.GetImmediateContext().map_err(|e| e.to_string())? };
         let api = load_api()?;
         unsafe {
             // open session
@@ -283,6 +294,11 @@ impl NvencEncoder {
                 ));
             }
             let mut me = Self {
+                device: device.clone(),
+                ctx,
+                pool: Vec::new(),
+                slot: 0,
+                pending: Vec::new(),
                 api,
                 enc,
                 bitstream: std::ptr::null_mut(),
@@ -321,8 +337,14 @@ impl NvencEncoder {
             _ => s.codec.profile(),
         };
         cfg.gopLength = s.gop.max(1);
-        // No B-frames: the elementary stream is muxed by ffmpeg without timestamps.
-        cfg.frameIntervalP = 1;
+        // B-frames: frames come out in decode order with their PTS, which is
+        // passed to ffmpeg (IVF timestamps) so it can derive the DTS.
+        let bf = if s.codec == Codec::Av1 {
+            0
+        } else {
+            s.bframes.min(4)
+        };
+        cfg.frameIntervalP = bf as i32 + 1;
         let rc = &mut cfg.rcParams;
         rc.version = struct_ver(1);
         match s.rate_control.as_str() {
@@ -381,20 +403,50 @@ impl NvencEncoder {
         init.bufferFormat = sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
         call!(self.api, nvEncInitializeEncoder, enc, &mut init);
 
-        let mut bs: sys::NV_ENC_CREATE_BITSTREAM_BUFFER = std::mem::zeroed();
-        bs.version = struct_ver(1);
-        call!(self.api, nvEncCreateBitstreamBuffer, enc, &mut bs);
-        self.bitstream = bs.bitstreamBuffer;
+        // one input copy + output buffer per frame that can be in flight
+        for _ in 0..(bf + 2) {
+            let mut bs: sys::NV_ENC_CREATE_BITSTREAM_BUFFER = std::mem::zeroed();
+            bs.version = struct_ver(1);
+            call!(self.api, nvEncCreateBitstreamBuffer, enc, &mut bs);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: s.width,
+                Height: s.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut t))
+                .map_err(|e| format!("NVENC 入力テクスチャ: {e}"))?;
+            self.pool.push((t.unwrap(), bs.bitstreamBuffer));
+        }
+        self.bitstream = self.pool[0].1;
         Ok(())
     }
 
-    /// Encode one NV12 texture (same size as the encoder). Returns the
-    /// compressed access unit (Annex B / OBU), possibly empty.
-    pub fn encode(&mut self, tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<(), String> {
-        out.clear();
+    /// Encode one NV12 texture; finished access units (decode order) with
+    /// their PTS (frame index) are appended to `out`.
+    pub fn encode_frames(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        out: &mut Vec<(Vec<u8>, u64)>,
+    ) -> Result<(), String> {
         let enc = self.enc;
         unsafe {
-            let key = tex.as_raw() as usize;
+            let slot = self.slot;
+            self.slot = (self.slot + 1) % self.pool.len();
+            let (copy, bs) = self.pool[slot].clone();
+            self.ctx.CopyResource(&copy, tex);
+            let key = copy.as_raw() as usize;
             if !self.registered.contains_key(&key) {
                 let mut r: sys::NV_ENC_REGISTER_RESOURCE = std::mem::zeroed();
                 r.version = struct_ver(4);
@@ -402,25 +454,23 @@ impl NvencEncoder {
                     sys::_NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
                 r.width = self.width;
                 r.height = self.height;
-                r.resourceToRegister = tex.as_raw();
+                r.resourceToRegister = copy.as_raw();
                 r.bufferFormat = sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
                 r.bufferUsage = sys::_NV_ENC_BUFFER_USAGE_NV_ENC_INPUT_IMAGE;
                 call!(self.api, nvEncRegisterResource, enc, &mut r);
                 self.registered
-                    .insert(key, (r.registeredResource, tex.clone()));
+                    .insert(key, (r.registeredResource, copy.clone()));
             }
-            let reg = self.registered[&key].0;
             let mut map: sys::NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
             map.version = struct_ver(4);
-            map.registeredResource = reg;
+            map.registeredResource = self.registered[&key].0;
             call!(self.api, nvEncMapInputResource, enc, &mut map);
-
             let mut pic: sys::NV_ENC_PIC_PARAMS = std::mem::zeroed();
             pic.version = struct_ver(6) | (1 << 31);
             pic.inputWidth = self.width;
             pic.inputHeight = self.height;
             pic.inputBuffer = map.mappedResource;
-            pic.outputBitstream = self.bitstream;
+            pic.outputBitstream = bs;
             pic.bufferFmt = map.mappedBufferFmt;
             pic.pictureStruct = sys::_NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             pic.inputTimeStamp = self.frame;
@@ -430,16 +480,30 @@ impl NvencEncoder {
                     as u32;
             }
             self.frame += 1;
+            self.pending.push((slot, map.mappedResource));
             let f = self
                 .api
                 .fns
                 .nvEncEncodePicture
                 .ok_or("nvEncEncodePicture がありません")?;
             let st = f(enc, &mut pic);
-            let result = if st == sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+            if st == sys::_NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
+                return Ok(());
+            }
+            if st != sys::_NVENCSTATUS_NV_ENC_SUCCESS {
+                self.release_pending();
+                return Err(format!(
+                    "nvEncEncodePicture 失敗: {}",
+                    last_error(&self.api, enc, st)
+                ));
+            }
+            // every submitted frame is now ready, in decode order
+            let pending = std::mem::take(&mut self.pending);
+            let mut err = None;
+            for (slot, mapped) in pending {
                 let mut lock: sys::NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
                 lock.version = struct_ver(2);
-                lock.outputBitstream = self.bitstream;
+                lock.outputBitstream = self.pool[slot].1;
                 let lf = self
                     .api
                     .fns
@@ -451,30 +515,41 @@ impl NvencEncoder {
                         lock.bitstreamBufferPtr as *const u8,
                         lock.bitstreamSizeInBytes as usize,
                     );
-                    out.extend_from_slice(data);
+                    out.push((data.to_vec(), lock.outputTimeStamp));
                     if let Some(uf) = self.api.fns.nvEncUnlockBitstream {
-                        uf(enc, self.bitstream);
+                        uf(enc, self.pool[slot].1);
                     }
-                    Ok(())
-                } else {
-                    Err(format!(
+                } else if err.is_none() {
+                    err = Some(format!(
                         "nvEncLockBitstream 失敗: {}",
                         last_error(&self.api, enc, ls)
-                    ))
+                    ));
                 }
-            } else if st == sys::_NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
-                Ok(())
-            } else {
-                Err(format!(
-                    "nvEncEncodePicture 失敗: {}",
-                    last_error(&self.api, enc, st)
-                ))
-            };
-            if let Some(um) = self.api.fns.nvEncUnmapInputResource {
-                um(enc, map.mappedResource);
+                if let Some(um) = self.api.fns.nvEncUnmapInputResource {
+                    um(enc, mapped);
+                }
             }
-            result
+            err.map_or(Ok(()), Err)
         }
+    }
+
+    unsafe fn release_pending(&mut self) {
+        for (_, mapped) in std::mem::take(&mut self.pending) {
+            if let Some(um) = self.api.fns.nvEncUnmapInputResource {
+                um(self.enc, mapped);
+            }
+        }
+    }
+
+    /// Encode one texture and concatenate what comes out (no B-frame PTS).
+    pub fn encode(&mut self, tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        let mut frames = Vec::new();
+        self.encode_frames(tex, &mut frames)?;
+        for (d, _) in frames {
+            out.extend_from_slice(&d);
+        }
+        Ok(())
     }
 }
 
@@ -493,9 +568,10 @@ impl Drop for NvencEncoder {
                     f(self.enc, r);
                 }
             }
-            if !self.bitstream.is_null() {
-                if let Some(f) = self.api.fns.nvEncDestroyBitstreamBuffer {
-                    f(self.enc, self.bitstream);
+            self.release_pending();
+            if let Some(f) = self.api.fns.nvEncDestroyBitstreamBuffer {
+                for (_, bs) in self.pool.drain(..) {
+                    f(self.enc, bs);
                 }
             }
             if let Some(f) = self.api.fns.nvEncDestroyEncoder {

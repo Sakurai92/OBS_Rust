@@ -527,6 +527,9 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                             });
                     },
                 );
+                form_row(ui, "最大Bフレーム", |ui| {
+                    ui.add(egui::DragValue::new(&mut p.bframes).range(0..=4));
+                });
                 form_row(ui, "プロファイル", |ui| {
                     egui::ComboBox::from_id_salt("profile")
                         .width(120.0)

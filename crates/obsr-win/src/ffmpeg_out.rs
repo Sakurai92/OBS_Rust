@@ -107,6 +107,8 @@ pub struct EncOpts {
     /// NVENC "p1".."p7" or an x264 preset
     pub preset: String,
     pub profile: String,
+    /// B-frames in the pre-encoded (NVENC) stream
+    pub bframes: u32,
 }
 
 impl Default for EncOpts {
@@ -117,6 +119,7 @@ impl Default for EncOpts {
             keyint_sec: 0,
             preset: "p5".into(),
             profile: "high".into(),
+            bframes: 0,
         }
     }
 }
@@ -188,9 +191,14 @@ impl OutputConfig {
             a.extend(
                 [
                     "-probesize",
-                    "1000000",
+                    if self.enc.bframes > 0 {
+                        "5000000"
+                    } else {
+                        "1000000"
+                    },
                     "-analyzeduration",
-                    "0",
+                    // with B-frames ffmpeg needs a few frames to learn the reorder delay
+                    if self.enc.bframes > 0 { "500000" } else { "0" },
                     "-f",
                     "ivf",
                     "-i",
@@ -713,6 +721,13 @@ impl FfmpegOutput {
     /// Queue one encoded access unit (NVENC texture path). Packets cannot be
     /// dropped without corrupting the stream, so a full queue fails the output.
     pub fn write_encoded(&self, data: &[u8]) {
+        let pts = self.ivf.lock().1;
+        self.write_encoded_pts(data, pts);
+    }
+
+    /// An encoded access unit with its presentation time (in frames). With
+    /// B-frames units arrive in decode order; ffmpeg derives the DTS.
+    pub fn write_encoded_pts(&self, data: &[u8], pts: u64) {
         if self.paused.load(Ordering::Relaxed) {
             return;
         }
@@ -732,8 +747,8 @@ impl FfmpegOutput {
                 buf.extend_from_slice(&h);
             }
             buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&ivf.1.to_le_bytes());
-            ivf.1 += 1;
+            buf.extend_from_slice(&pts.to_le_bytes());
+            ivf.1 = ivf.1.max(pts + 1);
         }
         buf.extend_from_slice(data);
         match tx.try_send(buf) {

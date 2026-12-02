@@ -299,6 +299,10 @@ impl Engine {
                 keyint_sec: p.keyint_sec,
                 preset: p.preset.clone(),
                 profile: p.h264_profile.clone(),
+                bframes: match nvenc {
+                    Some(crate::nvenc::Codec::Av1) | None => 0,
+                    Some(_) => p.bframes,
+                },
             },
             split_secs: if kind == OutputKind::Recording && p.split_file {
                 if p.split_by_size {
@@ -1287,7 +1291,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let interval = video.info().frame_time_ns();
     let mut inputs: HashMap<String, (String, Option<Box<dyn VideoInput>>)> = HashMap::new();
     let mut encoders: HashMap<OutputKind, crate::nvenc::NvencEncoder> = HashMap::new();
-    let mut packet: Vec<u8> = Vec::new();
+    let mut packets: Vec<(Vec<u8>, u64)> = Vec::new();
     let start_time = now_ns();
     let mut next = now_ns();
     let mut frame_count = 0u64;
@@ -1741,6 +1745,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         cqp: p.cqp,
                         preset: p.preset.trim_start_matches('p').parse().unwrap_or(5),
                         profile: p.h264_profile.clone(),
+                        bframes: p.bframes,
                     };
                     match crate::nvenc::NvencEncoder::new(&dev.device, &settings) {
                         Ok(e) => {
@@ -1766,9 +1771,15 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 }
                 // duplicate frames we fell behind on, like video-io does
                 for _ in 0..count {
-                    match enc.encode(&tex, &mut packet) {
-                        Ok(()) if !packet.is_empty() => out.write_encoded(&packet),
-                        Ok(()) => {}
+                    packets.clear();
+                    match enc.encode_frames(&tex, &mut packets) {
+                        Ok(()) => {
+                            for (data, pts) in &packets {
+                                if !data.is_empty() {
+                                    out.write_encoded_pts(data, *pts);
+                                }
+                            }
+                        }
                         Err(e) => {
                             out.fail(&e);
                             break;
