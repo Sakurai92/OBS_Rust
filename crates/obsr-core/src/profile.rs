@@ -82,6 +82,8 @@ pub struct Profile {
     pub replay_buffer_enabled: bool,
     pub stream_server: String,
     pub stream_key: String,
+    /// rtmp_common service name ("Twitch", "YouTube - RTMPS"...); empty = custom server.
+    pub stream_service: String,
 }
 
 impl Default for Profile {
@@ -106,6 +108,7 @@ impl Default for Profile {
             replay_buffer_enabled: false,
             stream_server: String::new(),
             stream_key: String::new(),
+            stream_service: String::new(),
         }
     }
 }
@@ -211,6 +214,13 @@ impl Profile {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            if svc.get("type").and_then(|x| x.as_str()) == Some("rtmp_common") {
+                p.stream_service = svc
+                    .pointer("/settings/service")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
         }
         p
     }

@@ -319,22 +319,96 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
         }
         2 => {
             group(ui, tr("Basic.Settings.Stream.Destination"), |ui| {
+                let custom = tr("Basic.Settings.Stream.ServiceCustomServer").to_string();
                 form_row(ui, tr("Basic.AutoConfig.StreamPage.Service"), |ui| {
-                    ui.label(tr("Basic.Settings.Stream.ServiceCustomServer"));
+                    let cur = if p.stream_service.is_empty() {
+                        custom.clone()
+                    } else {
+                        p.stream_service.clone()
+                    };
+                    egui::ComboBox::from_id_salt("svc")
+                        .width(ui.available_width() - 10.0)
+                        .height(420.0)
+                        .selected_text(cur)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(p.stream_service.is_empty(), &custom)
+                                .clicked()
+                            {
+                                p.stream_service.clear();
+                            }
+                            ui.separator();
+                            // common services first, then the rest (OBS' "すべて表示...")
+                            for common in [true, false] {
+                                for svc in
+                                    crate::services::all().iter().filter(|x| x.common == common)
+                                {
+                                    if ui
+                                        .selectable_label(p.stream_service == svc.name, &svc.name)
+                                        .clicked()
+                                    {
+                                        p.stream_service = svc.name.clone();
+                                        p.stream_server =
+                                            crate::services::resolve_url(&svc.name, "auto");
+                                    }
+                                }
+                                if common {
+                                    ui.separator();
+                                }
+                            }
+                        });
                 });
-                form_row(ui, tr("Basic.AutoConfig.StreamPage.Server"), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut p.stream_server)
-                            .hint_text("rtmp://live.twitch.tv/app")
-                            .desired_width(ui.available_width() - 10.0),
-                    );
-                });
+                match crate::services::find(&p.stream_service) {
+                    Some(svc) => {
+                        form_row(ui, tr("Basic.AutoConfig.StreamPage.Server"), |ui| {
+                            let label = svc
+                                .servers
+                                .iter()
+                                .find(|(_, u)| *u == p.stream_server)
+                                .map(|(n, _)| n.clone())
+                                .unwrap_or(p.stream_server.clone());
+                            egui::ComboBox::from_id_salt("svc-server")
+                                .width(ui.available_width() - 10.0)
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (n, u) in &svc.servers {
+                                        if u == "auto" {
+                                            continue;
+                                        }
+                                        if ui.selectable_label(p.stream_server == *u, n).clicked() {
+                                            p.stream_server = u.clone();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    None => {
+                        form_row(ui, tr("Basic.AutoConfig.StreamPage.Server"), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.stream_server)
+                                    .hint_text("rtmp://live.twitch.tv/app")
+                                    .desired_width(ui.available_width() - 10.0),
+                            );
+                        });
+                    }
+                }
                 form_row(ui, tr("Basic.AutoConfig.StreamPage.StreamKey"), |ui| {
+                    let link = crate::services::find(&p.stream_service)
+                        .and_then(|x| x.stream_key_link.clone());
+                    let w = ui.available_width() - if link.is_some() { 170.0 } else { 10.0 };
                     ui.add(
                         egui::TextEdit::singleline(&mut p.stream_key)
                             .password(true)
-                            .desired_width(ui.available_width() - 10.0),
+                            .desired_width(w),
                     );
+                    if let Some(l) = link {
+                        if ui
+                            .button(tr("Basic.AutoConfig.StreamPage.GetStreamKey"))
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("explorer").arg(l).spawn();
+                        }
+                    }
                 });
             });
         }
@@ -492,14 +566,16 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                         .color(TEXT_MUTED),
                 );
                 ui.add_space(4.0);
+                form_row(ui, tr("Basic.Settings.Hotkeys.Filter"), |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut d.hotkey_filter).desired_width(300.0));
+                });
+                ui.separator();
+                let filter = d.hotkey_filter.to_lowercase();
                 for (action, combo) in d.hotkeys.iter_mut() {
-                    let label = HOTKEY_ACTIONS
-                        .iter()
-                        .find(|(a, _)| a == action)
-                        .map(|(_, l)| l.to_string())
-                        .unwrap_or_else(|| {
-                            format!("シーン「{}」に切替", action.trim_start_matches("scene:"))
-                        });
+                    let label = hotkey_label(action);
+                    if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
+                        continue;
+                    }
                     form_row(ui, &label, |ui| {
                         ui.add(egui::TextEdit::singleline(combo).desired_width(220.0));
                     });

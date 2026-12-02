@@ -120,6 +120,8 @@ pub struct Shared {
     /// Notifications for the UI (replay saved, errors...).
     pub messages: Mutex<Vec<String>>,
     pub monitoring_device: Mutex<String>,
+    /// Push-to-talk / push-to-mute: sources forced silent right now.
+    pub forced_mute: Mutex<std::collections::HashSet<String>>,
     /// Last finished recording / saved replay.
     pub last_output_path: Mutex<Option<PathBuf>>,
     /// Set by remote control (obs-websocket) so the UI saves the collection.
@@ -157,6 +159,7 @@ impl Engine {
             messages: Mutex::new(Vec::new()),
             monitoring_device: Mutex::new("default".into()),
             last_output_path: Mutex::new(None),
+            forced_mute: Mutex::new(Default::default()),
             dirty: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             video: Mutex::new(None),
@@ -1311,7 +1314,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 }
                 let a = m.source_mut(&s.name).unwrap();
                 a.volume = s.volume;
-                a.muted = s.muted;
+                a.muted = s.muted || shared.forced_mute.lock().contains(&s.name);
                 a.mixers = s.mixers;
                 a.balance = s.balance;
                 a.mono = s.flags & 1 != 0;

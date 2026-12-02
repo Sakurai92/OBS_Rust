@@ -122,7 +122,37 @@ const HOTKEY_ACTIONS: &[(&str, &str)] = &[
     ("replay", "リプレイバッファ開始/停止"),
     ("replay_save", "リプレイ保存"),
     ("transition", "トランジション（スタジオモード）"),
+    ("pause", "録画一時停止"),
+    ("unpause", "録画再開"),
+    ("studio", "スタジオモード切替"),
 ];
+
+/// Label of a hotkey action shown in Settings → Hotkeys (OBS' wording).
+fn hotkey_label(action: &str) -> String {
+    if let Some((_, l)) = HOTKEY_ACTIONS.iter().find(|(a, _)| *a == action) {
+        return l.to_string();
+    }
+    let (kind, rest) = action.split_once(':').unwrap_or((action, ""));
+    match kind {
+        "scene" => format!("シーン「{rest}」に切替"),
+        "mute" => format!("{rest}: ミュート"),
+        "unmute" => format!("{rest}: ミュート解除"),
+        "ptm" => format!("{rest}: プッシュ・トゥ・ミュート"),
+        "ptt" => format!("{rest}: プッシュ・トゥ・トーク"),
+        "show" | "hide" => {
+            let (scene, src) = rest.split_once('/').unwrap_or((rest, ""));
+            format!(
+                "{scene}: '{src}' を{}",
+                if kind == "show" {
+                    "表示"
+                } else {
+                    "非表示"
+                }
+            )
+        }
+        _ => action.to_string(),
+    }
+}
 
 struct Drag {
     item: i64,
@@ -284,6 +314,7 @@ struct SettingsDraft {
     hotkeys: Vec<(String, String)>,
     websocket: crate::paths::WebSocketConfig,
     general: crate::paths::GeneralSettings,
+    hotkey_filter: String,
     tab: u8,
 }
 
@@ -483,7 +514,21 @@ impl App {
         if binds.is_empty() {
             return;
         }
-        let mut hk = Hotkeys::start(binds.iter().map(|(_, c)| c.clone()).collect());
+        let hold: Vec<bool> = binds
+            .iter()
+            .map(|(a, _)| a.starts_with("ptt:") || a.starts_with("ptm:"))
+            .collect();
+        // push-to-talk sources are silent until their key is held
+        {
+            let mut fm = self.engine.shared.forced_mute.lock();
+            fm.clear();
+            for (a, _) in &binds {
+                if let Some(src) = a.strip_prefix("ptt:") {
+                    fm.insert(src.to_string());
+                }
+            }
+        }
+        let mut hk = Hotkeys::start(binds.iter().map(|(_, c)| c.clone()).collect(), hold);
         if !hk.failed.is_empty() {
             self.msg(format!(
                 "登録できなかったホットキー: {}",
@@ -494,12 +539,28 @@ impl App {
         let weak: Weak<Engine> = Arc::downgrade(&self.engine);
         let actions: Vec<String> = binds.iter().map(|(a, _)| a.clone()).collect();
         std::thread::spawn(move || {
-            while let Ok(i) = rx.recv() {
+            while let Ok((i, pressed)) = rx.recv() {
                 let Some(engine) = weak.upgrade() else { break };
                 let Some(action) = actions.get(i) else {
                     continue;
                 };
-                run_action(&engine, action);
+                if let Some(src) = action.strip_prefix("ptt:") {
+                    let mut fm = engine.shared.forced_mute.lock();
+                    if pressed {
+                        fm.remove(src);
+                    } else {
+                        fm.insert(src.to_string());
+                    }
+                } else if let Some(src) = action.strip_prefix("ptm:") {
+                    let mut fm = engine.shared.forced_mute.lock();
+                    if pressed {
+                        fm.insert(src.to_string());
+                    } else {
+                        fm.remove(src);
+                    }
+                } else if pressed {
+                    run_action(&engine, action);
+                }
             }
         });
         self._hotkeys = Some(hk);
@@ -682,9 +743,43 @@ impl App {
             .iter()
             .map(|(a, _)| (a.to_string(), find(a)))
             .collect();
-        let scenes = self.engine.shared.collection.lock().scene_order.clone();
-        for s in scenes {
-            let k = format!("scene:{s}");
+        let mut keys: Vec<String> = Vec::new();
+        {
+            let c = self.engine.shared.collection.lock();
+            for s in &c.scene_order {
+                keys.push(format!("scene:{s}"));
+            }
+            // per-source hotkeys (obs_source hotkeys): audio sources and scene items
+            let audio: Vec<String> = c
+                .global_audio
+                .iter()
+                .map(|(_, s)| s.name.clone())
+                .chain(
+                    c.sources
+                        .iter()
+                        .filter(|s| s.has_audio())
+                        .map(|s| s.name.clone()),
+                )
+                .collect();
+            for a in audio {
+                for k in ["mute", "unmute", "ptm", "ptt"] {
+                    keys.push(format!("{k}:{a}"));
+                }
+            }
+            for sc in &c.scene_order {
+                if let Some(scene) = c.scene(sc) {
+                    for it in &scene.items {
+                        for k in ["show", "hide"] {
+                            let key = format!("{k}:{sc}/{}", it.source);
+                            if !keys.contains(&key) {
+                                keys.push(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for k in keys {
             let v = find(&k);
             hotkeys.push((k, v));
         }
@@ -695,6 +790,7 @@ impl App {
             hotkeys,
             websocket: self.paths.load_websocket(),
             general: self.general.clone(),
+            hotkey_filter: String::new(),
             tab: 0,
         });
     }
@@ -2517,6 +2613,38 @@ fn run_action(engine: &Engine, action: &str) {
         "transition" => {
             let s = engine.shared.collection.lock().current_scene.clone();
             engine.transition_to(&s);
+        }
+        "pause" => engine.set_recording_paused(true),
+        "unpause" => engine.set_recording_paused(false),
+        "studio" => {
+            let on = !engine.shared.studio_mode.load(Ordering::Relaxed);
+            engine.shared.studio_mode.store(on, Ordering::Relaxed);
+            if !on {
+                let mut c = engine.shared.collection.lock();
+                c.current_scene = c.current_program_scene.clone();
+            }
+        }
+        a if a.starts_with("mute:") || a.starts_with("unmute:") => {
+            let mute = a.starts_with("mute:");
+            let name = a.split_once(':').map(|x| x.1).unwrap_or("");
+            let mut c = engine.shared.collection.lock();
+            if let Some(s) = source_any_mut(&mut c, name) {
+                s.muted = mute;
+            }
+            engine.shared.dirty.store(true, Ordering::Relaxed);
+        }
+        a if a.starts_with("show:") || a.starts_with("hide:") => {
+            let show = a.starts_with("show:");
+            let rest = a.split_once(':').map(|x| x.1).unwrap_or("");
+            if let Some((scene, src)) = rest.split_once('/') {
+                let mut c = engine.shared.collection.lock();
+                if let Some(sc) = c.scene_mut(scene) {
+                    for it in sc.items.iter_mut().filter(|i| i.source == src) {
+                        it.visible = show;
+                    }
+                }
+                engine.shared.dirty.store(true, Ordering::Relaxed);
+            }
         }
         a if a.starts_with("scene:") => {
             let name = a.trim_start_matches("scene:").to_string();

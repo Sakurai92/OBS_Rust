@@ -13,6 +13,7 @@ mod locale;
 mod paths;
 #[cfg(windows)]
 mod props;
+mod services;
 #[cfg(windows)]
 mod theme;
 
