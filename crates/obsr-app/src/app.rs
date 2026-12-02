@@ -1256,7 +1256,10 @@ impl App {
                             to(pts[i - 1]),
                             to(pts[i]),
                             px(p.stroke.width),
-                            col(p.stroke.color.color_hint().unwrap_or(Color32::WHITE)),
+                            col(match p.stroke.color {
+                                egui::epaint::ColorMode::Solid(c) => c,
+                                _ => Color32::WHITE,
+                            }),
                             &mut shapes,
                         );
                     }
