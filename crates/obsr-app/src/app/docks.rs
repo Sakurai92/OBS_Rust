@@ -278,6 +278,25 @@ impl App {
                         self.dock_visible[flag] = v;
                     }
                 }
+                if !self.general.browser_docks.is_empty() {
+                    ui.separator();
+                    for (t, u, id) in self.general.browser_docks.clone() {
+                        let mut v = self.browser_docks.contains_key(&id);
+                        if ui.checkbox(&mut v, &t).clicked() {
+                            if v {
+                                self.browser_docks
+                                    .insert(id, obsr_win::browser::BrowserWindow::open(&t, &u));
+                            } else {
+                                self.browser_docks.remove(&id);
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button(format!("{}...", tr("ExtraBrowsers"))).clicked() {
+                    self.browser_docks_edit = Some(self.general.browser_docks.clone());
+                    ui.close();
+                }
             });
             ui.menu_button(tr("Basic.MainMenu.Profile"), |ui| self.profile_menu(ui));
             ui.menu_button(tr("Basic.MainMenu.SceneCollection"), |ui| {

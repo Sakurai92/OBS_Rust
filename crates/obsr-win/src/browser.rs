@@ -295,3 +295,159 @@ mod tests {
         assert!(css_script("a{color:\"red\"}").contains("\\\"red\\\""));
     }
 }
+
+// ------------------------------------------------------- custom browser docks
+
+/// ドック → カスタムブラウザドック: a page in its own window (OBS docks it
+/// into the main window; here it floats).
+pub struct BrowserWindow {
+    thread: u32,
+    pub open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BrowserWindow {
+    pub fn open(title: &str, url: &str) -> Self {
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        let (title, url, o2) = (title.to_string(), url.to_string(), open.clone());
+        std::thread::Builder::new()
+            .name("browser-dock".into())
+            .spawn(move || {
+                let _ = tx.send(unsafe { GetCurrentThreadId() });
+                if let Err(e) = unsafe { run_window(&title, &url) } {
+                    log::warn!("browser dock: {e}");
+                }
+                o2.store(false, std::sync::atomic::Ordering::SeqCst);
+            })
+            .ok();
+        Self {
+            thread: rx.recv().unwrap_or(0),
+            open,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for BrowserWindow {
+    fn drop(&mut self) {
+        if self.thread != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DOCK_CONTROLLER: std::cell::RefCell<Option<ICoreWebView2Controller>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "system" fn dock_wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_SIZE => {
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            DOCK_CONTROLLER.with(|c| {
+                if let Some(c) = c.borrow().as_ref() {
+                    let _ = c.SetBounds(r);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+unsafe fn run_window(title: &str, url: &str) -> Result<(), String> {
+    let e = |x: windows::core::Error| x.to_string();
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let inst = GetModuleHandleW(None).map_err(e)?;
+    let class = windows::core::w!("OBS_RustBrowserDock");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(dock_wndproc),
+        hInstance: inst.into(),
+        lpszClassName: class,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        class,
+        &HSTRING::from(title),
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        420,
+        640,
+        None,
+        None,
+        inst,
+        None,
+    )
+    .map_err(e)?;
+    let data = HSTRING::from(std::env::temp_dir().join("obs-rust-webview2").as_os_str());
+    let (etx, erx) = mpsc::channel();
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| {
+            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &data, None, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |err, env| {
+            err?;
+            let _ = etx.send(env);
+            Ok(())
+        }),
+    )
+    .map_err(|x| format!("WebView2: {x:?}"))?;
+    let env = erx
+        .recv()
+        .ok()
+        .flatten()
+        .ok_or("WebView2 環境を作成できません")?;
+    let (ctx, crx) = mpsc::channel();
+    webview2_com::CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| {
+            env.CreateCoreWebView2Controller(hwnd, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |err, c| {
+            err?;
+            let _ = ctx.send(c);
+            Ok(())
+        }),
+    )
+    .map_err(|x| format!("WebView2: {x:?}"))?;
+    let controller = crx
+        .recv()
+        .ok()
+        .flatten()
+        .ok_or("WebView2 コントローラを作成できません")?;
+    let mut r = RECT::default();
+    let _ = GetClientRect(hwnd, &mut r);
+    controller.SetBounds(r).map_err(e)?;
+    controller.SetIsVisible(true).map_err(e)?;
+    controller
+        .CoreWebView2()
+        .map_err(e)?
+        .Navigate(&HSTRING::from(url))
+        .map_err(e)?;
+    DOCK_CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DOCK_CONTROLLER.with(|c| *c.borrow_mut() = None);
+    let _ = controller.Close();
+    let _ = DestroyWindow(hwnd);
+    Ok(())
+}

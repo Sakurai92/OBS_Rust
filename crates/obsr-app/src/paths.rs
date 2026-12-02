@@ -402,6 +402,24 @@ impl Paths {
         }
         g.projector_on_top = b("ProjectorAlwaysOnTop", g.projector_on_top);
         g.swap_scenes = b("SwapScenesMode", g.swap_scenes);
+        if let Some(v) = ini
+            .get("BasicWindow", "ExtraBrowserDocks")
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        {
+            g.browser_docks = v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| {
+                            let s = |k: &str| {
+                                d.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+                            };
+                            (!s("url").is_empty()).then(|| (s("title"), s("url"), s("uuid")))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         if let Some(t) = ini.get("Appearance", "Theme") {
             g.theme = t.to_string();
         }
@@ -427,6 +445,16 @@ impl Paths {
         set("CenterSnapping", g.center_snapping);
         set("ProjectorAlwaysOnTop", g.projector_on_top);
         set("SwapScenesMode", g.swap_scenes);
+        let docks: Vec<serde_json::Value> = g
+            .browser_docks
+            .iter()
+            .map(|(t, u, id)| serde_json::json!({"title": t, "url": u, "uuid": id}))
+            .collect();
+        ini.set(
+            "BasicWindow",
+            "ExtraBrowserDocks",
+            serde_json::Value::Array(docks).to_string(),
+        );
         ini.set("BasicWindow", "SnapDistance", g.snap_distance);
         ini.set("Appearance", "Theme", &g.theme);
         let _ = std::fs::write(&self.global_ini, ini.to_string());
@@ -483,6 +511,8 @@ pub struct GeneralSettings {
     pub theme: String,
     /// QuickTransitions.SwapScenes ([BasicWindow] SwapScenesMode)
     pub swap_scenes: bool,
+    /// Custom browser docks ([BasicWindow] ExtraBrowserDocks): (title, url, uuid)
+    pub browser_docks: Vec<(String, String, String)>,
 }
 
 impl Default for GeneralSettings {
@@ -505,6 +535,7 @@ impl Default for GeneralSettings {
             projector_on_top: false,
             theme: "com.obsproject.Yami.Original".into(),
             swap_scenes: true,
+            browser_docks: Vec::new(),
         }
     }
 }

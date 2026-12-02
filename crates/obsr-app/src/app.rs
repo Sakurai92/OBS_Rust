@@ -396,6 +396,10 @@ struct App {
     remux: remux::Remux,
     /// ヘルプ → ログ → 現在のログを表示 (text, last read)
     log_viewer: Option<(String, Option<Instant>)>,
+    /// open custom browser docks by uuid
+    browser_docks: std::collections::HashMap<String, obsr_win::browser::BrowserWindow>,
+    /// カスタムブラウザドック dialog: (title, url) rows being edited
+    browser_docks_edit: Option<Vec<(String, String, String)>>,
     update_result: Arc<std::sync::Mutex<Option<String>>>,
     profile_name: String,
     transform_dialog: bool,
@@ -501,6 +505,8 @@ impl App {
             undo: Default::default(),
             remux: Default::default(),
             log_viewer: None,
+            browser_docks: Default::default(),
+            browser_docks_edit: None,
             update_result: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
@@ -899,6 +905,88 @@ impl App {
         } else {
             let t = self.preview.clone();
             self.canvas_view(ui, t.as_ref(), true);
+        }
+    }
+
+    /// ドック → カスタムブラウザドック (OBSExtraBrowsers)
+    fn browser_docks_dialog(&mut self, ctx: &egui::Context) {
+        use crate::locale::tr;
+        let Some(rows) = &mut self.browser_docks_edit else {
+            return;
+        };
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, ok, cancel) = dialog(
+            ctx,
+            "extra-browsers",
+            tr("ExtraBrowsers"),
+            [720.0, 380.0],
+            &mut opened,
+            true,
+            |ui| {
+                ui.label(
+                    egui::RichText::new(tr("ExtraBrowsers.Info")).color(crate::theme::TEXT_MUTED()),
+                );
+                ui.add_space(6.0);
+                let mut remove = None;
+                egui::Grid::new("xb")
+                    .num_columns(3)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong(tr("ExtraBrowsers.DockName"));
+                        ui.strong("URL");
+                        ui.label("");
+                        ui.end_row();
+                        for (i, (t, u, _)) in rows.iter_mut().enumerate() {
+                            ui.add(egui::TextEdit::singleline(t).desired_width(180.0));
+                            ui.add(egui::TextEdit::singleline(u).desired_width(380.0));
+                            if ui.button("✖").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if let Some(i) = remove {
+                    rows.remove(i);
+                }
+                if ui.button("+").clicked() {
+                    let n = rows.len() as u64;
+                    let uuid = format!(
+                        "{:016x}-{n}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(n)
+                    );
+                    rows.push((String::new(), String::new(), uuid));
+                }
+            },
+        );
+        self.opened_dialogs = opened;
+        if ok {
+            let rows: Vec<_> = rows
+                .iter()
+                .filter(|r| !r.0.trim().is_empty() && !r.1.trim().is_empty())
+                .cloned()
+                .collect();
+            // newly added docks open right away (like OBS)
+            for (t, u, id) in &rows {
+                let changed = !self
+                    .general
+                    .browser_docks
+                    .iter()
+                    .any(|x| &x.2 == id && &x.1 == u && &x.0 == t);
+                if changed {
+                    self.browser_docks
+                        .insert(id.clone(), obsr_win::browser::BrowserWindow::open(t, u));
+                }
+            }
+            self.browser_docks
+                .retain(|id, _| rows.iter().any(|r| &r.2 == id));
+            self.general.browser_docks = rows;
+            self.paths.save_general(&self.general);
+        }
+        if closed || ok || cancel {
+            self.browser_docks_edit = None;
         }
     }
 
@@ -3662,6 +3750,8 @@ impl eframe::App for App {
         self.wizard_dialog(&ctx);
         self.remux_dialog(&ctx);
         self.log_viewer_dialog(&ctx);
+        self.browser_docks_dialog(&ctx);
+        self.browser_docks.retain(|_, w| w.is_open());
         let upd = self.update_result.lock().unwrap().take();
         if let Some(m) = upd {
             self.msg(m);
