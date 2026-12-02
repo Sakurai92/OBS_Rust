@@ -198,3 +198,83 @@ fn obslua_script_runs() {
     assert!(bad.error.is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+const PY_SCRIPT: &str = r#"
+import obspython as obs
+count = 0
+
+def script_description():
+    return "Python counter"
+
+def script_properties():
+    props = obs.obs_properties_create()
+    p = obs.obs_properties_add_list(props, "source", "Text Source", obs.OBS_COMBO_TYPE_EDITABLE, obs.OBS_COMBO_FORMAT_STRING)
+    for s in obs.obs_enum_sources():
+        obs.obs_property_list_add_string(p, obs.obs_source_get_name(s), obs.obs_source_get_name(s))
+    obs.obs_properties_add_int(props, "duration", "Duration", 1, 100, 1)
+    def go(props, prop):
+        scenes = obs.obs_frontend_get_scenes()
+        obs.obs_frontend_set_current_scene(scenes[1])
+        return False
+    obs.obs_properties_add_button(props, "go", "Go to B", go)
+    return props
+
+def script_defaults(settings):
+    obs.obs_data_set_default_int(settings, "duration", 5)
+
+def script_update(settings):
+    src = obs.obs_get_source_by_name(obs.obs_data_get_string(settings, "source"))
+    if src is not None:
+        d = obs.obs_data_create()
+        obs.obs_data_set_string(d, "text", "dur=%d" % obs.obs_data_get_int(settings, "duration"))
+        obs.obs_source_update(src, d)
+
+def script_load(settings):
+    print("loaded")
+    scene = obs.obs_scene_from_source(obs.obs_get_source_by_name("A"))
+    obs.obs_sceneitem_set_visible(obs.obs_scene_find_source(scene, "Text"), True)
+"#;
+
+#[test]
+fn python_script_runs() {
+    if std::process::Command::new(crate::python::python_exe(""))
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("obsr-py-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("counter.py");
+    std::fs::write(&path, PY_SCRIPT).unwrap();
+    let mock = Rc::new(Mock::default());
+    let mut s = AnyScript::load(&path, Map::new(), mock.clone(), "");
+    assert_eq!(s.error(), None);
+    assert_eq!(s.description(), "Python counter");
+    assert_eq!(s.props().len(), 3);
+    assert!(*mock.visible.borrow());
+    let wait = |s: &mut AnyScript, f: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            s.tick(0.01);
+            if f() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    s.set_setting("source", Value::from("Text"));
+    assert!(wait(&mut s, &|| mock
+        .text
+        .borrow()
+        .get("text")
+        .and_then(|v| v.as_str())
+        == Some("dur=5")));
+    s.click(2);
+    assert!(wait(&mut s, &|| *mock.scene.borrow() == "B"));
+    assert!(mock.log.borrow().iter().any(|l| l == "loaded"));
+    assert_eq!(s.save().get("source"), Some(&Value::from("Text")));
+    s.unload();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1303,5 +1303,111 @@ impl Script {
     }
 }
 
+pub mod python;
+pub use python::PyScript;
+
+/// A loaded script of either language (ツール → スクリプト).
+pub enum AnyScript {
+    Lua(Script),
+    Python(PyScript),
+}
+
+impl AnyScript {
+    /// `.py` runs in Python (`python` = OBS' Python install path), anything else in Lua.
+    pub fn load(path: &Path, saved: Map<String, Value>, host: Rc<dyn Host>, python: &str) -> Self {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+        {
+            AnyScript::Python(PyScript::load(
+                path,
+                saved,
+                host,
+                &python::python_exe(python),
+            ))
+        } else {
+            AnyScript::Lua(Script::load(path, saved, host))
+        }
+    }
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Lua(s) => &s.name,
+            Self::Python(s) => &s.name,
+        }
+    }
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Lua(s) => &s.path,
+            Self::Python(s) => &s.path,
+        }
+    }
+    pub fn description(&self) -> &str {
+        match self {
+            Self::Lua(s) => &s.description,
+            Self::Python(s) => &s.description,
+        }
+    }
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Lua(s) => s.error.as_deref(),
+            Self::Python(s) => s.error.as_deref(),
+        }
+    }
+    pub fn props(&self) -> &[Prop] {
+        match self {
+            Self::Lua(s) => &s.props,
+            Self::Python(s) => &s.props,
+        }
+    }
+    pub fn merged(&self) -> Map<String, Value> {
+        match self {
+            Self::Lua(s) => s.settings.merged(),
+            Self::Python(s) => s.merged(),
+        }
+    }
+    pub fn set_setting(&mut self, k: &str, v: Value) {
+        match self {
+            Self::Lua(s) => s.set_setting(k, v),
+            Self::Python(s) => s.set_setting(k, v),
+        }
+    }
+    pub fn click(&mut self, i: usize) {
+        match self {
+            Self::Lua(s) => s.click(i),
+            Self::Python(s) => s.click(i),
+        }
+    }
+    pub fn tick(&mut self, dt: f64) {
+        match self {
+            Self::Lua(s) => s.tick(dt),
+            Self::Python(s) => s.tick(dt),
+        }
+    }
+    pub fn fire(&mut self, e: i64) {
+        match self {
+            Self::Lua(s) => s.fire(e),
+            Self::Python(s) => s.fire(e),
+        }
+    }
+    pub fn refresh_props(&mut self) {
+        match self {
+            Self::Lua(s) => s.refresh_props(),
+            Self::Python(s) => s.refresh_props(),
+        }
+    }
+    pub fn save(&mut self) -> Map<String, Value> {
+        match self {
+            Self::Lua(s) => s.save(),
+            Self::Python(s) => s.save(),
+        }
+    }
+    pub fn unload(&mut self) {
+        match self {
+            Self::Lua(s) => s.unload(),
+            Self::Python(s) => s.unload(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

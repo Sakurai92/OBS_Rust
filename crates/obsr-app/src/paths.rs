@@ -402,6 +402,7 @@ impl Paths {
         }
         g.projector_on_top = b("ProjectorAlwaysOnTop", g.projector_on_top);
         g.swap_scenes = b("SwapScenesMode", g.swap_scenes);
+        g.python_path = ini.get("Python", "Path64bit").unwrap_or("").to_string();
         if let Some(v) = ini
             .get("BasicWindow", "ExtraBrowserDocks")
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
@@ -445,6 +446,7 @@ impl Paths {
         set("CenterSnapping", g.center_snapping);
         set("ProjectorAlwaysOnTop", g.projector_on_top);
         set("SwapScenesMode", g.swap_scenes);
+        ini.set("Python", "Path64bit", &g.python_path);
         let docks: Vec<serde_json::Value> = g
             .browser_docks
             .iter()
@@ -513,6 +515,8 @@ pub struct GeneralSettings {
     pub swap_scenes: bool,
     /// Custom browser docks ([BasicWindow] ExtraBrowserDocks): (title, url, uuid)
     pub browser_docks: Vec<(String, String, String)>,
+    /// スクリプト → Python 設定 ([Python] Path64bit)
+    pub python_path: String,
 }
 
 impl Default for GeneralSettings {
@@ -536,6 +540,7 @@ impl Default for GeneralSettings {
             theme: "com.obsproject.Yami.Original".into(),
             swap_scenes: true,
             browser_docks: Vec::new(),
+            python_path: String::new(),
         }
     }
 }

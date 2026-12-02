@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, RichText, Ui};
 use obsr_core::SceneCollection;
-use obsr_script::{Host, Output, PropKind, Script};
+use obsr_script::{AnyScript, Host, Output, PropKind};
 use obsr_win::OutputKind;
 use serde_json::{json, Map, Value};
 
@@ -195,7 +195,7 @@ impl Host for AppHost {
 
 pub(super) struct Scripts {
     host: Option<Rc<AppHost>>,
-    list: Vec<Script>,
+    list: Vec<AnyScript>,
     loaded_for: Option<String>,
     sel: Option<usize>,
     prev: Status,
@@ -271,18 +271,8 @@ impl App {
 
     fn load_script(&mut self, path: PathBuf, settings: Map<String, Value>) {
         let host = self.script_host();
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
-        {
-            host.log(
-                obsr_script::LOG_WARNING,
-                &path.to_string_lossy(),
-                "Python スクリプトは未対応です（Lua スクリプトのみ実行できます）",
-            );
-            return;
-        }
-        let s = Script::load(&path, settings, host);
+        let py = self.general.python_path.clone();
+        let s = AnyScript::load(&path, settings, host, &py);
         self.scripts.list.push(s);
     }
 
@@ -290,8 +280,8 @@ impl App {
         let arr: Vec<Value> = self
             .scripts
             .list
-            .iter()
-            .map(|s| json!({"path": s.path.to_string_lossy().replace('\\', "/"), "settings": Value::Object(s.save())}))
+            .iter_mut()
+            .map(|s| json!({"path": s.path().to_string_lossy().replace('\\', "/"), "settings": Value::Object(s.save())}))
             .collect();
         self.with_coll(|c| {
             let m = c
@@ -487,6 +477,7 @@ impl App {
         let mut remove = None;
         let mut reload = None;
         let mut changed = false;
+        let mut py_path = self.general.python_path.clone();
         let sc = &mut self.scripts;
         let (closed, _, _) = dialog(
             ctx,
@@ -506,8 +497,8 @@ impl App {
                             .show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(250.0, 380.0));
                                 for (i, s) in sc.list.iter().enumerate() {
-                                    let mut t = RichText::new(&s.name);
-                                    if s.error.is_some() {
+                                    let mut t = RichText::new(s.name());
+                                    if s.error().is_some() {
                                         t = t.color(crate::theme::RED2);
                                     }
                                     if ui.selectable_label(sc.sel == Some(i), t).clicked() {
@@ -529,6 +520,22 @@ impl App {
                                 sc.show_log = !sc.show_log;
                             }
                         });
+                        ui.add_space(8.0);
+                        ui.collapsing(tr("PythonSettings"), |ui| {
+                            ui.label(tr("PythonSettings.PythonInstallPath64bit"));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut py_path)
+                                        .desired_width(170.0)
+                                        .hint_text("PATH の python"),
+                                );
+                                if ui.button(tr("PythonSettings.BrowsePythonPath")).clicked() {
+                                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                        py_path = d.to_string_lossy().into_owned();
+                                    }
+                                }
+                            });
+                        });
                     });
                     ui.separator();
                     ui.vertical(|ui| {
@@ -547,13 +554,13 @@ impl App {
                         let Some(s) = sc.sel.and_then(|i| sc.list.get_mut(i)) else {
                             return;
                         };
-                        if let Some(e) = &s.error {
+                        if let Some(e) = s.error() {
                             ui.label(RichText::new(e).color(crate::theme::RED2));
                             return;
                         }
                         ui.label(RichText::new(tr("Description")).strong());
                         // OBS renders the description as rich text; show it as plain text
-                        let desc = strip_html(&s.description);
+                        let desc = strip_html(s.description());
                         ui.label(desc);
                         ui.separator();
                         changed |= script_props(ui, s);
@@ -562,6 +569,10 @@ impl App {
             },
         );
         self.opened_dialogs = opened;
+        if py_path != self.general.python_path {
+            self.general.python_path = py_path;
+            self.paths.save_general(&self.general);
+        }
         if closed {
             self.scripts_open = false;
             self.store_scripts();
@@ -584,13 +595,15 @@ impl App {
             changed = true;
         }
         if let Some(i) = reload.filter(|i| *i < self.scripts.list.len()) {
-            let old = self.scripts.list.remove(i);
+            let mut old = self.scripts.list.remove(i);
             let set = old.save();
-            let path = old.path.clone();
-            let mut old = old;
+            let path = old.path().to_path_buf();
             old.unload();
             let host = self.script_host();
-            self.scripts.list.insert(i, Script::load(&path, set, host));
+            let py = self.general.python_path.clone();
+            self.scripts
+                .list
+                .insert(i, AnyScript::load(&path, set, host, &py));
         }
         if changed {
             self.store_scripts();
@@ -621,15 +634,15 @@ fn strip_html(s: &str) -> String {
 }
 
 /// Property panel for a script (same widgets as the source properties).
-fn script_props(ui: &mut Ui, s: &mut Script) -> bool {
-    let vals = s.settings.merged();
+fn script_props(ui: &mut Ui, s: &mut AnyScript) -> bool {
+    let vals = s.merged();
     let mut set: Option<(String, Value)> = None;
     let mut click = None;
-    egui::Grid::new(("script-props", &s.name))
+    egui::Grid::new(("script-props", s.name().to_string()))
         .num_columns(2)
         .spacing([10.0, 6.0])
         .show(ui, |ui| {
-            for (i, p) in s.props.iter().enumerate() {
+            for (i, p) in s.props().iter().enumerate() {
                 if !p.visible {
                     continue;
                 }
