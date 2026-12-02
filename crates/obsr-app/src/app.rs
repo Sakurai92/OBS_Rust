@@ -29,6 +29,7 @@ mod scripts;
 mod settings;
 mod tools;
 mod transform;
+mod undo;
 mod wizard;
 
 /// Log to %APPDATA%\obs-rust\logs\obs-rust.log (previous run kept as .prev.log)
@@ -386,6 +387,7 @@ struct App {
     scripts_open: bool,
     scripts: scripts::Scripts,
     wizard: wizard::Wizard,
+    undo: undo::Undo,
     update_result: Arc<std::sync::Mutex<Option<String>>>,
     profile_name: String,
     transform_dialog: bool,
@@ -486,6 +488,7 @@ impl App {
             scripts_open: false,
             scripts: Default::default(),
             wizard: Default::default(),
+            undo: Default::default(),
             update_result: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
@@ -629,7 +632,23 @@ impl App {
     fn with_coll<R>(&mut self, f: impl FnOnce(&mut SceneCollection) -> R) -> R {
         self.dirty = true;
         let mut c = self.engine.shared.collection.lock();
+        self.undo.before_change(&c);
         f(&mut c)
+    }
+
+    pub(super) fn undo_redo(&mut self, redo: bool) {
+        let mut c = self.engine.shared.collection.lock();
+        let ok = if redo {
+            self.undo.redo(&mut c)
+        } else {
+            self.undo.undo(&mut c)
+        };
+        drop(c);
+        if ok {
+            self.dirty = true;
+            self.selected_item = None;
+            self.multi_sel.clear();
+        }
     }
 
     fn save_now(&mut self) {
@@ -3187,6 +3206,26 @@ impl eframe::App for App {
             self.dirty = true;
         }
         crate::theme::poll(ui.ctx());
+        // undo: one step per gesture (committed when the mouse is released)
+        if !ui.ctx().input(|i| i.pointer.any_down()) {
+            let c = self.engine.shared.collection.lock();
+            self.undo.commit(&c);
+        }
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (z, y) = ui.ctx().input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                        || i.consume_key(
+                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                            egui::Key::Z,
+                        ),
+                )
+            });
+            if z || y {
+                self.undo_redo(y);
+            }
+        }
         let plain = egui::Frame::new().fill(BG_WINDOW());
         egui::Panel::top("menu")
             .frame(plain.inner_margin(egui::Margin::symmetric(0, 0)))

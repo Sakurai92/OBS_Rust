@@ -386,8 +386,26 @@ impl App {
 
     fn edit_menu(&mut self, ui: &mut Ui) {
         let sel = self.selected_item;
-        ui.add_enabled(false, egui::Button::new(tr("Undo.Undo")));
-        ui.add_enabled(false, egui::Button::new(tr("Undo.Redo")));
+        if ui
+            .add_enabled(
+                self.undo.can_undo(),
+                egui::Button::new(tr("Undo.Undo")).shortcut_text("Ctrl+Z"),
+            )
+            .clicked()
+        {
+            self.undo_redo(false);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                self.undo.can_redo(),
+                egui::Button::new(tr("Undo.Redo")).shortcut_text("Ctrl+Y"),
+            )
+            .clicked()
+        {
+            self.undo_redo(true);
+            ui.close();
+        }
         ui.separator();
         if ui
             .add_enabled(sel.is_some(), egui::Button::new(tr("Copy")))

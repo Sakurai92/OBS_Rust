@@ -118,6 +118,7 @@ impl App {
                 self.paths.set_collection(stem, name);
                 self.selected_item = None;
                 *self.engine.shared.collection.lock() = c;
+                self.undo.clear();
                 self.engine.reset_program();
                 self.dirty = false;
             }
