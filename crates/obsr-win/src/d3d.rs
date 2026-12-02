@@ -20,14 +20,57 @@ pub struct Device {
     pub winrt: IDirect3DDevice,
 }
 
+/// Settings → Advanced → Video adapter ([Video] AdapterIdx), used by `Device::new`.
+pub static ADAPTER_IDX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Names of the DXGI adapters (OBS' adapter list).
+pub fn adapters() -> Vec<String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            if let Ok(d) = a.GetDesc1() {
+                // skip the software rasterizer (DXGI_ADAPTER_FLAG_SOFTWARE)
+                if d.Flags & 2 == 0 {
+                    let n = d.Description.iter().position(|c| *c == 0).unwrap_or(128);
+                    out.push(String::from_utf16_lossy(&d.Description[..n]));
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn selected_adapter() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let idx = ADAPTER_IDX.load(std::sync::atomic::Ordering::Relaxed);
+    if idx == 0 {
+        return None;
+    }
+    unsafe {
+        let f = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        f.EnumAdapters1(idx).ok()?.cast().ok()
+    }
+}
+
 impl Device {
     pub fn new() -> Result<Self> {
         let mut device = None;
         let mut context = None;
+        let adapter = selected_adapter();
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter.as_ref(),
+                if adapter.is_some() {
+                    windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN
+                } else {
+                    D3D_DRIVER_TYPE_HARDWARE
+                },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),

@@ -27,6 +27,7 @@ mod docks;
 mod projector;
 mod remux;
 mod scripts;
+mod setpages;
 mod settings;
 mod tools;
 mod transform;
@@ -124,26 +125,58 @@ const ADDABLE: &[(&str, &str)] = &[
 ];
 
 /// Fixed hotkey actions (id, label). Scene switches are "scene:<name>".
+/// Local IP addresses for Settings → Advanced → Network → Bind to IP.
+fn local_ips() -> Vec<String> {
+    // the address used for outbound traffic, plus loopback (no extra crate needed)
+    let mut v = Vec::new();
+    if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if s.connect("8.8.8.8:80").is_ok() {
+            if let Ok(a) = s.local_addr() {
+                v.push(a.ip().to_string());
+            }
+        }
+    }
+    v
+}
+
+/// Frontend hotkeys (OBSBasic::InitHotkeys), labelled with OBS' strings.
 const HOTKEY_ACTIONS: &[(&str, &str)] = &[
-    ("record", "録画開始/停止"),
-    ("screenshot", "出力をスクリーンショット"),
+    ("stream_start", "Basic.Main.StartStreaming"),
+    ("stream_stop", "Basic.Main.StopStreaming"),
+    ("stream_force_stop", "Basic.Main.ForceStopStreaming"),
+    ("record_start", "Basic.Main.StartRecording"),
+    ("record_stop", "Basic.Main.StopRecording"),
+    ("pause", "Basic.Main.PauseRecording"),
+    ("unpause", "Basic.Main.UnpauseRecording"),
+    ("split_file", "Basic.Main.SplitFile"),
+    ("replay_start", "Basic.Main.StartReplayBuffer"),
+    ("replay_stop", "Basic.Main.StopReplayBuffer"),
+    ("replay_save", "Basic.Main.SaveReplay"),
+    ("vcam_start", "Basic.Main.StartVirtualCam"),
+    ("vcam_stop", "Basic.Main.StopVirtualCam"),
+    ("preview_enable", "Basic.Main.PreviewConextMenu.Enable"),
+    ("preview_disable", "Basic.Main.Preview.Disable"),
+    ("studio_enable", "Basic.EnablePreviewProgramMode"),
+    ("studio_disable", "Basic.DisablePreviewProgramMode"),
+    ("transition", "Transition"),
+    ("reset_stats", "Basic.Stats.ResetStats"),
+    ("screenshot", "Screenshot"),
+    ("screenshot_source", "Screenshot.SourceHotkey"),
+    // toggles (this app's older bindings stay usable)
     ("stream", "配信開始/停止"),
+    ("record", "録画開始/停止"),
     ("replay", "リプレイバッファ開始/停止"),
-    ("replay_save", "リプレイ保存"),
-    ("transition", "トランジション（スタジオモード）"),
-    ("pause", "録画一時停止"),
-    ("unpause", "録画再開"),
     ("studio", "スタジオモード切替"),
 ];
 
 /// Label of a hotkey action shown in Settings → Hotkeys (OBS' wording).
 fn hotkey_label(action: &str) -> String {
     if let Some((_, l)) = HOTKEY_ACTIONS.iter().find(|(a, _)| *a == action) {
-        return l.to_string();
+        return crate::locale::tr(l).to_string();
     }
     let (kind, rest) = action.split_once(':').unwrap_or((action, ""));
     match kind {
-        "scene" => format!("シーン「{rest}」に切替"),
+        "scene" => format!("{rest}: {}", crate::locale::tr("Basic.Hotkeys.SelectScene")),
         "mute" => format!("{rest}: ミュート"),
         "unmute" => format!("{rest}: ミュート解除"),
         "ptm" => format!("{rest}: プッシュ・トゥ・ミュート"),
@@ -318,7 +351,16 @@ fn handle_drag(
 
 struct SettingsDraft {
     profile: Profile,
-    encoder: VideoEncoder,
+    /// basic.ini as loaded (switching output modes re-reads that mode's keys)
+    ini: Option<obsr_core::profile::Ini>,
+    /// Settings → Audio devices: DesktopAudioDevice1/2, AuxAudioDevice1..4 ("disabled" / id)
+    global_audio: [String; 6],
+    /// meter decay rate index (fast/medium/slow), peak meter type
+    meters: (i32, i32),
+    out_tab: u8,
+    adapter: i32,
+    adapters: Vec<String>,
+    local_ips: Vec<String>,
     monitoring: String,
     hotkeys: Vec<(String, String)>,
     websocket: crate::paths::WebSocketConfig,
@@ -440,6 +482,7 @@ impl App {
         if collection.current_transition.is_empty() {
             collection.current_transition = "Fade".into();
         }
+        obsr_win::d3d::ADAPTER_IDX.store(paths.load_adapter(), Ordering::Relaxed);
         let engine = Arc::new(Engine::start(collection, profile));
         let mut app = Self {
             engine,
@@ -522,6 +565,7 @@ impl App {
         };
         app.profile_name = app.paths.profile_name();
         app.general = app.paths.load_general();
+        crate::theme::set_appearance(app.general.font_scale, app.general.density);
         crate::theme::request(&app.general.theme);
         if app.general.priority != "Normal" {
             obsr_win::engine::set_process_priority(&app.general.priority);
@@ -841,9 +885,43 @@ impl App {
             let v = find(&k);
             hotkeys.push((k, v));
         }
+        let profile = self.engine.shared.profile.lock().clone();
+        let global_audio: [String; 6] = {
+            let c = self.engine.shared.collection.lock();
+            std::array::from_fn(|i| {
+                let key = obsr_core::collection::GLOBAL_AUDIO_KEYS[i];
+                c.global_audio
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, s)| {
+                        s.settings
+                            .get("device_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "disabled".into())
+            })
+        };
+        let meters = (
+            if profile.meter_decay < 10.0 {
+                2
+            } else if profile.meter_decay < 20.0 {
+                1
+            } else {
+                0
+            },
+            profile.peak_meter as i32,
+        );
         self.settings = Some(SettingsDraft {
-            profile: self.engine.shared.profile.lock().clone(),
-            encoder: *self.engine.shared.encoder.lock(),
+            ini: obsr_core::profile::Ini::load(&self.paths.profile_dir.join("basic.ini")).ok(),
+            global_audio,
+            meters,
+            out_tab: 0,
+            adapter: obsr_win::d3d::ADAPTER_IDX.load(Ordering::Relaxed) as i32,
+            adapters: obsr_win::d3d::adapters(),
+            local_ips: local_ips(),
+            profile,
             monitoring: self.engine.shared.monitoring_device.lock().clone(),
             hotkeys,
             websocket: self.paths.load_websocket(),
@@ -3393,6 +3471,57 @@ fn run_action(engine: &Engine, action: &str) {
             engine.transition_to(&s);
         }
         "screenshot" => engine.screenshot(obsr_win::ViewTarget::Program),
+        "stream_start" | "record_start" | "replay_start" => {
+            let k = match action {
+                "stream_start" => OutputKind::Streaming,
+                "record_start" => OutputKind::Recording,
+                _ => OutputKind::ReplayBuffer,
+            };
+            if !engine.is_active(k) {
+                if let Err(e) = engine.start_output(k) {
+                    engine.shared.messages.lock().push(e);
+                }
+            }
+        }
+        "stream_stop" | "stream_force_stop" => {
+            engine.stop_output(OutputKind::Streaming);
+        }
+        "record_stop" => {
+            engine.stop_output(OutputKind::Recording);
+        }
+        "replay_stop" => {
+            engine.stop_output(OutputKind::ReplayBuffer);
+        }
+        "split_file" => {
+            if let Err(e) = engine.split_recording() {
+                engine.shared.messages.lock().push(e);
+            }
+        }
+        "vcam_start" => {
+            if let Err(e) = engine.start_virtualcam() {
+                engine.shared.messages.lock().push(e);
+            }
+        }
+        "vcam_stop" => engine.stop_virtualcam(),
+        "preview_enable" | "preview_disable" => engine
+            .shared
+            .preview_enabled
+            .store(action == "preview_enable", Ordering::Relaxed),
+        "studio_enable" | "studio_disable" => {
+            let on = action == "studio_enable";
+            engine.shared.studio_mode.store(on, Ordering::Relaxed);
+            if !on {
+                let mut c = engine.shared.collection.lock();
+                c.current_scene = c.current_program_scene.clone();
+            }
+        }
+        "reset_stats" => engine.reset_stats(),
+        "screenshot_source" => {
+            let sel = engine.shared.selected_source.lock().clone();
+            if let Some(n) = sel {
+                engine.screenshot(obsr_win::ViewTarget::Source(n));
+            }
+        }
         "pause" => engine.set_recording_paused(true),
         "unpause" => engine.set_recording_paused(false),
         "studio" => {
@@ -3737,6 +3866,13 @@ impl eframe::App for App {
         }
         self.update_textures(&ctx);
         self.update_title(&ctx);
+        {
+            let sel = self.selected_source_name();
+            let mut cur = self.engine.shared.selected_source.lock();
+            if *cur != sel {
+                *cur = sel;
+            }
+        }
         if self.engine.shared.dirty.swap(false, Ordering::Relaxed) {
             self.dirty = true;
         }

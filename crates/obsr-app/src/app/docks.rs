@@ -60,7 +60,7 @@ pub(super) fn dock_with_bg(
         title_rect.left_center() + EVec2::new(7.0, 0.0),
         Align2::LEFT_CENTER,
         title,
-        FontId::new(FONT_SMALL, theme::bold()),
+        FontId::new(FONT_SMALL(), theme::bold()),
         TEXT(),
     );
     icons::img(icons::popout(), 12.0).paint_at(
@@ -229,7 +229,7 @@ fn icon_check(
 fn row_text(ui: &Ui, rect: Rect, x: f32, text: &str, color: Color32) {
     let galley =
         ui.painter()
-            .layout_no_wrap(text.to_string(), FontId::proportional(FONT_BASE), color);
+            .layout_no_wrap(text.to_string(), FontId::proportional(FONT_BASE()), color);
     let pos = Pos2::new(rect.min.x + x, rect.center().y - galley.size().y / 2.0);
     ui.painter()
         .with_clip_rect(rect.shrink2(EVec2::new(2.0, 0.0)))
@@ -937,7 +937,7 @@ impl App {
                                     c + EVec2::new(0.0, 34.0 + k as f32 * 18.0),
                                     Align2::CENTER_CENTER,
                                     line,
-                                    FontId::proportional(FONT_BASE),
+                                    FontId::proportional(FONT_BASE()),
                                     TEXT(),
                                 );
                             }
@@ -2411,7 +2411,7 @@ fn control_button(ui: &mut Ui, label: &str, active: bool, w: f32) -> bool {
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(FONT_BASE),
+        FontId::proportional(FONT_BASE()),
         TEXT(),
     );
     resp.clicked()
@@ -2550,7 +2550,7 @@ pub(super) fn spin_box(
             Pos2::new(text_r.min.x + 10.0, text_r.center().y),
             Align2::LEFT_CENTER,
             format!("{value}{suffix}"),
-            FontId::proportional(FONT_BASE),
+            FontId::proportional(FONT_BASE()),
             TEXT(),
         );
         if resp.clicked() {

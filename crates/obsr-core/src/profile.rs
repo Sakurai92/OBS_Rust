@@ -168,6 +168,13 @@ pub struct Profile {
     pub ignore_recommended: bool,
     /// service.json bwtest (Twitch bandwidth test mode)
     pub bwtest: bool,
+    /// [SimpleOutput] FileNameWithoutSpace / [AdvOut] RecFileNameWithoutSpace
+    pub no_space: bool,
+    /// [AdvOut] RecSplitFileType "Manual": split only by hotkey
+    pub split_manual: bool,
+    /// [Audio] MeterDecayRate (dB/s: 23.53 fast, 11.76 medium, 8.57 slow) / PeakMeterType (0 sample, 1 true peak)
+    pub meter_decay: f64,
+    pub peak_meter: u32,
 }
 
 /// Encoder settings (OBS' streamEncoder.json / recordEncoder.json).
@@ -400,6 +407,10 @@ impl Default for Profile {
             auth_pass: String::new(),
             ignore_recommended: false,
             bwtest: false,
+            no_space: false,
+            split_manual: false,
+            meter_decay: 23.53,
+            peak_meter: 0,
         }
     }
 }
@@ -473,6 +484,7 @@ impl Profile {
         p.full_range = g("Video", "ColorRange") == Some("Full");
         p.split_file = gb("AdvOut", "RecSplitFile", false);
         p.split_by_size = g("AdvOut", "RecSplitFileType") == Some("Size");
+        p.split_manual = g("AdvOut", "RecSplitFileType") == Some("Manual");
         p.split_minutes = ini
             .get_u32("AdvOut", "RecSplitFileTime")
             .unwrap_or(15)
@@ -501,6 +513,10 @@ impl Profile {
         }
         p.sample_rate = ini.get_u32("Audio", "SampleRate").unwrap_or(48_000);
         p.channel_setup = gs("Audio", "ChannelSetup", "Stereo");
+        p.meter_decay = g("Audio", "MeterDecayRate")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(23.53);
+        p.peak_meter = ini.get_u32("Audio", "PeakMeterType").unwrap_or(0);
         p.channels = channels_of(&p.channel_setup);
         p.output_mode = gs("Output", "Mode", "Simple");
         for i in 0..6 {
@@ -528,6 +544,7 @@ impl Profile {
         let adv = p.output_mode == "Advanced";
         if !adv {
             p.rec_path = gs(so, "FilePath", "");
+            p.no_space = gb(so, "FileNameWithoutSpace", false);
             p.rec_format = g(so, "RecFormat2")
                 .or(g(so, "RecFormat"))
                 .unwrap_or("mkv")
@@ -550,6 +567,7 @@ impl Profile {
         } else {
             let ao = "AdvOut";
             p.rec_path = gs(ao, "RecFilePath", "");
+            p.no_space = gb(ao, "RecFileNameWithoutSpace", false);
             p.rec_format = g(ao, "RecFormat2")
                 .or(g(ao, "RecFormat"))
                 .unwrap_or("mkv")
@@ -633,6 +651,8 @@ impl Profile {
         }
         ini.set("Audio", "SampleRate", self.sample_rate);
         ini.set("Audio", "ChannelSetup", &self.channel_setup);
+        ini.set("Audio", "MeterDecayRate", self.meter_decay);
+        ini.set("Audio", "PeakMeterType", self.peak_meter);
         ini.set("Output", "Mode", &self.output_mode);
         ini.set("Output", "DelayEnable", b(self.delay_enabled));
         ini.set("Output", "DelaySec", self.delay_secs);
@@ -677,6 +697,7 @@ impl Profile {
         }
         if self.output_mode != "Advanced" {
             ini.set(so, "FilePath", &self.rec_path);
+            ini.set(so, "FileNameWithoutSpace", b(self.no_space));
             ini.set(so, "RecFormat2", &self.rec_format);
             ini.set(so, "VBitrate", self.video_bitrate_kbps);
             ini.set(so, "ABitrate", self.audio_bitrate_kbps);
@@ -696,6 +717,7 @@ impl Profile {
         } else {
             let ao = "AdvOut";
             ini.set(ao, "RecFilePath", &self.rec_path);
+            ini.set(ao, "RecFileNameWithoutSpace", b(self.no_space));
             ini.set(ao, "RecFormat2", &self.rec_format);
             ini.set(ao, "Encoder", &self.stream_encoder);
             ini.set(ao, "RecEncoder", &self.rec.encoder);

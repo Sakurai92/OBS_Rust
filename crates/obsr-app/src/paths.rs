@@ -142,6 +142,12 @@ impl Paths {
         {
             p.read_encoder_json(&v);
         }
+        if let Some(v) = std::fs::read_to_string(self.profile_dir.join("recordEncoder.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        {
+            p.rec.read_json(&v);
+        }
         if !p.stream_service.is_empty() && (p.stream_server == "auto" || p.stream_server.is_empty())
         {
             p.stream_server = crate::services::resolve_url(&p.stream_service, &p.stream_server);
@@ -149,33 +155,53 @@ impl Paths {
         p
     }
 
-    pub fn save_profile(&self, p: &Profile, encoder_id: &str) -> std::io::Result<()> {
+    pub fn save_profile(&self, p: &Profile) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.profile_dir)?;
         let path = self.profile_dir.join("basic.ini");
         let mut ini = Ini::load(&path).unwrap_or_default();
         p.write_ini(&mut ini);
-        ini.set("SimpleOutput", "StreamEncoder", encoder_id);
-        ini.set("SimpleOutput", "RecEncoder", encoder_id);
         std::fs::write(&path, ini.to_string())?;
         std::fs::write(
             self.profile_dir.join("streamEncoder.json"),
             serde_json::to_string_pretty(&p.encoder_json()).unwrap(),
         )?;
+        if p.output_mode == "Advanced" && p.rec.encoder != "none" {
+            std::fs::write(
+                self.profile_dir.join("recordEncoder.json"),
+                serde_json::to_string_pretty(&p.rec.json()).unwrap(),
+            )?;
+        }
         let svc = if p.stream_service.is_empty() {
             serde_json::json!({
                 "type": "rtmp_custom",
-                "settings": {"server": p.stream_server, "key": p.stream_key, "use_auth": false}
+                "settings": {"server": p.stream_server, "key": p.stream_key,
+                    "use_auth": p.use_auth, "username": p.auth_user, "password": p.auth_pass}
             })
         } else {
             serde_json::json!({
                 "type": "rtmp_common",
-                "settings": {"service": p.stream_service, "server": p.stream_server, "key": p.stream_key}
+                "settings": {"service": p.stream_service, "server": p.stream_server,
+                    "key": p.stream_key, "bwtest": p.bwtest}
             })
         };
         std::fs::write(
             self.profile_dir.join("service.json"),
             serde_json::to_string_pretty(&svc).unwrap(),
         )
+    }
+
+    /// [Video] AdapterIdx (user config in OBS 31+)
+    pub fn load_adapter(&self) -> u32 {
+        Ini::load(&self.global_ini)
+            .ok()
+            .and_then(|i| i.get_u32("Video", "AdapterIdx"))
+            .unwrap_or(0)
+    }
+
+    pub fn save_adapter(&self, idx: u32) {
+        let mut ini = Ini::load(&self.global_ini).unwrap_or_default();
+        ini.set("Video", "AdapterIdx", idx);
+        let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
     /// Hotkey bindings (action id -> combo), stored in global.ini [Hotkeys].
@@ -438,6 +464,58 @@ impl Paths {
         if let Some(t) = ini.get("Appearance", "Theme") {
             g.theme = t.to_string();
         }
+        let gb = |sec: &str, k: &str, d: bool| {
+            ini.get(sec, k)
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(d)
+        };
+        let gi =
+            |sec: &str, k: &str, d: i32| ini.get(sec, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let gs = |sec: &str, k: &str, d: &str| ini.get(sec, k).unwrap_or(d).to_string();
+        let bw = "BasicWindow";
+        g.sys_tray = gb(bw, "SysTrayEnabled", g.sys_tray);
+        g.sys_tray_when_started = gb(bw, "SysTrayWhenStarted", g.sys_tray_when_started);
+        g.sys_tray_minimize = gb(bw, "SysTrayMinimizeToTray", g.sys_tray_minimize);
+        g.overflow_always = gb(bw, "OverflowAlwaysVisible", g.overflow_always);
+        g.overflow_hidden = gb(bw, "OverflowHidden", g.overflow_hidden);
+        g.overflow_selection_hidden =
+            gb(bw, "OverflowSelectionHidden", g.overflow_selection_hidden);
+        g.safe_areas = gb(bw, "ShowSafeAreas", g.safe_areas);
+        g.spacing_helpers = gb(bw, "SpacingHelpersEnabled", g.spacing_helpers);
+        g.transition_on_dblclick = gb(bw, "TransitionOnDoubleClick", g.transition_on_dblclick);
+        g.portrait_layout = gb(bw, "StudioPortraitLayout", g.portrait_layout);
+        g.studio_labels = gb(bw, "StudioModeLabels", g.studio_labels);
+        g.mv_mouse_switch = gb(bw, "MultiviewMouseSwitch", g.mv_mouse_switch);
+        g.mv_draw_names = gb(bw, "MultiviewDrawNames", g.mv_draw_names);
+        g.mv_draw_areas = gb(bw, "MultiviewDrawAreas", g.mv_draw_areas);
+        g.mv_layout = gi(bw, "MultiviewLayout", 0);
+        g.hide_projector_cursor = gb(bw, "HideProjectorCursor", false);
+        g.save_projectors = gb(bw, "SaveProjectors", false);
+        g.close_projectors = gb(bw, "CloseExistingProjectors", false);
+        g.auto_collection_search = gb("General", "AutomaticCollectionSearch", true);
+        g.auto_updates = gb("General", "EnableAutoUpdates", true);
+        g.update_branch = gs("General", "UpdateBranch", "stable");
+        g.font_scale = gi("Appearance", "FontScale", 10).clamp(5, 20);
+        g.density = gi("Appearance", "Density", 1);
+        g.disable_ducking = gb("Audio", "DisableAudioDucking", true);
+        g.low_latency_audio = gb("Audio", "LowLatencyAudioBuffering", false);
+        g.a11y_override = gb("Accessibility", "OverrideColors", false);
+        g.a11y_preset = gi("Accessibility", "ColorPreset", 0);
+        g.a11y_colors = match g.a11y_preset {
+            1 => A11Y_COLORBLIND,
+            99 => {
+                let mut c = A11Y_DEFAULT;
+                for (i, k) in A11Y_KEYS.iter().enumerate() {
+                    c[i] = gi("Accessibility", k, c[i] as i32) as u32 & 0xFFFFFF;
+                }
+                c
+            }
+            _ => A11Y_DEFAULT,
+        };
+        g.confirm_exit = gb("General", "ConfirmOnExit", true);
+        g.hotkey_focus = gs("General", "HotkeyFocusType", "NeverDisableHotkeys");
+        g.browser_hwaccel = gb("General", "BrowserHWAccel", true);
+        g.renderer = gs("Video", "Renderer", "Direct3D 11");
         g
     }
 
@@ -474,6 +552,47 @@ impl Paths {
         );
         ini.set("BasicWindow", "SnapDistance", g.snap_distance);
         ini.set("Appearance", "Theme", &g.theme);
+        let mut sb =
+            |sec: &str, k: &str, v: bool| ini.set(sec, k, if v { "true" } else { "false" });
+        let bw = "BasicWindow";
+        sb(bw, "SysTrayEnabled", g.sys_tray);
+        sb(bw, "SysTrayWhenStarted", g.sys_tray_when_started);
+        sb(bw, "SysTrayMinimizeToTray", g.sys_tray_minimize);
+        sb(bw, "OverflowAlwaysVisible", g.overflow_always);
+        sb(bw, "OverflowHidden", g.overflow_hidden);
+        sb(bw, "OverflowSelectionHidden", g.overflow_selection_hidden);
+        sb(bw, "ShowSafeAreas", g.safe_areas);
+        sb(bw, "SpacingHelpersEnabled", g.spacing_helpers);
+        sb(bw, "TransitionOnDoubleClick", g.transition_on_dblclick);
+        sb(bw, "StudioPortraitLayout", g.portrait_layout);
+        sb(bw, "StudioModeLabels", g.studio_labels);
+        sb(bw, "MultiviewMouseSwitch", g.mv_mouse_switch);
+        sb(bw, "MultiviewDrawNames", g.mv_draw_names);
+        sb(bw, "MultiviewDrawAreas", g.mv_draw_areas);
+        sb(bw, "HideProjectorCursor", g.hide_projector_cursor);
+        sb(bw, "SaveProjectors", g.save_projectors);
+        sb(bw, "CloseExistingProjectors", g.close_projectors);
+        sb(
+            "General",
+            "AutomaticCollectionSearch",
+            g.auto_collection_search,
+        );
+        sb("General", "EnableAutoUpdates", g.auto_updates);
+        sb("Audio", "DisableAudioDucking", g.disable_ducking);
+        sb("Audio", "LowLatencyAudioBuffering", g.low_latency_audio);
+        sb("Accessibility", "OverrideColors", g.a11y_override);
+        sb("General", "ConfirmOnExit", g.confirm_exit);
+        sb("General", "BrowserHWAccel", g.browser_hwaccel);
+        ini.set(bw, "MultiviewLayout", g.mv_layout);
+        ini.set("General", "UpdateBranch", &g.update_branch);
+        ini.set("Appearance", "FontScale", g.font_scale);
+        ini.set("Appearance", "Density", g.density);
+        ini.set("Accessibility", "ColorPreset", g.a11y_preset);
+        for (i, k) in A11Y_KEYS.iter().enumerate() {
+            ini.set("Accessibility", k, g.a11y_colors[i] | 0xFF00_0000);
+        }
+        ini.set("General", "HotkeyFocusType", &g.hotkey_focus);
+        ini.set("Video", "Renderer", &g.renderer);
         let _ = std::fs::write(&self.global_ini, ini.to_string());
     }
 
@@ -534,7 +653,68 @@ pub struct GeneralSettings {
     pub python_path: String,
     /// [General] ProcessPriority: High / AboveNormal / Normal / BelowNormal / Idle
     pub priority: String,
+    // ---- the rest of OBS' general/appearance/audio/accessibility/advanced options
+    pub sys_tray: bool,
+    pub sys_tray_when_started: bool,
+    pub sys_tray_minimize: bool,
+    pub overflow_always: bool,
+    pub overflow_hidden: bool,
+    pub overflow_selection_hidden: bool,
+    pub safe_areas: bool,
+    pub spacing_helpers: bool,
+    pub transition_on_dblclick: bool,
+    pub portrait_layout: bool,
+    pub studio_labels: bool,
+    pub mv_mouse_switch: bool,
+    pub mv_draw_names: bool,
+    pub mv_draw_areas: bool,
+    /// MultiviewLayout (OBS enum: 0 horizontal top, 1 horizontal bottom, 2 vertical left,
+    /// 3 vertical right, 4 18 scenes, 5 24 scenes, 6/7/8/9 4/9/16/25 scenes only)
+    pub mv_layout: i32,
+    pub hide_projector_cursor: bool,
+    pub save_projectors: bool,
+    pub close_projectors: bool,
+    pub auto_collection_search: bool,
+    pub auto_updates: bool,
+    pub update_branch: String,
+    /// [Appearance] FontScale (10 = 100%) / Density (OBS button id)
+    pub font_scale: i32,
+    pub density: i32,
+    /// [Audio] DisableAudioDucking / LowLatencyAudioBuffering
+    pub disable_ducking: bool,
+    pub low_latency_audio: bool,
+    /// [Accessibility] OverrideColors / ColorPreset (0 default, 1 colour blind, 99 custom)
+    /// and the 9 colours (0xAABBGGRR like OBS)
+    pub a11y_override: bool,
+    pub a11y_preset: i32,
+    pub a11y_colors: [u32; 9],
+    /// [General] ConfirmOnExit / HotkeyFocusType / BrowserHWAccel, [Video] Renderer
+    pub confirm_exit: bool,
+    pub hotkey_focus: String,
+    pub browser_hwaccel: bool,
+    pub renderer: String,
 }
+
+/// OBS' accessibility colour keys in [Accessibility] (same order as `a11y_colors`).
+pub const A11Y_KEYS: [&str; 9] = [
+    "SelectRed",
+    "SelectGreen",
+    "SelectBlue",
+    "MixerGreen",
+    "MixerYellow",
+    "MixerRed",
+    "MixerGreenActive",
+    "MixerYellowActive",
+    "MixerRedActive",
+];
+
+/// Default and colour-blind presets (OBSBasicSettings_A11y.cpp), 0xBBGGRR.
+pub const A11Y_DEFAULT: [u32; 9] = [
+    0x0000FF, 0x00FF00, 0xFF7F00, 0x267f26, 0x267f7f, 0x26267f, 0x4cff4c, 0x4cffff, 0x4c4cff,
+];
+pub const A11Y_COLORBLIND: [u32; 9] = [
+    0x3349F9, 0xFF56C9, 0xB09B44, 0x4A1A60, 0x1F2C97, 0x675B28, 0x742E94, 0x3349F9, 0xBEAC63,
+];
 
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -559,6 +739,38 @@ impl Default for GeneralSettings {
             browser_docks: Vec::new(),
             python_path: String::new(),
             priority: "Normal".into(),
+            sys_tray: true,
+            sys_tray_when_started: false,
+            sys_tray_minimize: false,
+            overflow_always: false,
+            overflow_hidden: false,
+            overflow_selection_hidden: false,
+            safe_areas: false,
+            spacing_helpers: true,
+            transition_on_dblclick: true,
+            portrait_layout: false,
+            studio_labels: true,
+            mv_mouse_switch: true,
+            mv_draw_names: true,
+            mv_draw_areas: true,
+            mv_layout: 0,
+            hide_projector_cursor: false,
+            save_projectors: false,
+            close_projectors: false,
+            auto_collection_search: true,
+            auto_updates: true,
+            update_branch: "stable".into(),
+            font_scale: 10,
+            density: 1,
+            disable_ducking: true,
+            low_latency_audio: false,
+            a11y_override: false,
+            a11y_preset: 0,
+            a11y_colors: A11Y_DEFAULT,
+            confirm_exit: true,
+            hotkey_focus: "NeverDisableHotkeys".into(),
+            browser_hwaccel: true,
+            renderer: "Direct3D 11".into(),
         }
     }
 }

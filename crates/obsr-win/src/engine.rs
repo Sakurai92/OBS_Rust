@@ -113,6 +113,10 @@ pub struct Shared {
     /// Studio-mode preview (the scene being edited).
     pub studio_preview: Mutex<PreviewFrame>,
     pub studio_mode: AtomicBool,
+    /// Preview rendering on/off (OBS' "プレビュー無効化"): saves GPU readback work.
+    pub preview_enabled: AtomicBool,
+    /// Source selected in the UI (for the "screenshot selected source" hotkey).
+    pub selected_source: Mutex<Option<String>>,
     /// A multiview window is open: keep every scene's sources alive and
     /// render scene thumbnails (`thumbs`).
     pub multiview: AtomicBool,
@@ -165,6 +169,8 @@ impl Engine {
             preview: Mutex::new(PreviewFrame::default()),
             studio_preview: Mutex::new(PreviewFrame::default()),
             studio_mode: AtomicBool::new(false),
+            preview_enabled: AtomicBool::new(true),
+            selected_source: Mutex::new(None),
             multiview: AtomicBool::new(false),
             thumbs: Mutex::new(HashMap::new()),
             views: Mutex::new(Vec::new()),
@@ -282,8 +288,11 @@ impl Engine {
                     p.rec_format.as_str()
                 };
                 let ext = OutputConfig::file_extension(fmt);
-                let base =
+                let mut base =
                     obsr_core::profile::format_filename(&p.filename_format, local_time(), &p);
+                if p.no_space {
+                    base = base.replace(' ', "_");
+                }
                 let mut path = dir.join(format!("{base}.{ext}"));
                 // OverwriteIfExists off: "name (2).mkv", like OBS
                 let mut n = 2;
@@ -385,7 +394,7 @@ impl Engine {
                 rescale: plan.rescale,
                 custom: plan.custom.clone(),
             },
-            split_secs: if kind == OutputKind::Recording && p.split_file {
+            split_secs: if kind == OutputKind::Recording && p.split_file && !p.split_manual {
                 if p.split_by_size {
                     // size → time with the configured bitrates (ffmpeg's segmenter splits by time)
                     let kbps = (p.video_bitrate_kbps + p.audio_bitrate_kbps).max(100) as u64;
@@ -464,6 +473,28 @@ impl Engine {
             *self.shared.last_output_path.lock() = p.clone();
         }
         p
+    }
+
+    /// "録画ファイルの分割": finish the current file and continue in a new one.
+    pub fn split_recording(&self) -> Result<(), String> {
+        if !self.is_active(OutputKind::Recording) {
+            return Err("録画していません".into());
+        }
+        let since = self.shared.stats.lock().recording_since;
+        self.stop_output(OutputKind::Recording);
+        let r = self.start_output(OutputKind::Recording);
+        // the recording timer keeps running across parts, like OBS
+        if r.is_ok() {
+            self.shared.stats.lock().recording_since = since;
+        }
+        r
+    }
+
+    /// Settings/Stats "統計をリセット": frame counters start again.
+    pub fn reset_stats(&self) {
+        let mut st = self.shared.stats.lock();
+        st.skipped_frames = 0;
+        st.total_frames = 0;
     }
 
     /// Save the replay buffer (like OBS' "Save Replay" hotkey). Runs in the background.
@@ -1930,7 +1961,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         })?;
 
         // ---- previews (<= 30 fps)
-        if now_ns() - last_preview >= 33_000_000 {
+        if now_ns() - last_preview >= 33_000_000 && shared.preview_enabled.load(Ordering::Relaxed) {
             last_preview = now_ns();
             preview_serial += 1;
             let (w, h, rgba) = comp.preview(Canvas::Program, 960)?;

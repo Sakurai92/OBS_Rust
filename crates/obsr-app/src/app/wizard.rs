@@ -478,13 +478,18 @@ impl App {
                     p.output_height = r.out.1;
                     p.fps_num = r.fps;
                     p.fps_den = 1;
+                    p.fps_type = 1;
                     p.video_bitrate_kbps = r.bitrate;
                     if usage == Usage::Stream {
                         p.stream_service = svc;
                         p.stream_server = srv;
                         p.stream_key = key;
                     }
-                    d.encoder = r.encoder;
+                    d.profile.stream_encoder = if d.profile.output_mode == "Advanced" {
+                        r.encoder.adv_id().to_string()
+                    } else {
+                        r.encoder.obs_id().to_string()
+                    };
                     self.apply_settings(&d);
                 }
             }

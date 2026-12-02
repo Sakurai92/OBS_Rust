@@ -205,10 +205,43 @@ color_fns! {
 }
 
 pub const RADIUS: u8 = 4;
-/// font_base: 10pt at 96 dpi
-pub const FONT_BASE: f32 = 13.0;
-/// font_small: 8pt
-pub const FONT_SMALL: f32 = 10.7;
+/// Settings → Appearance: font scale (10 = 100%) and density (1 classic .. 4 comfortable).
+static FONT_SCALE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(10);
+static DENSITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn scale() -> f32 {
+    FONT_SCALE
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(5, 20) as f32
+        / 10.0
+}
+
+/// font_base: 10pt at 96 dpi (× font scale)
+#[allow(non_snake_case)]
+pub fn FONT_BASE() -> f32 {
+    13.0 * scale()
+}
+/// font_small: 8pt (× font scale)
+#[allow(non_snake_case)]
+pub fn FONT_SMALL() -> f32 {
+    10.7 * scale()
+}
+
+/// Apply OBS' FontScale / Density (obsFontScale / obsPadding theme variables).
+pub fn set_appearance(font_scale: i32, density: i32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if FONT_SCALE.swap(font_scale, Relaxed) != font_scale
+        || DENSITY.swap(density, Relaxed) != density
+    {
+        let cur = CURRENT.lock().unwrap().clone();
+        request(if cur.is_empty() {
+            "com.obsproject.Yami.Original"
+        } else {
+            &cur
+        });
+    }
+}
 
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -221,7 +254,15 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Switches the theme variant at runtime (設定 → 外観 → テーマ).
 pub fn set_theme(ctx: &egui::Context, id: &str) {
+    *CURRENT.lock().unwrap() = id.to_string();
     let p = palette_for(id);
+    // obsPadding: classic 1, compact 2, normal 4, comfortable 6 (getPaddingForDensityId)
+    let pad = match DENSITY.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => 0.75,
+        3 => 1.25,
+        4 => 1.6,
+        _ => 1.0,
+    };
     *PALETTE.write().unwrap() = p;
     ctx.set_theme(if p.dark {
         egui::Theme::Dark
@@ -230,16 +271,16 @@ pub fn set_theme(ctx: &egui::Context, id: &str) {
     });
     ctx.global_style_mut(|s| {
         s.text_styles = [
-            (TextStyle::Small, FontId::proportional(FONT_SMALL)),
-            (TextStyle::Body, FontId::proportional(FONT_BASE)),
-            (TextStyle::Button, FontId::proportional(FONT_BASE)),
-            (TextStyle::Heading, FontId::new(FONT_BASE * 1.1, bold())),
-            (TextStyle::Monospace, FontId::monospace(12.0)),
+            (TextStyle::Small, FontId::proportional(FONT_SMALL())),
+            (TextStyle::Body, FontId::proportional(FONT_BASE())),
+            (TextStyle::Button, FontId::proportional(FONT_BASE())),
+            (TextStyle::Heading, FontId::new(FONT_BASE() * 1.1, bold())),
+            (TextStyle::Monospace, FontId::monospace(12.0 * scale())),
         ]
         .into();
         let sp = &mut s.spacing;
-        sp.item_spacing = egui::vec2(4.0, 4.0);
-        sp.button_padding = egui::vec2(8.0, 3.0);
+        sp.item_spacing = egui::vec2(4.0, 4.0) * pad;
+        sp.button_padding = egui::vec2(8.0, 3.0) * pad;
         sp.menu_margin = Margin::same(2);
         sp.window_margin = Margin::same(8);
         sp.interact_size = egui::vec2(24.0, 24.0);
