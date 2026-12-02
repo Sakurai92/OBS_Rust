@@ -84,6 +84,8 @@ pub enum Target {
     File { path: PathBuf, format: String },
     /// rtmp://, rtmps:// or srt:// URL (key already appended for RTMP).
     Stream { url: String },
+    /// WHIP (WebRTC) endpoint, bearer token = stream key.
+    Whip { url: String, token: String },
     /// Replay buffer: rolling MPEG-TS segments on disk (see `save_replay`).
     /// MEMORY: libobs keeps the replay in RAM (up to the configured MB);
     /// here it lives in a temp folder, so RAM use does not grow with length.
@@ -112,6 +114,8 @@ pub struct OutputConfig {
     /// real timestamps (a raw elementary stream has none, and newer ffmpeg then
     /// stops reading the audio input after a few seconds), and ffmpeg only muxes.
     pub encoded: Option<String>,
+    /// Stream delay in seconds (OBS [Output] DelaySec); 0 = off.
+    pub delay_secs: u32,
 }
 
 impl OutputConfig {
@@ -187,7 +191,12 @@ impl OutputConfig {
         a.extend(
             [
                 "-c:a",
-                "aac",
+                // WebRTC (WHIP) needs Opus
+                if matches!(self.target, Target::Whip { .. }) {
+                    "libopus"
+                } else {
+                    "aac"
+                },
                 "-b:a",
                 &format!("{}k", self.audio_bitrate_kbps),
             ]
@@ -255,7 +264,39 @@ impl OutputConfig {
         );
     }
 
+    /// Where the network output finally goes (args after `-c copy`).
+    fn network_args(&self) -> Vec<String> {
+        match &self.target {
+            Target::Whip { url, token } => {
+                let mut a = Vec::new();
+                if !token.is_empty() {
+                    a.extend(["-authorization".to_string(), token.clone()]);
+                }
+                a.extend(["-f".to_string(), "whip".to_string(), url.clone()]);
+                a
+            }
+            Target::Stream { url } => {
+                let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
+                    "mpegts"
+                } else {
+                    "flv"
+                };
+                vec!["-f".to_string(), fmt.to_string(), url.clone()]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn delayed(&self) -> bool {
+        self.delay_secs > 0 && matches!(self.target, Target::Stream { .. } | Target::Whip { .. })
+    }
+
     fn target_args(&self, a: &mut Vec<String>) {
+        if self.delayed() {
+            // encoded MPEG-TS comes back to us, is held for delay_secs, then relayed
+            a.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]);
+            return;
+        }
         match &self.target {
             Target::File { path, format } => {
                 let (fmt, extra): (&str, &[&str]) = match format.as_str() {
@@ -298,6 +339,13 @@ impl OutputConfig {
                     .map(|s| s.to_string()),
                 );
                 a.push(dir.join("rb%04d.ts").display().to_string());
+            }
+            Target::Whip { url, token } => {
+                // ffmpeg 8's WHIP muxer (OBS' outputs/whip-output.cpp equivalent)
+                if !token.is_empty() {
+                    a.extend(["-authorization".to_string(), token.clone()]);
+                }
+                a.extend(["-f".to_string(), "whip".to_string(), url.clone()]);
             }
             Target::Stream { url } => {
                 let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
@@ -361,7 +409,11 @@ impl FfmpegOutput {
         let mut cmd = Command::new(&cfg.ffmpeg);
         cmd.args(cfg.args(port))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if cfg.delayed() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -391,6 +443,11 @@ impl FfmpegOutput {
             });
         }
         let stdin = child.stdin.take();
+        if cfg.delayed() {
+            if let Some(out) = child.stdout.take() {
+                start_delay_relay(cfg, out)?;
+            }
+        }
         // ffmpeg connects to the audio socket as its first input.
         listener.set_nonblocking(true)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -608,6 +665,112 @@ impl FfmpegOutput {
     }
 }
 
+/// Stream delay (port of libobs' obs-output-delay.c idea): the encoded
+/// MPEG-TS is held for `delay_secs` and then fed to a second ffmpeg that only
+/// copies it to the server. MEMORY: only compressed data is buffered.
+fn start_delay_relay(
+    cfg: &OutputConfig,
+    mut out: std::process::ChildStdout,
+) -> Result<(), OutputError> {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        "-c",
+        "copy",
+    ])
+    .args(cfg.network_args())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut relay = cmd
+        .spawn()
+        .map_err(|e| OutputError::Spawn(cfg.ffmpeg.display().to_string(), e))?;
+    if let Some(stderr) = relay.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                log::warn!("ffmpeg (delay relay): {line}");
+            }
+        });
+    }
+    let mut stdin = relay.stdin.take();
+    let delay = Duration::from_secs(cfg.delay_secs as u64);
+    let queue = Arc::new((
+        parking_lot::Mutex::new((VecDeque::<(std::time::Instant, Vec<u8>)>::new(), false)),
+        parking_lot::Condvar::new(),
+    ));
+    let q2 = queue.clone();
+    std::thread::Builder::new()
+        .name("stream delay: read".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 188 * 64];
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let (m, cv) = &*q2;
+                        m.lock()
+                            .0
+                            .push_back((std::time::Instant::now(), buf[..n].to_vec()));
+                        cv.notify_one();
+                    }
+                }
+            }
+            let (m, cv) = &*q2;
+            m.lock().1 = true;
+            cv.notify_one();
+        })
+        .map_err(OutputError::Io)?;
+    std::thread::Builder::new()
+        .name("stream delay: send".into())
+        .spawn(move || {
+            let (m, cv) = &*queue;
+            loop {
+                let mut g = m.lock();
+                let Some((t, _)) = g.0.front() else {
+                    if g.1 {
+                        break; // input ended and everything was sent
+                    }
+                    cv.wait(&mut g);
+                    continue;
+                };
+                let due = *t + delay;
+                let now = std::time::Instant::now();
+                if due > now {
+                    cv.wait_for(&mut g, due - now);
+                    continue;
+                }
+                let (_, data) = g.0.pop_front().unwrap();
+                drop(g);
+                if let Some(w) = stdin.as_mut() {
+                    if w.write_all(&data).is_err() {
+                        break;
+                    }
+                }
+            }
+            drop(stdin.take());
+            let _ = relay.wait();
+        })
+        .map_err(OutputError::Io)?;
+    Ok(())
+}
+
 /// IVF file header; time base = 1/fps so a frame's pts is its index.
 fn ivf_header(fourcc: &str, cfg: &OutputConfig) -> Vec<u8> {
     let mut h = Vec::with_capacity(32);
@@ -732,6 +895,7 @@ mod tests {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             encoded: None,
+            delay_secs: 0,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -799,6 +963,7 @@ mod tests {
             video_bitrate_kbps: 1000,
             audio_bitrate_kbps: 128,
             encoded: Some("H264".into()),
+            delay_secs: 0,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let o2 = out.clone();
@@ -848,6 +1013,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Stream delay: nothing reaches the "server" (a local file here) before
+    /// the delay, everything does after it.
+    #[test]
+    fn stream_delay_relays_after_delay() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("obsr-delay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("server.flv");
+        let cfg = OutputConfig {
+            ffmpeg: "ffmpeg".into(),
+            target: Target::Stream {
+                url: dest.display().to_string(),
+            },
+            width: 160,
+            height: 120,
+            fps_num: 30,
+            fps_den: 1,
+            sample_rate: 48000,
+            channels: 2,
+            encoder: VideoEncoder::X264,
+            video_bitrate_kbps: 300,
+            audio_bitrate_kbps: 96,
+            encoded: None,
+            delay_secs: 3,
+        };
+        assert!(cfg.args(1).join(" ").ends_with("-f mpegts pipe:1"));
+        let out = FfmpegOutput::start(&cfg).unwrap();
+        let y = vec![100u8; 160 * 120];
+        let uv = vec![128u8; 160 * 60];
+        let tone = vec![0.0f32; 2 * AUDIO_OUTPUT_FRAMES];
+        let o2 = out.clone();
+        let a = std::thread::spawn(move || {
+            for _ in 0..(47 * 2) {
+                o2.write_audio(&tone);
+            }
+        });
+        for _ in 0..60 {
+            out.write_video(&[y.clone(), uv.clone()]);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        a.join().unwrap();
+        let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        // ~1.8 s in: still inside the 3 s delay
+        assert!(size(&dest) < 2000, "sent too early: {}", size(&dest));
+        out.stop();
+        let t0 = std::time::Instant::now();
+        while size(&dest) < 5000 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(size(&dest) > 5000, "relayed: {}", size(&dest));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn replay_buffer_segments_and_save() {
         if Command::new("ffmpeg").arg("-version").output().is_err() {
@@ -873,6 +1095,7 @@ mod tests {
             video_bitrate_kbps: 300,
             audio_bitrate_kbps: 96,
             encoded: None,
+            delay_secs: 0,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![100u8; 160 * 120];
@@ -950,6 +1173,7 @@ mod tests {
             video_bitrate_kbps: 500,
             audio_bitrate_kbps: 128,
             encoded: None,
+            delay_secs: 0,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];

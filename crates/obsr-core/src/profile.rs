@@ -80,6 +80,9 @@ pub struct Profile {
     pub replay_buffer_seconds: u32,
     /// "Enable Replay Buffer" (SimpleOutput/AdvOut RecRB): shows the button.
     pub replay_buffer_enabled: bool,
+    /// Advanced → Stream Delay ([Output] DelayEnable / DelaySec).
+    pub delay_enabled: bool,
+    pub delay_secs: u32,
     pub stream_server: String,
     pub stream_key: String,
     /// rtmp_common service name ("Twitch", "YouTube - RTMPS"...); empty = custom server.
@@ -106,6 +109,8 @@ impl Default for Profile {
             audio_bitrate_kbps: 160,
             replay_buffer_seconds: 20,
             replay_buffer_enabled: false,
+            delay_enabled: false,
+            delay_secs: 20,
             stream_server: String::new(),
             stream_key: String::new(),
             stream_service: String::new(),
@@ -117,6 +122,8 @@ impl Profile {
     /// Read the keys OBS writes to basic.ini. `service` is the profile's service.json if present.
     pub fn from_ini(ini: &Ini, service: Option<&serde_json::Value>) -> Self {
         let mut p = Profile::default();
+        p.delay_enabled = ini.get("Output", "DelayEnable") == Some("true");
+        p.delay_secs = ini.get_u32("Output", "DelaySec").unwrap_or(20);
         let v = "Video";
         p.base_width = ini.get_u32(v, "BaseCX").unwrap_or(p.base_width);
         p.base_height = ini.get_u32(v, "BaseCY").unwrap_or(p.base_height);
@@ -241,6 +248,12 @@ impl Profile {
         ini.set("SimpleOutput", "ABitrate", self.audio_bitrate_kbps);
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
+        ini.set(
+            "Output",
+            "DelayEnable",
+            if self.delay_enabled { "true" } else { "false" },
+        );
+        ini.set("Output", "DelaySec", self.delay_secs);
         ini.set(
             "SimpleOutput",
             "RecRB",

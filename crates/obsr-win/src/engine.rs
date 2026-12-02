@@ -228,12 +228,23 @@ impl Engine {
                 if p.stream_server.is_empty() {
                     return Err("配信サーバーが設定されていません（設定 → 配信）".into());
                 }
-                let url = if p.stream_server.starts_with("srt://") || p.stream_key.is_empty() {
-                    p.stream_server.clone()
+                let srv = &p.stream_server;
+                if srv.starts_with("http://") || srv.starts_with("https://") {
+                    (
+                        Target::Whip {
+                            url: srv.clone(),
+                            token: p.stream_key.clone(),
+                        },
+                        None,
+                    )
                 } else {
-                    format!("{}/{}", p.stream_server.trim_end_matches('/'), p.stream_key)
-                };
-                (Target::Stream { url }, None)
+                    let url = if srv.starts_with("srt://") || p.stream_key.is_empty() {
+                        srv.clone()
+                    } else {
+                        format!("{}/{}", srv.trim_end_matches('/'), p.stream_key)
+                    };
+                    (Target::Stream { url }, None)
+                }
             }
             OutputKind::ReplayBuffer => {
                 let dir = replay_dir();
@@ -254,6 +265,11 @@ impl Engine {
         let nvenc = nvenc_codec(encoder);
         let cfg = OutputConfig {
             encoded: nvenc.map(|c| c.fourcc().to_string()),
+            delay_secs: if kind == OutputKind::Streaming && p.delay_enabled {
+                p.delay_secs
+            } else {
+                0
+            },
             ffmpeg: find_ffmpeg(),
             target,
             width: p.output_width,

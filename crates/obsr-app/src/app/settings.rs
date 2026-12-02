@@ -386,7 +386,7 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                         form_row(ui, tr("Basic.AutoConfig.StreamPage.Server"), |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut p.stream_server)
-                                    .hint_text("rtmp://live.twitch.tv/app")
+                                    .hint_text("rtmp://… / srt://… / https://…（WHIP）")
                                     .desired_width(ui.available_width() - 10.0),
                             );
                         });
@@ -617,6 +617,22 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                             });
                     },
                 );
+            });
+            group(ui, tr("Basic.Settings.Advanced.StreamDelay"), |ui| {
+                ui.checkbox(&mut d.profile.delay_enabled, tr("Enable"));
+                form_row(
+                    ui,
+                    tr("Basic.Settings.Advanced.StreamDelay.Duration"),
+                    |ui| {
+                        ui.add_enabled(
+                            d.profile.delay_enabled,
+                            egui::DragValue::new(&mut d.profile.delay_secs)
+                                .range(1..=1800)
+                                .suffix(" s"),
+                        );
+                    },
+                );
+                ui.label(egui::RichText::new("エンコード済みのデータだけを保持するので、メモリ使用量は (ビットレート × 秒数) 程度です").color(TEXT_MUTED));
             });
             group(
                 ui,
