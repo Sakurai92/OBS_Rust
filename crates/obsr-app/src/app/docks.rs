@@ -9,20 +9,35 @@ use crate::locale::{tr, trf};
 use crate::theme::{self, *};
 use eframe::egui::{Align, Align2, CornerRadius, FontId, Layout, StrokeKind, Ui, UiBuilder};
 
-pub(super) const DOCK_TITLE_H: f32 = 22.0;
-const TOOLBAR_H: f32 = 32.0;
-const ROW_H: f32 = 26.0;
-const SPLIT: f32 = 4.0;
+// Measured on OBS 33 (Yami, 100% scaling)
+pub(super) const DOCK_TITLE_H: f32 = 21.0;
+const TOOLBAR_H: f32 = 31.0;
+const ROW_H: f32 = 30.0;
+pub(super) const SPLIT: f32 = 4.0;
 
-/// OBS' default dock widths (relative), scenes..controls.
-pub(super) const DEFAULT_DOCK_WIDTHS: [f32; 5] = [0.17, 0.2, 0.31, 0.15, 0.17];
+/// OBS 33 default layout: scenes / sources share the left column (280 px,
+/// half each), mixer / transitions / controls at the bottom (593:185:210 px).
+pub(super) const DEFAULT_DOCK_WIDTHS: [f32; 5] = [0.5, 0.5, 593.0, 185.0, 210.0];
+pub(super) const DEFAULT_LEFT_WIDTH: f32 = 280.0;
+pub(super) const DEFAULT_DOCK_HEIGHT: f32 = 200.0;
 
-/// Paints an OBS dock: bold small title bar, base-coloured body, optional
-/// toolbar along the bottom. Returns the body response area.
+/// Paints an OBS dock (OBSDock + Yami): bold small title bar with the float
+/// button, base-coloured body, optional toolbar along the bottom.
 pub(super) fn dock(
     ui: &mut Ui,
     rect: Rect,
     title: &str,
+    body: impl FnOnce(&mut Ui),
+    toolbar: Option<&mut dyn FnMut(&mut Ui)>,
+) {
+    dock_with_bg(ui, rect, title, BG_BASE, body, toolbar)
+}
+
+pub(super) fn dock_with_bg(
+    ui: &mut Ui,
+    rect: Rect,
+    title: &str,
+    bg: Color32,
     body: impl FnOnce(&mut Ui),
     toolbar: Option<&mut dyn FnMut(&mut Ui)>,
 ) {
@@ -42,11 +57,18 @@ pub(super) fn dock(
         StrokeKind::Inside,
     );
     p.text(
-        title_rect.left_center() + EVec2::new(6.0, 0.0),
+        title_rect.left_center() + EVec2::new(7.0, 0.0),
         Align2::LEFT_CENTER,
         title,
         FontId::new(FONT_SMALL, theme::bold()),
         TEXT,
+    );
+    icons::img(icons::popout(), 12.0).paint_at(
+        ui,
+        Rect::from_center_size(
+            Pos2::new(title_rect.max.x - 12.0, title_rect.center().y),
+            EVec2::splat(12.0),
+        ),
     );
     let body_rect = Rect::from_min_max(Pos2::new(rect.min.x, title_rect.max.y - 1.0), rect.max);
     p.rect(
@@ -61,22 +83,31 @@ pub(super) fn dock(
         Stroke::new(1.0, BORDER),
         StrokeKind::Inside,
     );
-    let (content, tb) = if toolbar.is_some() {
-        let tb = Rect::from_min_max(
+    let tb = toolbar.is_some().then(|| {
+        Rect::from_min_max(
             Pos2::new(body_rect.min.x + 1.0, body_rect.max.y - TOOLBAR_H),
             Pos2::new(body_rect.max.x - 1.0, body_rect.max.y - 1.0),
-        );
-        p.line_segment([tb.left_top(), tb.right_top()], Stroke::new(1.0, BORDER));
-        (
-            Rect::from_min_max(
-                body_rect.min + EVec2::splat(3.0),
-                Pos2::new(body_rect.max.x - 3.0, tb.min.y - 1.0),
-            ),
-            Some(tb),
         )
-    } else {
-        (body_rect.shrink(4.0), None)
-    };
+    });
+    let content_bottom = tb.map(|t| t.min.y).unwrap_or(body_rect.max.y - 1.0);
+    if bg != BG_BASE {
+        // the mixer's scroll area is transparent (window colour) inside a 1px frame
+        p.rect_filled(
+            Rect::from_min_max(
+                body_rect.min + EVec2::new(2.0, 1.0),
+                Pos2::new(body_rect.max.x - 2.0, content_bottom - 1.0),
+            ),
+            0.0,
+            bg,
+        );
+    }
+    if let Some(tb) = tb {
+        p.line_segment([tb.left_top(), tb.right_top()], Stroke::new(1.0, BORDER));
+    }
+    let content = Rect::from_min_max(
+        body_rect.min + EVec2::new(3.0, 2.0),
+        Pos2::new(body_rect.max.x - 3.0, content_bottom - 1.0),
+    );
     let mut cui = ui.new_child(
         UiBuilder::new()
             .max_rect(content)
@@ -88,7 +119,7 @@ pub(super) fn dock(
     if let (Some(tb), Some(f)) = (tb, toolbar) {
         let mut tui = ui.new_child(
             UiBuilder::new()
-                .max_rect(tb.shrink2(EVec2::new(2.0, 2.0)))
+                .max_rect(tb.shrink2(EVec2::new(4.0, 2.0)))
                 .layout(Layout::left_to_right(Align::Center))
                 .id_salt(("dock-tb", title)),
         );
@@ -104,7 +135,7 @@ pub(super) fn tool_button(
     tip: &str,
     enabled: bool,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(EVec2::new(26.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(EVec2::new(28.0, 26.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -131,9 +162,9 @@ pub(super) fn tool_button(
         } else {
             Color32::from_white_alpha(90)
         };
-        icons::img(icon, 14.0).tint(tint).paint_at(
+        icons::img(icon, 16.0).tint(tint).paint_at(
             ui,
-            Rect::from_center_size(rect.center(), EVec2::splat(14.0)),
+            Rect::from_center_size(rect.center(), EVec2::splat(16.0)),
         );
     }
     enabled && resp.clicked()
@@ -150,7 +181,8 @@ pub(super) fn tool_separator(ui: &mut Ui) {
 /// QListWidget item: rounded, primary when selected, grey4 on hover.
 pub(super) fn list_item(ui: &mut Ui, selected: bool, id: egui::Id) -> (Rect, egui::Response) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(EVec2::new(w, ROW_H), Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(EVec2::new(w, ROW_H + 1.0), Sense::hover());
+    let rect = Rect::from_min_size(outer.min, EVec2::new(w, ROW_H));
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     let (fill, stroke) = match (selected, resp.hovered()) {
         (true, true) => (PRIMARY_LIGHT, PRIMARY_LIGHTER),
@@ -229,7 +261,8 @@ impl App {
                 }
                 if ui.button(tr("Basic.MainMenu.Docks.ResetDocks")).clicked() {
                     self.dock_widths = DEFAULT_DOCK_WIDTHS;
-                    self.dock_height = 250.0;
+                    self.dock_height = DEFAULT_DOCK_HEIGHT;
+                    self.left_width = DEFAULT_LEFT_WIDTH;
                     ui.close();
                 }
                 ui.separator();
@@ -427,7 +460,8 @@ impl App {
     fn view_menu(&mut self, ui: &mut Ui) {
         if ui.button(tr("Basic.MainMenu.View.ResetUI")).clicked() {
             self.dock_widths = DEFAULT_DOCK_WIDTHS;
-            self.dock_height = 250.0;
+            self.dock_height = DEFAULT_DOCK_HEIGHT;
+            self.left_width = DEFAULT_LEFT_WIDTH;
             self.dock_visible = [true; 5];
             self.show_context_bar = true;
             self.show_status_bar = true;
@@ -469,6 +503,10 @@ impl App {
             self.multiview = true;
             ui.close();
         }
+        if ui.button(tr("Projector.Open.Program")).clicked() {
+            self.program_projector = true;
+            ui.close();
+        }
         ui.separator();
         ui.menu_button("フェーダー曲線", |ui| {
             ui.radio_value(&mut self.fader, FaderType::Cubic, "3次（既定）");
@@ -494,9 +532,11 @@ impl App {
 
     // ------------------------------------------------------------ dock area
 
+    /// Bottom dock row: mixer, transitions, controls (draggable separators).
     pub(super) fn dock_area(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
-        let vis: Vec<usize> = (0..5).filter(|&i| self.dock_visible[i]).collect();
+        let vis: Vec<usize> = (2..5).filter(|&i| self.dock_visible[i]).collect();
+        ui.allocate_rect(full, Sense::hover());
         if vis.is_empty() {
             return;
         }
@@ -511,42 +551,89 @@ impl App {
             let w = avail * self.dock_widths[i] / total;
             let rect = Rect::from_min_size(Pos2::new(x, full.min.y), EVec2::new(w, full.height()));
             match i {
-                0 => self.scenes_dock(ui, rect),
-                1 => self.sources_dock(ui, rect),
                 2 => self.mixer_dock(ui, rect),
                 3 => self.transitions_dock(ui, rect),
                 _ => self.controls_dock(ui, rect),
             }
             x += w;
             if n + 1 < vis.len() {
-                // draggable separator (QMainWindow::separator)
                 let sep =
                     Rect::from_min_size(Pos2::new(x, full.min.y), EVec2::new(SPLIT, full.height()));
-                let r = ui.interact(sep, ui.scope_id().with(("split", i)), Sense::drag());
-                if !self.docks_locked {
-                    if r.hovered() || r.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        ui.painter().rect_stroke(
-                            sep.shrink(1.0),
-                            0.0,
-                            Stroke::new(1.0, WHITE1),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    if r.dragged() {
-                        let d = r.drag_delta().x / avail * total;
-                        let j = vis[n + 1];
-                        let (a, b) = (self.dock_widths[i] + d, self.dock_widths[j] - d);
-                        if a > 0.05 && b > 0.05 {
-                            self.dock_widths[i] = a;
-                            self.dock_widths[j] = b;
-                        }
+                if let Some(d) = self.splitter(ui, sep, ("split", i), true) {
+                    let d = d / avail * total;
+                    let j = vis[n + 1];
+                    let (a, b) = (self.dock_widths[i] + d, self.dock_widths[j] - d);
+                    if a > total * 0.08 && b > total * 0.08 {
+                        self.dock_widths[i] = a;
+                        self.dock_widths[j] = b;
                     }
                 }
                 x += SPLIT;
             }
         }
+    }
+
+    /// Left column: scenes above sources (OBS 33 default, "full height docks").
+    pub(super) fn left_docks(&mut self, ui: &mut Ui) {
+        let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
+        let (s, o) = (self.dock_visible[0], self.dock_visible[1]);
+        let frac = self.dock_widths[0] / (self.dock_widths[0] + self.dock_widths[1]).max(0.01);
+        match (s, o) {
+            (true, true) => {
+                let h = (full.height() - SPLIT) * frac;
+                let top = Rect::from_min_size(full.min, EVec2::new(full.width(), h));
+                let bottom = Rect::from_min_max(Pos2::new(full.min.x, top.max.y + SPLIT), full.max);
+                self.scenes_dock(ui, top);
+                self.sources_dock(ui, bottom);
+                let sep = Rect::from_min_size(
+                    Pos2::new(full.min.x, top.max.y),
+                    EVec2::new(full.width(), SPLIT),
+                );
+                if let Some(d) = self.splitter(ui, sep, "vsplit", false) {
+                    let f = (frac + d / (full.height() - SPLIT)).clamp(0.15, 0.85);
+                    self.dock_widths[0] = f;
+                    self.dock_widths[1] = 1.0 - f;
+                }
+            }
+            (true, false) => self.scenes_dock(ui, full),
+            (false, true) => self.sources_dock(ui, full),
+            _ => {}
+        }
+    }
+
+    /// QMainWindow::separator: drag to resize (white outline on hover).
+    fn splitter(
+        &mut self,
+        ui: &mut Ui,
+        sep: Rect,
+        id: impl std::hash::Hash + std::fmt::Debug,
+        horizontal: bool,
+    ) -> Option<f32> {
+        if self.docks_locked {
+            return None;
+        }
+        let r = ui.interact(sep, ui.scope_id().with(id), Sense::drag());
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(if horizontal {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::ResizeVertical
+            });
+            ui.painter().rect_stroke(
+                sep.shrink(1.0),
+                0.0,
+                Stroke::new(1.0, WHITE1),
+                StrokeKind::Inside,
+            );
+        }
+        r.dragged().then(|| {
+            if horizontal {
+                r.drag_delta().x
+            } else {
+                r.drag_delta().y
+            }
+        })
     }
 
     // ------------------------------------------------------------ scenes
@@ -568,7 +655,7 @@ impl App {
             if tool_button(ui, icons::plus(), tr("Basic.Main.AddSceneDlg.Title"), true) {
                 tb_act.push(6);
             }
-            if tool_button(ui, icons::minus(), tr("RemoveScene"), n_scenes > 1) {
+            if tool_button(ui, icons::trash(), tr("RemoveScene"), n_scenes > 1) {
                 tb_act.push(3);
             }
             tool_separator(ui);
@@ -717,7 +804,7 @@ impl App {
             if r.inner {
                 add_menu = true;
             }
-            if tool_button(ui, icons::minus(), tr("RemoveSource"), sel.is_some()) {
+            if tool_button(ui, icons::trash(), tr("RemoveSource"), sel.is_some()) {
                 act.push((sel.unwrap_or(0), 3));
             }
             tool_separator(ui);
@@ -760,15 +847,17 @@ impl App {
                             let r = ui.available_rect_before_wrap();
                             let c = r.center() - EVec2::new(0.0, 14.0);
                             icons::img(icons::no_sources(), 32.0)
-                                .tint(Color32::from_white_alpha(70))
+                                .tint(Color32::from_white_alpha(110))
                                 .paint_at(ui, Rect::from_center_size(c, EVec2::splat(32.0)));
-                            ui.painter().text(
-                                c + EVec2::new(0.0, 30.0),
-                                Align2::CENTER_CENTER,
-                                tr("NoSources.Label").lines().next().unwrap_or(""),
-                                FontId::proportional(FONT_SMALL),
-                                TEXT_MUTED,
-                            );
+                            for (k, line) in tr("NoSources.Label").lines().enumerate() {
+                                ui.painter().text(
+                                    c + EVec2::new(0.0, 34.0 + k as f32 * 18.0),
+                                    Align2::CENTER_CENTER,
+                                    line,
+                                    FontId::proportional(FONT_BASE),
+                                    TEXT,
+                                );
+                            }
                         }
                         for (id, name, visible, locked, sid) in &items {
                             let (r, resp) =
@@ -990,10 +1079,11 @@ impl App {
             }
         };
         let show_tb = self.show_dock_toolbars;
-        dock(
+        dock_with_bg(
             ui,
             rect,
             tr("Mixer"),
+            BG_WINDOW,
             |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("mixer")
@@ -1227,11 +1317,15 @@ impl App {
             rect,
             tr("Basic.SceneTransitions"),
             |ui| {
-                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(4.0);
+                let w = ui.available_width() - 6.0;
                 ui.horizontal(|ui| {
-                    let combo_w = ui.available_width() - 3.0 * 26.0;
+                    ui.add_space(3.0);
+                    ui.spacing_mut().interact_size.y = 32.0;
                     egui::ComboBox::from_id_salt("transition")
-                        .width(combo_w.max(60.0))
+                        .width(w)
+                        .height(240.0)
                         .selected_text(transition_label(list.iter().find(|t| t.name == cur), &cur))
                         .show_ui(ui, |ui| {
                             for t in &list {
@@ -1242,8 +1336,34 @@ impl App {
                                 );
                             }
                         });
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let r = ui.allocate_ui(EVec2::new(26.0, 26.0), |ui| {
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(3.0);
+                    ui.label(tr("Basic.TransitionDuration"));
+                    let w = ui.available_width() - 3.0;
+                    ui.add_sized(
+                        [w, 32.0],
+                        egui::DragValue::new(&mut dur)
+                            .range(50..=20000)
+                            .suffix(" ms")
+                            .speed(10),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(2.0);
+                    if tool_button(
+                        ui,
+                        icons::dots_vert(),
+                        tr("Basic.TransitionProperties"),
+                        true,
+                    ) {
+                        props_open = true;
+                    }
+                    if tool_button(ui, icons::trash(), tr("Basic.RemoveTransition"), !cur_fixed) {
+                        remove = true;
+                    }
+                    let r = ui.allocate_ui(EVec2::new(28.0, 26.0), |ui| {
                         tool_button(ui, icons::plus(), tr("Basic.AddTransition"), true)
                     });
                     let pid = ui.scope_id().with("tr-add");
@@ -1261,28 +1381,6 @@ impl App {
                             }
                         }
                     });
-                    if tool_button(ui, icons::minus(), tr("Basic.RemoveTransition"), !cur_fixed) {
-                        remove = true;
-                    }
-                    if tool_button(
-                        ui,
-                        icons::dots_vert(),
-                        tr("Basic.TransitionProperties"),
-                        true,
-                    ) {
-                        props_open = true;
-                    }
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr("Basic.TransitionDuration"));
-                    ui.add_sized(
-                        [ui.available_width(), 24.0],
-                        egui::DragValue::new(&mut dur)
-                            .range(50..=20000)
-                            .suffix(" ms")
-                            .speed(10),
-                    );
                 });
             },
             None,
@@ -1355,7 +1453,17 @@ impl App {
             tr("Basic.Main.Controls"),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                ui.add_space(1.0);
+                ui.add_space(4.0);
+                let mut ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(
+                            ui.available_rect_before_wrap()
+                                .shrink2(EVec2::new(4.0, 0.0)),
+                        )
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                let ui = &mut ui;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 let w = ui.available_width();
                 let big = |ui: &mut Ui, label: &str, active: bool, w: f32| -> bool {
                     control_button(ui, label, active, w)
@@ -1373,8 +1481,8 @@ impl App {
                     act.push(0);
                 }
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let bw = if recording { w - 31.0 } else { w };
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let bw = if recording { w - 36.0 } else { w };
                     if big(
                         ui,
                         tr(if recording {
@@ -1400,8 +1508,8 @@ impl App {
                 });
                 if replay_enabled || replay {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let bw = if replay { w - 31.0 } else { w };
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let bw = if replay { w - 36.0 } else { w };
                         if big(
                             ui,
                             tr(if replay {
@@ -1427,7 +1535,7 @@ impl App {
                     });
                 }
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let on = self.vcam_active;
                     if big(
                         ui,
@@ -1437,7 +1545,7 @@ impl App {
                             "Basic.Main.StartVirtualCam"
                         }),
                         on,
-                        w - 31.0,
+                        w - 36.0,
                     ) {
                         act.push(4);
                     }
@@ -1496,44 +1604,185 @@ impl App {
     pub(super) fn context_bar(&mut self, ui: &mut Ui) {
         let name = self.selected_source_name();
         let src = name.as_deref().and_then(|n| self.find_source(n));
-        ui.horizontal_centered(|ui| {
-            ui.add_space(4.0);
-            match &src {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add_space(4.0);
+        // fixed-width label area like OBS (the buttons do not move)
+        ui.allocate_ui_with_layout(
+            EVec2::new(200.0, 32.0),
+            Layout::left_to_right(Align::Center),
+            |ui| match &src {
                 None => {
-                    ui.add(
-                        icons::img(icons::src_default(), 16.0).tint(Color32::from_white_alpha(120)),
-                    );
-                    ui.label(
-                        egui::RichText::new(tr("ContextBar.NoSelectedSource")).color(TEXT_MUTED),
-                    );
+                    ui.label(tr("ContextBar.NoSelectedSource"));
                 }
                 Some(s) => {
                     ui.add(icons::img(icons::for_source(&s.id), 16.0));
-                    ui.label(&s.name);
-                    ui.add_space(8.0);
-                    if ui
-                        .add(egui::Button::image_and_text(
-                            icons::img(icons::gear(), 14.0),
-                            tr("Properties"),
-                        ))
-                        .clicked()
-                    {
-                        self.open_props(&s.name);
-                    }
-                    if ui
-                        .add(egui::Button::image_and_text(
-                            icons::img(icons::filter(), 14.0),
-                            tr("Filters"),
-                        ))
-                        .clicked()
-                    {
-                        self.filters = Some((s.name.clone(), None));
-                    }
-                    ui.separator();
-                    self.context_quick(ui, s);
+                    ui.add(egui::Label::new(&s.name).truncate());
                 }
+            },
+        );
+        let enabled = src.is_some();
+        let bordered = |ui: &mut Ui, icon: egui::ImageSource<'static>, label: &str| -> bool {
+            let b = egui::Button::image_and_text(icons::img(icon, 16.0), label)
+                .min_size(EVec2::new(92.0, 32.0))
+                .fill(BG_BASE)
+                .stroke(Stroke::new(1.0, GREY4));
+            ui.add_enabled(enabled, b).clicked()
+        };
+        if bordered(ui, icons::gear(), tr("Properties")) {
+            if let Some(s) = &src {
+                self.open_props(&s.name);
+            }
+        }
+        if bordered(ui, icons::filter(), tr("Filters")) {
+            if let Some(s) = &src {
+                self.filters = Some((s.name.clone(), None));
+            }
+        }
+        if let Some(s) = &src {
+            ui.add_space(4.0);
+            self.context_quick(ui, s);
+        }
+    }
+
+    /// Preview zoom controls under the preview (OBS 32+).
+    pub(super) fn zoom_bar(&mut self, ui: &mut Ui, rect: Rect) {
+        let mut ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center))
+                .id_salt("zoombar"),
+        );
+        let ui = &mut ui;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let small = FontId::proportional(9.5);
+        let sep = |ui: &mut Ui| {
+            let (r, _) =
+                ui.allocate_exact_size(EVec2::new(1.0, rect.height() - 4.0), Sense::hover());
+            ui.painter().rect_filled(r, 0.0, BG_BASE);
+        };
+        let btn = |ui: &mut Ui, w: f32, text: &str| -> egui::Response {
+            let (r, resp) = ui.allocate_exact_size(EVec2::new(w, rect.height()), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r.shrink(1.0), 2.0, GREY3);
+            }
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(9.5),
+                TEXT,
+            );
+            resp
+        };
+        let (mr, mresp) = ui.allocate_exact_size(EVec2::new(26.0, rect.height()), Sense::click());
+        ui.painter().rect_stroke(
+            Rect::from_center_size(mr.center(), EVec2::new(18.0, 12.0)),
+            0.0,
+            Stroke::new(1.0, WHITE5),
+            StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [
+                mr.center() - EVec2::new(4.0, 0.0),
+                mr.center() + EVec2::new(4.0, 0.0),
+            ],
+            Stroke::new(1.0, TEXT),
+        );
+        let scale = self.preview_scale;
+        if mresp.clicked() {
+            self.preview_zoom = Some((scale / 1.1).max(0.05));
+        }
+        let (pr, _) = ui.allocate_exact_size(EVec2::new(50.0, rect.height()), Sense::hover());
+        ui.painter().text(
+            pr.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.0}%", scale * 100.0),
+            small.clone(),
+            TEXT_MUTED,
+        );
+        if btn(ui, 24.0, "+").clicked() {
+            self.preview_zoom = Some((scale * 1.1).min(10.0));
+        }
+        sep(ui);
+        let label = if self.preview_zoom.is_none() {
+            tr("Basic.MainMenu.Edit.Scale.Window").to_string()
+        } else {
+            tr("Basic.MainMenu.Edit.Scale.Manual")
+                .replace("%1x%2", "")
+                .replace("()", "")
+                .trim()
+                .to_string()
+        };
+        let lw = ui.fonts_mut(|f| {
+            f.layout_no_wrap(label.clone(), small.clone(), TEXT)
+                .size()
+                .x
+        }) + 16.0;
+        let (lr, _) = ui.allocate_exact_size(EVec2::new(lw, rect.height()), Sense::hover());
+        ui.painter().text(
+            lr.center(),
+            Align2::CENTER_CENTER,
+            &label,
+            small,
+            TEXT_MUTED,
+        );
+        sep(ui);
+        let dr = btn(ui, 26.0, "▼");
+        let pid = ui.scope_id().with("zoom-menu");
+        if dr.clicked() {
+            egui::Popup::open_id(ui.ctx(), pid);
+        }
+        let (cw, ch, ow, oh) = {
+            let p = self.engine.shared.profile.lock();
+            (p.base_width, p.base_height, p.output_width, p.output_height)
+        };
+        egui::Popup::menu(&dr).id(pid).show(|ui| {
+            if ui
+                .radio(
+                    self.preview_zoom.is_none(),
+                    tr("Basic.MainMenu.Edit.Scale.Window"),
+                )
+                .clicked()
+            {
+                self.preview_zoom = None;
+                ui.close();
+            }
+            let canvas = trf(
+                "Basic.MainMenu.Edit.Scale.Canvas",
+                &[&cw.to_string(), &ch.to_string()],
+            );
+            if ui.radio(self.preview_zoom == Some(1.0), canvas).clicked() {
+                self.preview_zoom = Some(1.0);
+                ui.close();
+            }
+            let out = trf(
+                "Basic.MainMenu.Edit.Scale.Output",
+                &[&ow.to_string(), &oh.to_string()],
+            );
+            let os = ow as f32 / cw.max(1) as f32;
+            if ui.radio(self.preview_zoom == Some(os), out).clicked() {
+                self.preview_zoom = Some(os);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(tr("Basic.MainMenu.Edit.Scale.ResetZoom"))
+                .clicked()
+            {
+                self.preview_zoom = None;
+                ui.close();
             }
         });
+        // horizontal preview scroll bar track
+        let rest = ui.available_rect_before_wrap();
+        if rest.width() > 20.0 {
+            let track = Rect::from_min_max(
+                Pos2::new(rest.min.x + 2.0, rect.min.y + 2.0),
+                Pos2::new(rest.max.x - 16.0, rect.max.y - 2.0),
+            );
+            ui.painter()
+                .rect_stroke(track, 0.0, Stroke::new(1.0, BG_BASE), StrokeKind::Inside);
+        }
     }
 
     /// Source-specific quick controls (frontend/components/*-toolbar).
@@ -1788,7 +2037,7 @@ fn transition_label(t: Option<&Transition>, name: &str) -> String {
 
 /// #streamButton etc: full-width QPushButton, primary blue when active.
 fn control_button(ui: &mut Ui, label: &str, active: bool, w: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(EVec2::new(w, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(EVec2::new(w, 32.0), Sense::click());
     let (fill, stroke) = if resp.is_pointer_button_down_on() {
         (GREY7, GREY1)
     } else if active && resp.hovered() {
@@ -1823,7 +2072,7 @@ fn icon_square_button(
     tip: &str,
     active: bool,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(EVec2::new(28.0, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(EVec2::new(32.0, 32.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     let (fill, stroke) = if resp.is_pointer_button_down_on() {
         (GREY7, GREY1)

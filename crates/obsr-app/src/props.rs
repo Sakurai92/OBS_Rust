@@ -269,6 +269,14 @@ pub fn params(id: &str) -> Vec<Param> {
             p("luma_softness", "柔らかさ", Float(0.0, 1.0, 0.03)),
             p("luma_invert", "反転", Bool(false)),
         ],
+        "obs_stinger_transition" => vec![
+            p("path", "動画ファイル", File),
+            p(
+                "transition_point",
+                "トランジションポイント (ミリ秒)",
+                Int(0, 120_000, 0),
+            ),
+        ],
         _ => vec![],
     }
 }
@@ -280,6 +288,7 @@ pub const TRANSITIONS: &[(&str, &str)] = &[
     ("slide_transition", "スライド"),
     ("fade_to_color_transition", "色へフェード"),
     ("wipe_transition", "ルマワイプ"),
+    ("obs_stinger_transition", "スティンガー"),
 ];
 
 fn color32(v: u32) -> Color32 {
@@ -386,12 +395,17 @@ pub fn edit(
                                 changed = true;
                             }
                             if ui.button("参照").clicked() {
-                                if let Some(f) = rfd::FileDialog::new()
-                                    .add_filter(
+                                let d = rfd::FileDialog::new();
+                                let d = if prm.key == "path" {
+                                    d.add_filter("動画", &["webm", "mov", "mp4", "mkv", "avi"])
+                                } else {
+                                    d.add_filter(
                                         "画像",
                                         &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tga"],
                                     )
-                                    .pick_file()
+                                };
+                                if let Some(f) =
+                                    d.add_filter("すべてのファイル", &["*"]).pick_file()
                                 {
                                     s.insert(prm.key.into(), f.display().to_string().into());
                                     changed = true;

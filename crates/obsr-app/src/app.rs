@@ -23,6 +23,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 mod docks;
+mod projector;
 mod settings;
 
 /// Log to %APPDATA%\obs-rust\logs\obs-rust.log (previous run kept as .prev.log)
@@ -162,6 +163,10 @@ struct App {
     // ---- OBS main window state
     dock_widths: [f32; 5],
     dock_height: f32,
+    left_width: f32,
+    /// Preview zoom (None = scale to window).
+    preview_zoom: Option<f32>,
+    preview_scale: f32,
     dock_visible: [bool; 5],
     docks_locked: bool,
     show_dock_toolbars: bool,
@@ -184,6 +189,8 @@ struct App {
     target_fps: f64,
     title: String,
     ws: Option<obsr_core::websocket::WebSocketServer>,
+    program_projector: bool,
+    thumbs: std::collections::HashMap<String, (TextureHandle, u64)>,
 }
 
 impl App {
@@ -237,7 +244,10 @@ impl App {
             last_rec_path: None,
             _hotkeys: None,
             dock_widths: docks::DEFAULT_DOCK_WIDTHS,
-            dock_height: 250.0,
+            dock_height: docks::DEFAULT_DOCK_HEIGHT,
+            left_width: docks::DEFAULT_LEFT_WIDTH,
+            preview_zoom: None,
+            preview_scale: 1.0,
             dock_visible: [true; 5],
             docks_locked: false,
             show_dock_toolbars: true,
@@ -260,6 +270,8 @@ impl App {
             target_fps: 0.0,
             title: String::new(),
             ws: None,
+            program_projector: false,
+            thumbs: Default::default(),
         };
         let wsc = app.paths.load_websocket();
         app.apply_websocket(&wsc);
@@ -510,7 +522,16 @@ impl App {
             (p.base_width as f32, p.base_height as f32)
         };
         let avail = ui.available_size();
-        let scale = (avail.x / cw).min(avail.y / ch).max(0.01);
+        // OBS keeps a margin around the canvas when scaled to the window
+        let fit = ((avail.x - 48.0) / cw).min((avail.y - 20.0) / ch).max(0.01);
+        let scale = if editable || !self.studio() {
+            self.preview_zoom.unwrap_or(fit)
+        } else {
+            fit
+        };
+        if editable {
+            self.preview_scale = scale;
+        }
         let size = EVec2::new(cw * scale, ch * scale);
         let (outer, _) = ui.allocate_exact_size(avail, Sense::hover());
         let rect = Rect::from_center_size(outer.center(), size);
@@ -1220,6 +1241,8 @@ impl App {
                 "image_source" => {
                     props::edit(ui, "img", &[props::Param { key: "file", label: "画像ファイル", kind: props::Kind::File }], &mut s);
                 }
+                "ffmpeg_source" => media_props(ui, &mut s),
+                "slideshow" | "slideshow_v2" => slideshow_props(ui, &mut s),
                 id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
                     text_props(ui, &mut s);
                 }
@@ -1416,6 +1439,209 @@ impl App {
             });
         }
         self.transition_props = open;
+    }
+}
+
+/// ffmpeg_source properties (plugins/obs-ffmpeg/obs-ffmpeg-source.c keys).
+fn media_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::Value;
+    let b = |s: &serde_json::Map<String, Value>, k: &str, d: bool| {
+        s.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
+    };
+    let mut local = b(s, "is_local_file", true);
+    if ui.checkbox(&mut local, "ローカルファイル").changed() {
+        s.insert("is_local_file".into(), local.into());
+    }
+    if local {
+        let mut f = s
+            .get("local_file")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        ui.horizontal(|ui| {
+            ui.label("ローカルファイル");
+            if ui
+                .add(egui::TextEdit::singleline(&mut f).desired_width(300.0))
+                .changed()
+            {
+                s.insert("local_file".into(), f.clone().into());
+            }
+            if ui.button(crate::locale::tr("Browse")).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "メディアファイル",
+                        &[
+                            "mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v", "mp3", "aac",
+                            "ogg", "wav", "flac", "gif",
+                        ],
+                    )
+                    .add_filter("すべてのファイル", &["*"])
+                    .pick_file()
+                {
+                    s.insert("local_file".into(), p.display().to_string().into());
+                }
+            }
+        });
+    } else {
+        let mut f = s
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        ui.horizontal(|ui| {
+            ui.label("入力");
+            if ui
+                .add(egui::TextEdit::singleline(&mut f).desired_width(340.0))
+                .changed()
+            {
+                s.insert("input".into(), f.into());
+            }
+        });
+    }
+    for (k, label, d) in [
+        ("looping", "ループ", false),
+        (
+            "restart_on_activate",
+            "ソースがアクティブになったときに再生を再開する",
+            true,
+        ),
+        ("hw_decode", "可能な場合はハードウェアデコードを使用", false),
+        ("clear_on_media_end", "再生終了時に何も表示しない", true),
+        (
+            "close_when_inactive",
+            "非アクティブのときにファイルを閉じる",
+            false,
+        ),
+    ] {
+        let mut v = b(s, k, d);
+        if ui.checkbox(&mut v, label).changed() {
+            s.insert(k.into(), v.into());
+        }
+    }
+    let mut speed = s
+        .get("speed_percent")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100);
+    ui.horizontal(|ui| {
+        ui.label("速度");
+        if ui
+            .add(egui::Slider::new(&mut speed, 1..=200).suffix("%"))
+            .changed()
+        {
+            s.insert("speed_percent".into(), speed.into());
+        }
+    });
+}
+
+/// slideshow_v2 properties (plugins/image-source/obs-slideshow-mk2.c keys).
+fn slideshow_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{json, Value};
+    let tr_list = [
+        ("cut", "カット"),
+        ("fade", "フェード"),
+        ("swipe", "スワイプ"),
+        ("slide", "スライド"),
+    ];
+    let cur = s
+        .get("transition")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fade")
+        .to_string();
+    ui.horizontal(|ui| {
+        ui.label("トランジション");
+        egui::ComboBox::from_id_salt("ss-tr")
+            .selected_text(
+                tr_list
+                    .iter()
+                    .find(|x| x.0 == cur)
+                    .map(|x| x.1)
+                    .unwrap_or("フェード"),
+            )
+            .show_ui(ui, |ui| {
+                for (k, l) in tr_list {
+                    if ui.selectable_label(cur == k, l).clicked() {
+                        s.insert("transition".into(), k.into());
+                    }
+                }
+            });
+    });
+    for (k, label, d) in [
+        ("slide_time", "スライド間の時間", 8000i64),
+        ("transition_speed", "トランジション速度", 700),
+    ] {
+        let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+        ui.horizontal(|ui| {
+            ui.label(label);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .range(0..=3_600_000)
+                        .suffix(" ms")
+                        .speed(50),
+                )
+                .changed()
+            {
+                s.insert(k.into(), v.into());
+            }
+        });
+    }
+    for (k, label, d) in [
+        ("loop", "ループ", true),
+        ("randomize", "ランダム再生", false),
+    ] {
+        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        if ui.checkbox(&mut v, label).changed() {
+            s.insert(k.into(), v.into());
+        }
+    }
+    ui.separator();
+    ui.label("画像ファイル");
+    let mut files: Vec<Value> = s
+        .get("files")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut remove = None;
+    egui::Frame::new()
+        .fill(crate::theme::BG_BASE)
+        .corner_radius(4)
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.set_min_height(80.0);
+            for (i, f) in files.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(f.get("value").and_then(|v| v.as_str()).unwrap_or(""));
+                    if ui.small_button("－").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+        });
+    if let Some(i) = remove {
+        files.remove(i);
+    }
+    let mut add = Vec::new();
+    ui.horizontal(|ui| {
+        if ui.button("ファイルを追加").clicked() {
+            if let Some(ps) = rfd::FileDialog::new()
+                .add_filter("画像", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tga"])
+                .pick_files()
+            {
+                add.extend(ps);
+            }
+        }
+        if ui.button("ディレクトリを追加").clicked() {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                add.push(p);
+            }
+        }
+    });
+    let changed = remove.is_some() || !add.is_empty();
+    for p in add {
+        files.push(json!({"value": p.display().to_string(), "hidden": false, "selected": false}));
+    }
+    if changed {
+        s.insert("files".into(), Value::Array(files));
     }
 }
 
@@ -1659,47 +1885,92 @@ impl eframe::App for App {
                     self.status_bar(ui)
                 });
         }
+        let left = egui::Panel::left("left-docks")
+            .resizable(!self.docks_locked)
+            .default_size(self.left_width)
+            .min_size(160.0)
+            .frame(plain.inner_margin(egui::Margin {
+                left: 0,
+                right: 0,
+                top: 1,
+                bottom: 0,
+            }))
+            .show_separator_line(false)
+            .show(ui, |ui| self.left_docks(ui));
+        self.left_width = left.response.rect.width();
         let docks = egui::Panel::bottom("docks")
             .resizable(!self.docks_locked)
             .default_size(self.dock_height)
             .min_size(150.0)
             .frame(plain.inner_margin(egui::Margin {
-                left: 2,
-                right: 2,
-                top: 2,
-                bottom: 2,
+                left: 4,
+                right: 0,
+                top: 4,
+                bottom: 0,
             }))
             .show_separator_line(false)
             .show(ui, |ui| self.dock_area(ui));
         self.dock_height = docks.response.rect.height();
         egui::CentralPanel::default()
             .frame(plain.inner_margin(egui::Margin {
-                left: 2,
-                right: 2,
-                top: 0,
+                left: 5,
+                right: 5,
+                top: 1,
                 bottom: 0,
             }))
             .show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
-                let bar_h = if self.show_context_bar { 34.0 } else { 0.0 };
-                let preview =
-                    Rect::from_min_max(full.min, Pos2::new(full.max.x, full.max.y - bar_h));
+                ui.allocate_rect(full, Sense::hover());
+                let bar_h = if self.show_context_bar { 44.0 } else { 0.0 };
+                let zoom_h = 20.0;
+                // preview frame (with OBS' preview scroll bars on the right / bottom)
+                let frame = Rect::from_min_max(
+                    Pos2::new(full.min.x + 4.0, full.min.y),
+                    Pos2::new(full.max.x - 16.0, full.max.y - bar_h - zoom_h - 6.0),
+                );
+                let p = ui.painter();
+                p.rect_filled(frame, 0.0, crate::theme::BG_PREVIEW);
+                let vbar = Rect::from_min_max(
+                    Pos2::new(frame.max.x + 1.0, frame.min.y),
+                    Pos2::new(full.max.x, frame.max.y),
+                );
+                p.rect_stroke(
+                    vbar,
+                    0.0,
+                    Stroke::new(1.0, crate::theme::BG_BASE),
+                    egui::StrokeKind::Inside,
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(frame.min.x, frame.max.y + 0.5),
+                        Pos2::new(frame.max.x, frame.max.y + 0.5),
+                    ],
+                    Stroke::new(1.0, crate::theme::BG_BASE),
+                );
                 let mut pui =
-                    ui.new_child(egui::UiBuilder::new().max_rect(preview).id_salt("preview"));
+                    ui.new_child(egui::UiBuilder::new().max_rect(frame).id_salt("preview"));
                 self.preview_panel(&mut pui);
+                let zoom = Rect::from_min_max(
+                    Pos2::new(full.min.x, frame.max.y + 1.0),
+                    Pos2::new(full.max.x, frame.max.y + 1.0 + zoom_h),
+                );
+                self.zoom_bar(ui, zoom);
                 if self.show_context_bar {
-                    let bar = Rect::from_min_max(Pos2::new(full.min.x, preview.max.y), full.max);
+                    let bar =
+                        Rect::from_min_max(Pos2::new(full.min.x, full.max.y - bar_h), full.max);
+                    ui.painter()
+                        .rect_filled(bar, crate::theme::RADIUS, crate::theme::BG_BASE);
                     let mut bui = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(bar.shrink2(EVec2::new(0.0, 3.0)))
+                            .max_rect(bar.shrink2(EVec2::new(4.0, 6.0)))
                             .layout(egui::Layout::left_to_right(egui::Align::Center))
                             .id_salt("ctxbar"),
                     );
                     self.context_bar(&mut bui);
                 }
-                ui.allocate_rect(full, Sense::hover());
             });
         self.dialogs(&ctx);
+        self.projectors(&ctx);
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) {
             self.save_now();
         }

@@ -24,6 +24,349 @@ pub trait VideoInput {
     fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)>;
 }
 
+/// Media source: frames from a `media::Player` uploaded to a texture.
+pub struct MediaSource {
+    pub player: std::sync::Arc<crate::media::Player>,
+    dev: Device,
+    tex: Option<(ID3D11Texture2D, u32, u32)>,
+    uploaded: u64,
+}
+
+impl MediaSource {
+    pub fn new(dev: &Device, name: &str, settings: &Map<String, Value>) -> Self {
+        Self {
+            player: crate::media::Player::open(name, settings),
+            dev: dev.clone(),
+            tex: None,
+            uploaded: 0,
+        }
+    }
+}
+
+impl VideoInput for MediaSource {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
+        let f = self.player.frame.lock();
+        if f.serial != self.uploaded {
+            self.uploaded = f.serial;
+            if f.width == 0 || f.data.len() != (f.width * f.height * 4) as usize {
+                self.tex = None;
+            } else {
+                if self
+                    .tex
+                    .as_ref()
+                    .map(|t| (t.1, t.2) != (f.width, f.height))
+                    .unwrap_or(true)
+                {
+                    self.tex = self
+                        .dev
+                        .texture(
+                            f.width,
+                            f.height,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            D3D11_BIND_SHADER_RESOURCE,
+                        )
+                        .ok()
+                        .map(|t| (t, f.width, f.height));
+                }
+                if let Some((t, w, _)) = &self.tex {
+                    unsafe {
+                        self.dev.context.UpdateSubresource(
+                            t,
+                            0,
+                            None,
+                            f.data.as_ptr() as _,
+                            w * 4,
+                            0,
+                        )
+                    };
+                }
+            }
+        }
+        self.tex
+            .as_ref()
+            .map(|(t, w, h)| (t.clone(), *w, *h, AlphaMode::Straight))
+    }
+}
+
+/// Image slide show (port of plugins/image-source/obs-slideshow-mk2.c):
+/// same settings keys; cut / fade / slide / swipe transitions drawn with
+/// Direct2D. MEMORY: only the current and the next image are decoded (OBS
+/// keeps every image of the list loaded).
+pub struct Slideshow {
+    files: Vec<std::path::PathBuf>,
+    index: usize,
+    slide_ms: u64,
+    trans_ms: u64,
+    transition: String,
+    looping: bool,
+    randomize: bool,
+    size: (u32, u32),
+    rt: Option<(ID3D11Texture2D, ID2D1RenderTarget)>,
+    cur: Option<ID2D1Bitmap>,
+    prev: Option<ID2D1Bitmap>,
+    changed_at: std::time::Instant,
+    drawn: Option<f32>,
+    dev: Device,
+    rng: u64,
+}
+
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tga", "psd"];
+
+impl Slideshow {
+    pub fn new(dev: &Device, s: &Map<String, Value>) -> Self {
+        let mut files = Vec::new();
+        for f in s
+            .get("files")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            if f.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(p) = f.get("value").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let p = std::path::PathBuf::from(p);
+            if p.is_dir() {
+                let mut v: Vec<_> = std::fs::read_dir(&p)
+                    .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                    .unwrap_or_default();
+                v.retain(|x| {
+                    x.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                        .unwrap_or(false)
+                });
+                v.sort();
+                files.extend(v);
+            } else {
+                files.push(p);
+            }
+        }
+        let size = s
+            .get("use_custom_size")
+            .and_then(|v| v.as_str())
+            .and_then(|v| v.split_once('x'))
+            .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+            .unwrap_or((0, 0));
+        let mut me = Self {
+            files,
+            index: 0,
+            slide_ms: s
+                .get("slide_time")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(8000)
+                .max(50),
+            trans_ms: s
+                .get("transition_speed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(700),
+            transition: s
+                .get("transition")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fade")
+                .to_string(),
+            looping: s.get("loop").and_then(|v| v.as_bool()).unwrap_or(true),
+            randomize: s
+                .get("randomize")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            size,
+            rt: None,
+            cur: None,
+            prev: None,
+            changed_at: std::time::Instant::now(),
+            drawn: None,
+            dev: dev.clone(),
+            rng: crate::clock::now_ns() | 1,
+        };
+        if me.size == (0, 0) {
+            // OBS: automatic size = the largest image
+            for f in &me.files {
+                if let Ok((w, h)) = image::image_dimensions(f) {
+                    me.size = (me.size.0.max(w), me.size.1.max(h));
+                }
+            }
+        }
+        if me.size.0 > 0 {
+            me.rt = slideshow_target(dev, me.size.0, me.size.1).ok();
+        }
+        me.cur = me.load(0);
+        me
+    }
+
+    fn load(&self, i: usize) -> Option<ID2D1Bitmap> {
+        let (_, rt) = self.rt.as_ref()?;
+        let img = image::open(self.files.get(i)?).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let mut px = img.into_raw();
+        for p in px.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            let (r, g, b) = (
+                p[0] as u32 * a / 255,
+                p[1] as u32 * a / 255,
+                p[2] as u32 * a / 255,
+            );
+            p[0] = b as u8;
+            p[1] = g as u8;
+            p[2] = r as u8;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                Some(px.as_ptr() as _),
+                w * 4,
+                &props,
+            )
+            .ok()
+        }
+    }
+
+    fn next_index(&mut self) -> Option<usize> {
+        let n = self.files.len();
+        if n < 2 {
+            return None;
+        }
+        if self.randomize {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            let mut i = (self.rng % n as u64) as usize;
+            if i == self.index {
+                i = (i + 1) % n;
+            }
+            return Some(i);
+        }
+        if self.index + 1 < n {
+            Some(self.index + 1)
+        } else if self.looping {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn draw(&mut self, t: f32) -> Option<()> {
+        let (_, rt) = self.rt.as_ref()?;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let fit = |b: &ID2D1Bitmap, dx: f32| -> D2D_RECT_F {
+            let s = unsafe { b.GetSize() };
+            let k = (w / s.width).min(h / s.height);
+            let (bw, bh) = (s.width * k, s.height * k);
+            let x = (w - bw) / 2.0 + dx;
+            let y = (h - bh) / 2.0;
+            D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + bw,
+                bottom: y + bh,
+            }
+        };
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+            match (&self.prev, &self.cur, self.transition.as_str()) {
+                (Some(p), Some(c), "slide") if t < 1.0 => {
+                    rt.DrawBitmap(p, Some(&fit(p, -t * w)), 1.0, mode, None);
+                    rt.DrawBitmap(c, Some(&fit(c, (1.0 - t) * w)), 1.0, mode, None);
+                }
+                (Some(p), Some(c), "swipe") if t < 1.0 => {
+                    rt.DrawBitmap(p, Some(&fit(p, 0.0)), 1.0, mode, None);
+                    rt.DrawBitmap(c, Some(&fit(c, (1.0 - t) * w)), 1.0, mode, None);
+                }
+                (Some(p), Some(c), "fade") if t < 1.0 => {
+                    rt.DrawBitmap(p, Some(&fit(p, 0.0)), 1.0 - t, mode, None);
+                    rt.DrawBitmap(c, Some(&fit(c, 0.0)), t, mode, None);
+                }
+                (_, Some(c), _) => rt.DrawBitmap(c, Some(&fit(c, 0.0)), 1.0, mode, None),
+                _ => {}
+            }
+            rt.EndDraw(None, None).ok()?;
+        }
+        Some(())
+    }
+}
+
+fn slideshow_target(dev: &Device, w: u32, h: u32) -> Result<(ID3D11Texture2D, ID2D1RenderTarget)> {
+    let tex = dev.texture(
+        w,
+        h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
+    )?;
+    let surface: IDXGISurface = tex.cast()?;
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let rt = unsafe { factory.CreateDxgiSurfaceRenderTarget(&surface, &props)? };
+    Ok((tex, rt))
+}
+
+impl VideoInput for Slideshow {
+    fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
+        let el = self.changed_at.elapsed().as_millis() as u64;
+        if el >= self.slide_ms {
+            if let Some(i) = self.next_index() {
+                self.index = i;
+                self.prev = self.cur.take();
+                self.cur = self.load(i);
+                self.changed_at = std::time::Instant::now();
+                self.drawn = None;
+            }
+        }
+        let el = self.changed_at.elapsed().as_millis() as u64;
+        let t = if self.prev.is_none() || self.transition == "cut" || self.trans_ms == 0 {
+            1.0
+        } else {
+            (el as f32 / self.trans_ms as f32).min(1.0)
+        };
+        if self.drawn != Some(t) {
+            self.draw(t);
+            self.drawn = Some(t);
+            if t >= 1.0 {
+                self.prev = None; // MEMORY
+            }
+        }
+        let _ = &self.dev;
+        self.rt.as_ref().map(|(tex, _)| {
+            (
+                tex.clone(),
+                self.size.0,
+                self.size.1,
+                AlphaMode::Premultiplied,
+            )
+        })
+    }
+}
+
 impl VideoInput for WgcCapture {
     fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
         WgcCapture::frame(self).map(|(t, w, h)| (t, w, h, AlphaMode::Opaque))

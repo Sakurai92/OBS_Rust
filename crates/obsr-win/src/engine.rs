@@ -11,7 +11,7 @@ use crate::d3d::Device;
 use crate::ffmpeg_out::{
     find_ffmpeg, save_replay, FfmpegOutput, OutputConfig, Target, VideoEncoder,
 };
-use crate::sources::{ImageSource, TextSource, VideoInput};
+use crate::sources::{ImageSource, MediaSource, Slideshow, TextSource, VideoInput};
 use crate::wasapi::{Resampler, WasapiCapture, WasapiRender};
 use obsr_core::audio::{AudioMixer, SourceAudio};
 use obsr_core::math::Affine2;
@@ -96,6 +96,8 @@ struct Transition {
 }
 
 const REPLAY_SEGMENT_SECS: u32 = 2;
+/// Name under which the stinger video's player/audio runs.
+pub const STINGER_SOURCE: &str = "__stinger__";
 
 pub struct Shared {
     pub collection: Mutex<SceneCollection>,
@@ -105,6 +107,10 @@ pub struct Shared {
     /// Studio-mode preview (the scene being edited).
     pub studio_preview: Mutex<PreviewFrame>,
     pub studio_mode: AtomicBool,
+    /// A multiview window is open: keep every scene's sources alive and
+    /// render scene thumbnails (`thumbs`).
+    pub multiview: AtomicBool,
+    pub thumbs: Mutex<HashMap<String, PreviewFrame>>,
     /// Per audio source: peak dB per channel.
     pub levels: Mutex<HashMap<String, Vec<f32>>>,
     pub stats: Mutex<EngineStats>,
@@ -112,8 +118,6 @@ pub struct Shared {
     /// Notifications for the UI (replay saved, errors...).
     pub messages: Mutex<Vec<String>>,
     pub monitoring_device: Mutex<String>,
-    /// Pending media source commands (source, action) for the graphics thread.
-    pub media_commands: Mutex<Vec<(String, String)>>,
     /// Last finished recording / saved replay.
     pub last_output_path: Mutex<Option<PathBuf>>,
     /// Set by remote control (obs-websocket) so the UI saves the collection.
@@ -143,12 +147,13 @@ impl Engine {
             preview: Mutex::new(PreviewFrame::default()),
             studio_preview: Mutex::new(PreviewFrame::default()),
             studio_mode: AtomicBool::new(false),
+            multiview: AtomicBool::new(false),
+            thumbs: Mutex::new(HashMap::new()),
             levels: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             encoder: Mutex::new(encoder),
             messages: Mutex::new(Vec::new()),
             monitoring_device: Mutex::new("default".into()),
-            media_commands: Mutex::new(Vec::new()),
             last_output_path: Mutex::new(None),
             dirty: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -334,10 +339,9 @@ impl Engine {
 
     /// Media source controls ("play" | "pause" | "stop" | "restart").
     pub fn media_control(&self, source: &str, action: &str) {
-        self.shared
-            .media_commands
-            .lock()
-            .push((source.to_string(), action.to_string()));
+        if let Some(p) = crate::media::player(source) {
+            p.control(action);
+        }
     }
 
     /// Bytes written so far by an active output.
@@ -367,8 +371,40 @@ impl Engine {
             // collections without a transitions list: "Fade" is fade, "Cut" is cut
             None => (c.current_transition != "Cut").then_some(TransitionKind::Fade),
         };
-        let dur = c.transition_duration_ms as u64 * 1_000_000;
+        let mut dur = c.transition_duration_ms as u64 * 1_000_000;
+        let settings = tr.as_ref().map(|t| t.settings.clone()).unwrap_or_default();
         drop(c);
+        // stinger: the transition lasts as long as the video; cut at the transition point
+        let kind = match kind {
+            Some(TransitionKind::Stinger { path, .. }) => {
+                let info = crate::media::probe_cached(&path);
+                match info.duration_s.filter(|d| *d > 0.0) {
+                    Some(len) => {
+                        dur = (len * 1e9) as u64;
+                        let point_s = if settings.get("tp_type").and_then(|v| v.as_i64()) == Some(1)
+                        {
+                            settings
+                                .get("transition_point_frame")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                                / info.fps
+                        } else {
+                            settings
+                                .get("transition_point")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                                / 1000.0
+                        };
+                        Some(TransitionKind::Stinger {
+                            path,
+                            point: (point_s / len).clamp(0.0, 1.0) as f32,
+                        })
+                    }
+                    None => Some(TransitionKind::Fade),
+                }
+            }
+            k => k,
+        };
         *self.shared.transition.lock() = kind.filter(|_| dur > 0).map(|kind| Transition {
             from,
             to: scene.to_string(),
@@ -573,6 +609,7 @@ fn flatten(
 /// Inputs that produce textures, by OBS source id.
 fn create_input(
     dev: &Device,
+    name: &str,
     id: &str,
     settings: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<Box<dyn VideoInput>> {
@@ -613,6 +650,8 @@ fn create_input(
             Some(Box::new(TextSource::new(dev, settings)))
         }
         "dshow_input" => Some(Box::new(Camera::start(dev, settings))),
+        "ffmpeg_source" => Some(Box::new(MediaSource::new(dev, name, settings))),
+        "slideshow" | "slideshow_v2" => Some(Box::new(Slideshow::new(dev, settings))),
         _ => None,
     }
 }
@@ -620,7 +659,14 @@ fn create_input(
 fn is_input_id(id: &str) -> bool {
     matches!(
         id,
-        "monitor_capture" | "window_capture" | "game_capture" | "image_source" | "dshow_input"
+        "monitor_capture"
+            | "window_capture"
+            | "game_capture"
+            | "image_source"
+            | "dshow_input"
+            | "ffmpeg_source"
+            | "slideshow"
+            | "slideshow_v2"
     ) || id.starts_with("text_gdiplus")
         || id.starts_with("text_ft2_source")
 }
@@ -691,6 +737,8 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let mut fps_t0 = now_ns();
     let mut last_stream_bytes = 0u64;
     let mut last_preview = 0u64;
+    let mut mv_index = 0usize;
+    let mut stinger: Option<(String, MediaSource)> = None;
     let mut preview_serial = 0u64;
 
     while !shared.stop.load(Ordering::Relaxed) {
@@ -721,6 +769,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         // ---- snapshot scene(s) to draw
         let (mut prog, mut a, mut b, mut studio_flat) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let multiview = shared.multiview.load(Ordering::Relaxed);
+        let (mut mv_flat, mut mv_all) = (Vec::new(), Vec::new());
+        let mut mv_scene = String::new();
         let mut trans: Option<(TransitionKind, f32)> = None;
         {
             let mut c = shared.collection.lock();
@@ -768,6 +819,30 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     &mut prog,
                 );
             }
+            if multiview && !c.scene_order.is_empty() {
+                let order = c.scene_order.clone();
+                mv_index = (mv_index + 1) % order.len();
+                mv_scene = order[mv_index].clone();
+                // OBS keeps every scene's sources active while a multiview is open
+                for sc in &order {
+                    let mut tmp = Vec::new();
+                    flatten(
+                        &mut c,
+                        sc,
+                        Affine2::IDENTITY,
+                        1.0,
+                        &sizes,
+                        canvas,
+                        0,
+                        &mut tmp,
+                    );
+                    if *sc == mv_scene {
+                        mv_flat = tmp;
+                    } else {
+                        mv_all.extend(tmp);
+                    }
+                }
+            }
             if studio {
                 let ps = c.current_scene.clone();
                 flatten(
@@ -785,7 +860,13 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
 
         // ---- sync inputs (create/destroy as sources appear/disappear)
         {
-            let all = prog.iter().chain(&a).chain(&b).chain(&studio_flat);
+            let all = prog
+                .iter()
+                .chain(&a)
+                .chain(&b)
+                .chain(&studio_flat)
+                .chain(&mv_all)
+                .chain(&mv_flat);
             let wanted: HashMap<&str, &Flat> = all
                 .filter(|f| is_input_id(&f.source_id))
                 .map(|f| (f.source.as_str(), f))
@@ -803,7 +884,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         name.to_string(),
                         (
                             f.settings_key.clone(),
-                            create_input(&dev, &f.source_id, &settings),
+                            create_input(&dev, name, &f.source_id, &settings),
                         ),
                     );
                 }
@@ -812,7 +893,13 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
 
         // ---- video filters (once per source per frame)
         let mut frames: HashMap<String, Frame> = HashMap::new();
-        for f in prog.iter().chain(&a).chain(&b).chain(&studio_flat) {
+        for f in prog
+            .iter()
+            .chain(&a)
+            .chain(&b)
+            .chain(&studio_flat)
+            .chain(&mv_flat)
+        {
             if frames.contains_key(&f.source) {
                 continue;
             }
@@ -828,11 +915,42 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         }
 
         // ---- draw program (with transition) and studio preview
-        if let Some((kind, t)) = &trans {
+        if let Some((TransitionKind::Stinger { path, point }, t)) = &trans {
+            if stinger.as_ref().map(|s| &s.0 != path).unwrap_or(true) {
+                let mut settings = serde_json::Map::new();
+                settings.insert("local_file".into(), path.clone().into());
+                stinger = Some((
+                    path.clone(),
+                    MediaSource::new(&dev, STINGER_SOURCE, &settings),
+                ));
+            }
+            let overlay = stinger.as_mut().and_then(|s| s.1.frame());
+            let mut items = draw_list(if t < point { &a } else { &b }, &frames);
+            if let Some((tex, w, h, alpha)) = &overlay {
+                items.push(DrawItem {
+                    source: DrawSource::Texture {
+                        texture: tex,
+                        width: *w,
+                        height: *h,
+                    },
+                    transform: Affine2::IDENTITY
+                        .scale(canvas.0 as f32 / *w as f32, canvas.1 as f32 / *h as f32),
+                    crop: Crop::default(),
+                    filter: ScaleFilter::Bilinear,
+                    blend: BlendType::Normal,
+                    opacity: 1.0,
+                    alpha: *alpha,
+                });
+            }
+            comp.render_scene(Canvas::Program, &items)?;
+            comp.release_transition();
+        } else if let Some((kind, t)) = &trans {
+            stinger = None;
             comp.render_scene(Canvas::TransA, &draw_list(&a, &frames))?;
             comp.render_scene(Canvas::TransB, &draw_list(&b, &frames))?;
             comp.transition(kind, *t)?;
         } else {
+            stinger = None;
             comp.render_scene(Canvas::Program, &draw_list(&prog, &frames))?;
             comp.release_transition();
         }
@@ -840,6 +958,27 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             comp.render_scene(Canvas::Studio, &draw_list(&studio_flat, &frames))?;
         } else {
             comp.release_studio();
+        }
+        if multiview && !mv_scene.is_empty() {
+            comp.render_scene(Canvas::Multiview, &draw_list(&mv_flat, &frames))?;
+            let (w, h, rgba) = comp.preview(Canvas::Multiview, 384)?;
+            let mut th = shared.thumbs.lock();
+            let serial = th.get(&mv_scene).map(|f| f.serial + 1).unwrap_or(1);
+            th.insert(
+                mv_scene.clone(),
+                PreviewFrame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    serial,
+                },
+            );
+        } else if !multiview {
+            comp.release_multiview();
+            let mut th = shared.thumbs.lock();
+            if !th.is_empty() {
+                th.clear(); // MEMORY
+            }
         }
         let live: Vec<ID3D11Texture2D> = raw.values().map(|f| f.0.clone()).collect();
         drop(frames);
@@ -1035,6 +1174,8 @@ fn audio_thread(shared: &Arc<Shared>) {
     let tick = shared.mixer.lock().as_ref().unwrap().tick_duration_ns();
     let mut tick_end = now_ns().saturating_sub(LATENCY_NS) + tick;
     let mut caps: HashMap<String, (String, WasapiCapture)> = HashMap::new();
+    // media sources: audio session generation already connected to the mixer
+    let mut media_sinks: HashMap<String, u64> = HashMap::new();
     let mut monitor: Option<(String, WasapiRender)> = None;
     let mut sync_counter = 0u32;
     let rate = p.sample_rate;
@@ -1046,7 +1187,10 @@ fn audio_thread(shared: &Arc<Shared>) {
         // every ~100 ms: sync capture set and per-source settings
         sync_counter += 1;
         if sync_counter % 5 == 1 {
-            let wanted = active_audio_sources(&shared.collection.lock());
+            let mut wanted = active_audio_sources(&shared.collection.lock());
+            if crate::media::player(STINGER_SOURCE).is_some() {
+                wanted.push(obsr_core::Source::new("ffmpeg_source", STINGER_SOURCE));
+            }
             caps.retain(|name, _| wanted.iter().any(|s| &s.name == name));
             // Captures being replaced are dropped only after the mixer lock is
             // released: their threads take that lock, so joining them while
@@ -1110,6 +1254,34 @@ fn audio_thread(shared: &Arc<Shared>) {
             }
             drop(mguard);
             drop(retired);
+            // Media source audio. set_audio_sink takes the player's sink lock,
+            // whose holder takes the mixer lock: never call it under the mixer lock.
+            media_sinks.retain(|n, _| wanted.iter().any(|s| &s.name == n));
+            for s in wanted.iter().filter(|s| s.id == "ffmpeg_source") {
+                let Some(player) = crate::media::player(&s.name) else {
+                    continue;
+                };
+                let g = player.audio_generation.load(Ordering::SeqCst);
+                if media_sinks.get(&s.name) == Some(&g) {
+                    continue;
+                }
+                media_sinks.insert(s.name.clone(), g);
+                let sh = shared.clone();
+                let name = s.name.clone();
+                let mut resampler: Option<Resampler> = None;
+                let mut buf = Vec::new();
+                player.set_audio_sink(Box::new(move |ts, src_rate, planes| {
+                    let r = resampler
+                        .get_or_insert_with(|| Resampler::new(src_rate, rate, planes.len()));
+                    r.process(planes, &mut buf);
+                    let refs: Vec<&[f32]> = buf.iter().map(|p| p.as_slice()).collect();
+                    if let Some(m) = sh.mixer.lock().as_mut() {
+                        if let Some(src) = m.source_mut(&name) {
+                            src.push(rate, ts, &refs);
+                        }
+                    }
+                }));
+            }
         }
 
         // heartbeat for diagnosing audio problems on real machines (~every 10 s)

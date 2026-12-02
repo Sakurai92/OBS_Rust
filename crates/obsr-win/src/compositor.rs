@@ -279,6 +279,8 @@ pub enum Canvas {
     Studio,
     TransA,
     TransB,
+    /// Scene thumbnails for the multiview (one scene per frame).
+    Multiview,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,6 +301,12 @@ pub enum TransitionKind {
         image: String,
         softness: f32,
         invert: bool,
+    },
+    /// Stinger (obs-transitions/transition-stinger.c): a video played over
+    /// the switch; scenes cut at `point` (0..1 of the video).
+    Stinger {
+        path: String,
+        point: f32,
     },
 }
 
@@ -349,6 +357,18 @@ impl TransitionKind {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             },
+            "obs_stinger_transition" => {
+                let path = s
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if path.is_empty() {
+                    return None;
+                }
+                // the cut point is resolved against the video length in Engine::transition_to
+                Self::Stinger { path, point: 0.5 }
+            }
             _ => return None,
         })
     }
@@ -443,6 +463,7 @@ pub struct Compositor {
     pub output: (u32, u32),
     program: Target,
     studio: Option<Target>,
+    multiview: Option<Target>,
     trans: Option<(Target, Target)>,
     out_y: Target,
     out_uv: Target,
@@ -559,6 +580,7 @@ impl Compositor {
             output,
             program: Target::new(dev, canvas.0, canvas.1, DXGI_FORMAT_B8G8R8A8_UNORM)?,
             studio: None,
+            multiview: None,
             trans: None,
             out_y: Target::new(dev, output.0, output.1, DXGI_FORMAT_R8_UNORM)?,
             out_uv: Target::new(
@@ -640,6 +662,13 @@ impl Compositor {
                 }
                 self.studio.as_ref().unwrap()
             }
+            Canvas::Multiview => {
+                if self.multiview.is_none() {
+                    self.multiview =
+                        Some(Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                }
+                self.multiview.as_ref().unwrap()
+            }
             Canvas::TransA | Canvas::TransB => {
                 if self.trans.is_none() {
                     self.trans = Some((
@@ -662,6 +691,11 @@ impl Compositor {
     pub fn release_studio(&mut self) {
         self.studio = None;
         self.previews.remove(&Canvas::Studio);
+    }
+    /// MEMORY: free the multiview canvas when no multiview is open.
+    pub fn release_multiview(&mut self) {
+        self.multiview = None;
+        self.previews.remove(&Canvas::Multiview);
     }
     /// MEMORY: free transition canvases when no transition runs.
     pub fn release_transition(&mut self) {
@@ -1003,6 +1037,8 @@ impl Compositor {
                     self.sh.ps_transition.clone()
                 }
             }
+            // drawn by the engine (scene + video overlay), never as a pass
+            TransitionKind::Stinger { .. } => return Ok(()),
         };
         let vs = self.sh.vs_full.clone();
         self.pass(&vs, &ps, &[Some(a), Some(b), luma], &rtv, w, h, Some(&cb));
