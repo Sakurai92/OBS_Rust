@@ -175,6 +175,10 @@ pub struct Profile {
     /// [Audio] MeterDecayRate (dB/s: 23.53 fast, 11.76 medium, 8.57 slow) / PeakMeterType (0 sample, 1 true peak)
     pub meter_decay: f64,
     pub peak_meter: u32,
+    /// [Video] ColorFormat (NV12 / P010), SdrWhiteLevel, HdrNominalPeakLevel
+    pub color_format: String,
+    pub sdr_white: u32,
+    pub hdr_peak: u32,
 }
 
 /// Encoder settings (OBS' streamEncoder.json / recordEncoder.json).
@@ -318,6 +322,14 @@ pub struct OutputPlan {
 }
 
 /// "1920x1080" → (1920, 1080)
+impl Profile {
+    /// HDR output: Rec. 2100 colour space with a 10-bit format (OBS' rule).
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.color_space.as_str(), "2100PQ" | "2100HLG")
+            && matches!(self.color_format.as_str(), "P010" | "I010")
+    }
+}
+
 pub fn parse_res(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.trim().split_once(['x', 'X'])?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
@@ -411,6 +423,9 @@ impl Default for Profile {
             split_manual: false,
             meter_decay: 23.53,
             peak_meter: 0,
+            color_format: "NV12".into(),
+            sdr_white: 300,
+            hdr_peak: 1000,
         }
     }
 }
@@ -482,6 +497,15 @@ impl Profile {
         }
         p.color_space = gs("Video", "ColorSpace", "709");
         p.full_range = g("Video", "ColorRange") == Some("Full");
+        p.color_format = gs("Video", "ColorFormat", "NV12");
+        p.sdr_white = ini
+            .get_u32("Video", "SdrWhiteLevel")
+            .unwrap_or(300)
+            .clamp(80, 480);
+        p.hdr_peak = ini
+            .get_u32("Video", "HdrNominalPeakLevel")
+            .unwrap_or(1000)
+            .clamp(400, 10000);
         p.split_file = gb("AdvOut", "RecSplitFile", false);
         p.split_by_size = g("AdvOut", "RecSplitFileType") == Some("Size");
         p.split_manual = g("AdvOut", "RecSplitFileType") == Some("Manual");
@@ -676,7 +700,9 @@ impl Profile {
             "ColorRange",
             if self.full_range { "Full" } else { "Partial" },
         );
-        ini.set("Video", "ColorFormat", "NV12");
+        ini.set("Video", "ColorFormat", &self.color_format);
+        ini.set("Video", "SdrWhiteLevel", self.sdr_white);
+        ini.set("Video", "HdrNominalPeakLevel", self.hdr_peak);
         ini.set("AdvOut", "RecSplitFile", b(self.split_file));
         ini.set(
             "AdvOut",

@@ -12,7 +12,9 @@ use std::ffi::c_void;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +227,8 @@ pub struct EncoderSettings {
     pub profile: String,
     /// B-frames (OBS default 2; 0 for AV1 here)
     pub bframes: u32,
+    /// HDR: Some(true) PQ / Some(false) HLG — 10-bit (P010) Rec. 2020 input
+    pub hdr: Option<bool>,
 }
 
 pub struct NvencEncoder {
@@ -245,6 +249,7 @@ pub struct NvencEncoder {
     height: u32,
     frame: u64,
     pub codec: Codec,
+    buffer_format: sys::_NV_ENC_BUFFER_FORMAT,
 }
 
 // The encoder is only used from the graphics thread; the raw pointers are NVENC handles.
@@ -308,6 +313,7 @@ impl NvencEncoder {
                 height: s.height,
                 frame: 0,
                 codec: s.codec,
+                buffer_format: sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12,
             };
             me.init(s)?;
             Ok(me)
@@ -332,8 +338,20 @@ impl NvencEncoder {
         );
         let mut cfg = pc.presetCfg;
         cfg.version = struct_ver(8) | (1 << 31);
+        self.buffer_format = if s.hdr.is_some() {
+            sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+        } else {
+            sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12
+        };
         cfg.profileGUID = match (s.codec, h264_profile_guid(&s.profile)) {
             (Codec::H264, Some(g)) => g,
+            // HEVC Main10 for HDR
+            (Codec::Hevc, _) if s.hdr.is_some() || s.profile == "main10" => guid(
+                0xfa4d2b6c,
+                0x3a5b,
+                0x411a,
+                [0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0xe5],
+            ),
             _ => s.codec.profile(),
         };
         cfg.gopLength = s.gop.max(1);
@@ -345,6 +363,12 @@ impl NvencEncoder {
             s.bframes.min(4)
         };
         cfg.frameIntervalP = bf as i32 + 1;
+        if s.hdr.is_some() && s.codec == Codec::H264 {
+            return Err(
+                "HDR は H.264 では使えません。HEVC か AV1 を選んでください（OBS と同じ制限）"
+                    .into(),
+            );
+        }
         let rc = &mut cfg.rcParams;
         rc.version = struct_ver(1);
         match s.rate_control.as_str() {
@@ -367,6 +391,10 @@ impl NvencEncoder {
         };
         rc.vbvBufferSize = s.bitrate_kbps * 1000; // 1 s, like OBS' CBR
         rc.vbvInitialDelay = rc.vbvBufferSize;
+        // OBS' NVENC defaults: two-pass (quarter resolution) and psycho-visual
+        // (spatial) AQ — noticeably better detail at the same bitrate
+        rc.multiPass = sys::_NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        rc.set_enableAQ(1);
         match s.codec {
             Codec::H264 => {
                 let h = &mut cfg.encodeCodecConfig.h264Config;
@@ -377,11 +405,30 @@ impl NvencEncoder {
                 let h = &mut cfg.encodeCodecConfig.hevcConfig;
                 h.idrPeriod = cfg.gopLength;
                 h.set_repeatSPSPPS(1);
+                if let Some(pq) = s.hdr {
+                    h.set_pixelBitDepthMinus8(2);
+                    let v = &mut h.hevcVUIParameters;
+                    v.videoSignalTypePresentFlag = 1;
+                    v.videoFormat = 5;
+                    v.videoFullRangeFlag = 0;
+                    v.colourDescriptionPresentFlag = 1;
+                    v.colourPrimaries = 9;
+                    v.transferCharacteristics = if pq { 16 } else { 18 };
+                    v.colourMatrix = 9;
+                }
             }
             Codec::Av1 => {
                 let a = &mut cfg.encodeCodecConfig.av1Config;
                 a.idrPeriod = cfg.gopLength;
                 a.set_repeatSeqHdr(1);
+                if let Some(pq) = s.hdr {
+                    a.set_inputPixelBitDepthMinus8(2);
+                    a.set_pixelBitDepthMinus8(2);
+                    a.colorPrimaries = 9;
+                    a.transferCharacteristics = if pq { 16 } else { 18 };
+                    a.matrixCoefficients = 9;
+                    a.colorRange = 0;
+                }
             }
         }
         let mut init: sys::NV_ENC_INITIALIZE_PARAMS = std::mem::zeroed();
@@ -400,7 +447,7 @@ impl NvencEncoder {
         init.maxEncodeWidth = s.width;
         init.maxEncodeHeight = s.height;
         init.tuningInfo = sys::NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY;
-        init.bufferFormat = sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
+        init.bufferFormat = self.buffer_format;
         call!(self.api, nvEncInitializeEncoder, enc, &mut init);
 
         // one input copy + output buffer per frame that can be in flight
@@ -413,7 +460,11 @@ impl NvencEncoder {
                 Height: s.height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: if s.hdr.is_some() {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                },
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -455,7 +506,7 @@ impl NvencEncoder {
                 r.width = self.width;
                 r.height = self.height;
                 r.resourceToRegister = copy.as_raw();
-                r.bufferFormat = sys::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
+                r.bufferFormat = self.buffer_format;
                 r.bufferUsage = sys::_NV_ENC_BUFFER_USAGE_NV_ENC_INPUT_IMAGE;
                 call!(self.api, nvEncRegisterResource, enc, &mut r);
                 self.registered

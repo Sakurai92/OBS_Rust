@@ -115,6 +115,8 @@ pub struct Shared {
     pub studio_mode: AtomicBool,
     /// Preview rendering on/off (OBS' "プレビュー無効化"): saves GPU readback work.
     pub preview_enabled: AtomicBool,
+    /// the running canvas is HDR (set at start)
+    pub hdr_active: AtomicBool,
     /// Source selected in the UI (for the "screenshot selected source" hotkey).
     pub selected_source: Mutex<Option<String>>,
     /// A multiview window is open: keep every scene's sources alive and
@@ -170,6 +172,7 @@ impl Engine {
             studio_preview: Mutex::new(PreviewFrame::default()),
             studio_mode: AtomicBool::new(false),
             preview_enabled: AtomicBool::new(true),
+            hdr_active: AtomicBool::new(false),
             selected_source: Mutex::new(None),
             multiview: AtomicBool::new(false),
             thumbs: Mutex::new(HashMap::new()),
@@ -356,6 +359,20 @@ impl Engine {
         } else {
             VideoEncoder::from_obs_id(&plan.encoder)
         };
+        if self.shared.hdr_active.load(Ordering::Relaxed)
+            && matches!(
+                encoder,
+                VideoEncoder::NvencH264
+                    | VideoEncoder::QsvH264
+                    | VideoEncoder::AmfH264
+                    | VideoEncoder::X264
+            )
+        {
+            return Err(
+                "HDR（Rec. 2100）では H.264 エンコーダは使えません。HEVC か AV1 を選んでください"
+                    .into(),
+            );
+        }
         let scaled = plan
             .rescale
             .filter(|r| *r != (p.output_width, p.output_height))
@@ -393,6 +410,7 @@ impl Engine {
                 mux_custom: plan.mux_custom.clone(),
                 rescale: plan.rescale,
                 custom: plan.custom.clone(),
+                hdr: self.shared.hdr_active.load(Ordering::Relaxed),
             },
             split_secs: if kind == OutputKind::Recording && p.split_file && !p.split_manual {
                 if p.split_by_size {
@@ -1425,9 +1443,25 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let canvas = (p.base_width, p.base_height);
     let output = (p.output_width, p.output_height);
     let mut comp = Compositor::new(&dev, canvas, output)?;
+    // Rec. 2100 + P010: HDR canvas and 10-bit output (decided at start, like OBS' video reset)
+    let hdr = p.is_hdr();
+    if hdr {
+        comp.set_hdr(Some(crate::compositor::HdrMode {
+            pq: p.color_space == "2100PQ",
+            sdr_white: p.sdr_white as f32,
+            peak: p.hdr_peak as f32,
+        }))?;
+        comp.set_display_white(crate::capture::hdr_sdr_white());
+        log::info!("video: HDR ({})", p.color_space);
+        shared.hdr_active.store(true, Ordering::Relaxed);
+    }
     let video = Arc::new(VideoOutput::open(VideoOutputInfo {
         name: "main".into(),
-        format: VideoFormat::Nv12,
+        format: if hdr {
+            VideoFormat::P010
+        } else {
+            VideoFormat::Nv12
+        },
         width: output.0,
         height: output.1,
         fps_num: p.fps_num,
@@ -1866,6 +1900,18 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 p.full_range,
             );
             comp.set_scale_type(&p.scale_type);
+            // HDR levels can change live; HDR on/off needs a restart (video reset)
+            if comp.is_hdr() && p.is_hdr() {
+                let _ = comp.set_hdr(Some(crate::compositor::HdrMode {
+                    pq: p.color_space == "2100PQ",
+                    sdr_white: p.sdr_white as f32,
+                    peak: p.hdr_peak as f32,
+                }));
+            }
+            drop(p);
+            if frame_count % 300 == 0 {
+                comp.set_display_white(crate::capture::hdr_sdr_white());
+            }
         }
         comp.convert_output();
         // ---- NVENC texture encoding (one session per output)
@@ -1904,6 +1950,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         preset: plan.preset.trim_start_matches('p').parse().unwrap_or(5),
                         profile: plan.profile.clone(),
                         bframes: plan.bframes,
+                        hdr: comp.is_hdr().then(|| p.color_space == "2100PQ"),
                     };
                     match crate::nvenc::NvencEncoder::new(&dev.device, &settings) {
                         Ok(e) => {

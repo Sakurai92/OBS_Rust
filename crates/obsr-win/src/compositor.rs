@@ -26,6 +26,7 @@ cbuffer ItemParams : register(b0) {
     float4 uvrect;   // u0, v0, u1, v1
     float4 canvas;   // canvas_w, canvas_h, mode, opacity
     float4 color;    // solid color (mode 1)
+    float4 hdr;      // canvas is linear HDR, source is scRGB, SDR->HDR mult, scRGB->SDR mult
 };
 cbuffer PassParams : register(b1) {
     float4 fp0; float4 fp1; float4 fp2; float4 fp3;
@@ -51,11 +52,72 @@ VOut vs_item(uint id : SV_VertexID) {
     return o;
 }
 
+float3 srgb_to_linear(float3 c) {
+    return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+}
+float3 linear_to_srgb(float3 c) {
+    c = max(c, 0.0);
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+// highlights above 0.8 roll off smoothly towards 1.0 (on max(r, g, b))
+float3 tonemap_sdr(float3 c) {
+    float m = max(max(c.r, c.g), c.b);
+    if (m <= 0.8) return max(c, 0.0);
+    float t = 0.8 + 0.2 * (1.0 - exp(-(m - 0.8) / 0.2));
+    return max(c, 0.0) * (t / m);
+}
+// scRGB (linear, 1.0 = 80 nits) -> SDR sRGB, white at the display's SDR level
+float3 scrgb_to_sdr(float3 c, float mult) { return linear_to_srgb(tonemap_sdr(c * mult)); }
+
 float4 ps_item(VOut i) : SV_Target {
     float4 c = (canvas.z > 0.5 && canvas.z < 1.5) ? color : tex.Sample(samp, i.uv);
     if (canvas.z > 1.5) c.a = 1.0; // opaque source
+    bool canvas_hdr = hdr.x > 0.5;
+    bool src_scrgb = hdr.y > 0.5;
+    if (src_scrgb && !canvas_hdr) c.rgb = scrgb_to_sdr(c.rgb, hdr.w);
+    else if (!src_scrgb && canvas_hdr) c.rgb = srgb_to_linear(c.rgb) * hdr.z;
     c.a *= canvas.w;
     return c;
+}
+
+// HDR canvas -> SDR preview / readback
+float4 ps_hdr_preview(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    return float4(scrgb_to_sdr(c.rgb, fp0.x), 1.0);
+}
+// scRGB source -> SDR before (8-bit) filters
+float4 ps_scrgb_sdr(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    return float4(scrgb_to_sdr(c.rgb, fp0.x), c.a);
+}
+
+// HDR output: scRGB (709 primaries) -> Rec. 2020 PQ / HLG, 10-bit limited
+// range YCbCr written as P010 (16-bit, value << 6). fp3 = (1 PQ / 2 HLG, peak nits)
+float3 hdr_encode(float3 c) {
+    float3 l = max(c, 0.0);
+    float3 r = float3(dot(l, float3(0.6274, 0.3293, 0.0433)),
+                      dot(l, float3(0.0691, 0.9195, 0.0114)),
+                      dot(l, float3(0.0164, 0.0880, 0.8956)));
+    float3 nits = r * 80.0;
+    if (fp3.x < 1.5) {
+        float3 y = pow(saturate(nits / 10000.0), 0.1593017578125);
+        return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+    }
+    float3 e = saturate(nits / fp3.y);
+    return e <= 1.0 / 12.0 ? sqrt(3.0 * e)
+                           : 0.17883277 * log(max(12.0 * e - 0.28466892, 1e-6)) + 0.55991073;
+}
+float ps_y_hdr(VOut i) : SV_Target {
+    float3 e = hdr_encode(tex.Sample(samp, i.uv).rgb);
+    float y = dot(e, float3(0.2627, 0.6780, 0.0593));
+    return (64.0 + 876.0 * y) * 64.0 / 65535.0;
+}
+float2 ps_uv_hdr(VOut i) : SV_Target {
+    float3 e = hdr_encode(tex.Sample(samp, i.uv).rgb);
+    float y = dot(e, float3(0.2627, 0.6780, 0.0593));
+    float cb = (e.b - y) / 1.8814;
+    float cr = (e.r - y) / 1.4746;
+    return (512.0 + 896.0 * float2(cb, cr)) * 64.0 / 65535.0;
 }
 
 VOut vs_full(uint id : SV_VertexID) {
@@ -385,6 +447,7 @@ struct ItemCb {
     uvrect: [f32; 4],
     canvas: [f32; 4],
     color: [f32; 4],
+    hdr: [f32; 4],
 }
 
 #[repr(C)]
@@ -657,6 +720,10 @@ struct Shaders {
     vs_pass: ID3D11VertexShader,
     ps_item: ID3D11PixelShader,
     ps_copy: ID3D11PixelShader,
+    ps_hdr_preview: ID3D11PixelShader,
+    ps_scrgb_sdr: ID3D11PixelShader,
+    ps_y_hdr: ID3D11PixelShader,
+    ps_uv_hdr: ID3D11PixelShader,
     ps_copy_a: ID3D11PixelShader,
     ps_copy_wrap: ID3D11PixelShader,
     ps_y: ID3D11PixelShader,
@@ -685,6 +752,17 @@ pub enum ColorSpace {
     Rec709,
     /// sRGB uses the Rec. 709 matrix (OBS: same primaries, sRGB transfer)
     Srgb,
+    /// Rec. 2100 (PQ) / (HLG): HDR, 10-bit (P010) output
+    Rec2100Pq,
+    Rec2100Hlg,
+}
+
+/// HDR canvas settings ([Video] SdrWhiteLevel, HdrNominalPeakLevel).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrMode {
+    pub pq: bool,
+    pub sdr_white: f32,
+    pub peak: f32,
 }
 
 impl ColorSpace {
@@ -692,6 +770,8 @@ impl ColorSpace {
         match s {
             "601" => Self::Rec601,
             "sRGB" => Self::Srgb,
+            "2100PQ" => Self::Rec2100Pq,
+            "2100HLG" => Self::Rec2100Hlg,
             _ => Self::Rec709,
         }
     }
@@ -701,7 +781,12 @@ impl ColorSpace {
             Self::Rec601 => ("smpte170m", "smpte170m", "smpte170m"),
             Self::Rec709 => ("bt709", "bt709", "bt709"),
             Self::Srgb => ("bt709", "bt709", "iec61966-2-1"),
+            Self::Rec2100Pq => ("bt2020nc", "bt2020", "smpte2084"),
+            Self::Rec2100Hlg => ("bt2020nc", "bt2020", "arib-std-b67"),
         }
+    }
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::Rec2100Pq | Self::Rec2100Hlg)
     }
 }
 
@@ -725,6 +810,12 @@ fn yuv_params(cs: ColorSpace, full: bool) -> PassCb {
 
 pub struct Compositor {
     color: PassCb,
+    /// Some = HDR canvas (linear scRGB in RGBA16F) and P010 output
+    hdr: Option<HdrMode>,
+    /// scRGB sources converted to SDR before their filters
+    pre_sdr: HashMap<String, Target>,
+    /// SDR white of HDR displays (nits), for scRGB captures on an SDR canvas
+    display_white: f32,
     /// 0 bilinear, 1 bicubic, 2 lanczos, 3 area (output downscale)
     scale_mode: u32,
     scaled: Option<Target>,
@@ -829,6 +920,10 @@ impl Compositor {
             vs_pass: vs("vs_pass")?,
             ps_item: ps("ps_item")?,
             ps_copy: ps("ps_copy")?,
+            ps_hdr_preview: ps("ps_hdr_preview")?,
+            ps_scrgb_sdr: ps("ps_scrgb_sdr")?,
+            ps_y_hdr: ps("ps_y_hdr")?,
+            ps_uv_hdr: ps("ps_uv_hdr")?,
             ps_copy_a: ps("ps_copy_a")?,
             ps_copy_wrap: ps("ps_copy_wrap")?,
             ps_y: ps("ps_y")?,
@@ -854,6 +949,9 @@ impl Compositor {
             .unwrap_or_else(|| "data".into());
         Ok(Self {
             color: yuv_params(ColorSpace::Rec709, false),
+            hdr: None,
+            pre_sdr: HashMap::new(),
+            display_white: 240.0,
             scale_mode: 1,
             scaled: None,
             sh,
@@ -904,6 +1002,8 @@ impl Compositor {
     pub fn trim_cache(&mut self, live: &[ID3D11Texture2D]) {
         self.filters
             .retain(|_, f| std::mem::replace(&mut f.used, false));
+        let live_keys: Vec<String> = self.filters.keys().cloned().collect();
+        self.pre_sdr.retain(|k, _| live_keys.contains(k));
         let mut keep: Vec<usize> = live.iter().map(|t| t.as_raw() as usize).collect();
         for ft in self.filters.values() {
             keep.extend(ft.stages.iter().map(|s| s.tex.as_raw() as usize));
@@ -940,37 +1040,46 @@ impl Compositor {
         }
     }
 
+    /// Canvas texture format: RGBA16F (linear) in HDR, BGRA8 otherwise.
+    fn canvas_fmt(&self) -> DXGI_FORMAT {
+        if self.hdr.is_some() {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        }
+    }
+
     fn canvas_target(
         &mut self,
         c: Canvas,
     ) -> Result<(ID3D11RenderTargetView, ID3D11ShaderResourceView)> {
         let (w, h) = self.canvas;
+        let cf = self.canvas_fmt();
         let t = match c {
             Canvas::Program => &self.program,
             Canvas::Studio => {
                 if self.studio.is_none() {
-                    self.studio = Some(Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                    self.studio = Some(Target::new(&self.dev, w, h, cf)?);
                 }
                 self.studio.as_ref().unwrap()
             }
             Canvas::View => {
                 if self.view.is_none() {
-                    self.view = Some(Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                    self.view = Some(Target::new(&self.dev, w, h, cf)?);
                 }
                 self.view.as_ref().unwrap()
             }
             Canvas::Multiview => {
                 if self.multiview.is_none() {
-                    self.multiview =
-                        Some(Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                    self.multiview = Some(Target::new(&self.dev, w, h, cf)?);
                 }
                 self.multiview.as_ref().unwrap()
             }
             Canvas::TransA | Canvas::TransB => {
                 if self.trans.is_none() {
                     self.trans = Some((
-                        Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?,
-                        Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+                        Target::new(&self.dev, w, h, cf)?,
+                        Target::new(&self.dev, w, h, cf)?,
                     ));
                 }
                 let tr = self.trans.as_ref().unwrap();
@@ -1091,13 +1200,15 @@ impl Compositor {
             let c = it.crop;
             let qw = w.saturating_sub(c.left + c.right).max(1);
             let qh = h.saturating_sub(c.top + c.bottom).max(1);
-            let (tw, th) = match &it.source {
+            let (tw, th, scrgb) = match &it.source {
                 DrawSource::Texture { texture, .. } => {
-                    let (a, b, _) = texture_size(texture);
-                    (a as f32, b as f32)
+                    let (a, b, f) = texture_size(texture);
+                    (a as f32, b as f32, f == DXGI_FORMAT_R16G16B16A16_FLOAT)
                 }
-                _ => (w as f32, h as f32),
+                _ => (w as f32, h as f32, false),
             };
+            // (a float canvas texture drawn into an HDR canvas is already linear:
+            // "scRGB" then means "no conversion", which is right)
             let t = it.transform;
             let cbd = ItemCb {
                 xform0: [t.a, t.b, t.c, t.d],
@@ -1110,6 +1221,12 @@ impl Compositor {
                 ],
                 canvas: [self.canvas.0 as f32, self.canvas.1 as f32, mode, it.opacity],
                 color,
+                hdr: [
+                    if self.hdr.is_some() { 1.0 } else { 0.0 },
+                    if scrgb { 1.0 } else { 0.0 },
+                    self.hdr.map(|h| h.sdr_white).unwrap_or(300.0) / 80.0,
+                    80.0 / self.display_white,
+                ],
             };
             let blend = self.blend_state(it.blend, it.alpha == AlphaMode::Premultiplied)?;
             let samp = if it.filter == ScaleFilter::Point {
@@ -1266,6 +1383,28 @@ impl Compositor {
             }
         }
         let mut cur_srv = self.srv_for(src)?;
+        // filters work on 8-bit SDR: scRGB (HDR display) captures are converted first
+        if texture_size(src).2 == DXGI_FORMAT_R16G16B16A16_FLOAT && !filters.is_empty() {
+            let need = self
+                .pre_sdr
+                .get(key)
+                .map(|t| (t.w, t.h) != (w, h))
+                .unwrap_or(true);
+            if need {
+                let t = Target::new(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                self.pre_sdr.insert(key.to_string(), t);
+            }
+            let (rtv, srv) = {
+                let t = &self.pre_sdr[key];
+                (t.rtv.clone(), t.srv.clone())
+            };
+            let mut cb = PassCb::default();
+            cb.fp[0] = [80.0 / self.display_white, 0.0, 0.0, 0.0];
+            let vs = self.sh.vs_full.clone();
+            let ps = self.sh.ps_scrgb_sdr.clone();
+            self.pass(&vs, &ps, &[Some(cur_srv.clone())], &rtv, w, h, Some(&cb));
+            cur_srv = srv;
+        }
         let (mut iw, mut ih) = (w, h);
         for (i, f) in filters.iter().enumerate() {
             let (rtv, srv, ow, oh) = {
@@ -1724,7 +1863,8 @@ impl Compositor {
             .map(|t| (t.w, t.h) != (ow, oh))
             .unwrap_or(true)
         {
-            match Target::new(&self.dev, ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM) {
+            let cf = self.canvas_fmt();
+            match Target::new(&self.dev, ow, oh, cf) {
                 Ok(t) => self.scaled = Some(t),
                 Err(_) => return self.program.srv.clone(),
             }
@@ -1759,15 +1899,62 @@ impl Compositor {
         self.color = yuv_params(cs, full_range);
     }
 
+    /// Switch the canvas between SDR (BGRA8) and HDR (linear RGBA16F, P010
+    /// output). All canvases and output surfaces are recreated.
+    pub fn set_hdr(&mut self, hdr: Option<HdrMode>) -> Result<()> {
+        if let Some(h) = hdr {
+            self.color.fp[3] = [if h.pq { 1.0 } else { 2.0 }, h.peak.max(100.0), 0.0, 0.0];
+        }
+        if hdr.map(|h| h.pq) == self.hdr.map(|h| h.pq) {
+            self.hdr = hdr;
+            return Ok(());
+        }
+        self.hdr = hdr;
+        let (w, h) = self.canvas;
+        let cf = self.canvas_fmt();
+        self.program = Target::new(&self.dev, w, h, cf)?;
+        self.studio = None;
+        self.view = None;
+        self.multiview = None;
+        self.trans = None;
+        self.scaled = None;
+        self.nv12 = None;
+        self.readback = None;
+        self.previews.clear();
+        let (ow, oh) = self.output;
+        let (yf, uvf) = if self.hdr.is_some() {
+            (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+        } else {
+            (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+        };
+        self.out_y = Target::new(&self.dev, ow, oh, yf)?;
+        self.out_uv = Target::new(&self.dev, ow.div_ceil(2), oh.div_ceil(2), uvf)?;
+        Ok(())
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        self.hdr.is_some()
+    }
+
+    /// SDR white level of the HDR display being captured (nits).
+    pub fn set_display_white(&mut self, nits: f32) {
+        self.display_white = nits.clamp(80.0, 1000.0);
+    }
+
     /// render_convert_texture: scale the program canvas to output size and convert to NV12 planes.
     pub fn convert_output(&mut self) {
         let src = self.output_source();
         let vs = self.sh.vs_full.clone();
         let (y, uv) = (self.out_y.rtv.clone(), self.out_uv.rtv.clone());
         let cb = self.color;
+        let (psy, psuv) = if self.hdr.is_some() {
+            (self.sh.ps_y_hdr.clone(), self.sh.ps_uv_hdr.clone())
+        } else {
+            (self.sh.ps_y.clone(), self.sh.ps_uv.clone())
+        };
         self.pass(
             &vs,
-            &self.sh.ps_y.clone(),
+            &psy,
             &[Some(src.clone())],
             &y,
             self.out_y.w,
@@ -1776,7 +1963,7 @@ impl Compositor {
         );
         self.pass(
             &vs,
-            &self.sh.ps_uv.clone(),
+            &psuv,
             &[Some(src)],
             &uv,
             self.out_uv.w,
@@ -1795,10 +1982,15 @@ impl Compositor {
         }
         if self.nv12.is_none() {
             let (w, h) = self.output;
+            let hdr = self.hdr.is_some();
             let tex = self.dev.texture(
                 w,
                 h,
-                DXGI_FORMAT_NV12,
+                if hdr {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                },
                 D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
             )?;
             let view = |fmt: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
@@ -1817,8 +2009,14 @@ impl Compositor {
                 };
                 Ok(v.unwrap())
             };
-            let y = view(DXGI_FORMAT_R8_UNORM)?;
-            let uv = view(DXGI_FORMAT_R8G8_UNORM)?;
+            let (y, uv) = if hdr {
+                (
+                    view(DXGI_FORMAT_R16_UNORM)?,
+                    view(DXGI_FORMAT_R16G16_UNORM)?,
+                )
+            } else {
+                (view(DXGI_FORMAT_R8_UNORM)?, view(DXGI_FORMAT_R8G8_UNORM)?)
+            };
             self.nv12 = Some((tex, y, uv));
         }
         let (tex, y, uv) = self.nv12.clone().unwrap();
@@ -1826,18 +2024,15 @@ impl Compositor {
         let vs = self.sh.vs_full.clone();
         let (w, h) = self.output;
         let cb = self.color;
+        let (psy, psuv) = if self.hdr.is_some() {
+            (self.sh.ps_y_hdr.clone(), self.sh.ps_uv_hdr.clone())
+        } else {
+            (self.sh.ps_y.clone(), self.sh.ps_uv.clone())
+        };
+        self.pass(&vs, &psy, &[Some(src.clone())], &y, w, h, Some(&cb));
         self.pass(
             &vs,
-            &self.sh.ps_y.clone(),
-            &[Some(src.clone())],
-            &y,
-            w,
-            h,
-            Some(&cb),
-        );
-        self.pass(
-            &vs,
-            &self.sh.ps_uv.clone(),
+            &psuv,
             &[Some(src)],
             &uv,
             w.div_ceil(2),
@@ -1861,14 +2056,16 @@ impl Compositor {
         if self.readback.is_none() {
             let (w, h) = self.output;
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let (yf, uvf) = if self.hdr.is_some() {
+                (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+            } else {
+                (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+            };
             self.readback = Some(Readback {
-                y: [
-                    self.dev.staging(w, h, DXGI_FORMAT_R8_UNORM)?,
-                    self.dev.staging(w, h, DXGI_FORMAT_R8_UNORM)?,
-                ],
+                y: [self.dev.staging(w, h, yf)?, self.dev.staging(w, h, yf)?],
                 uv: [
-                    self.dev.staging(cw, ch, DXGI_FORMAT_R8G8_UNORM)?,
-                    self.dev.staging(cw, ch, DXGI_FORMAT_R8G8_UNORM)?,
+                    self.dev.staging(cw, ch, uvf)?,
+                    self.dev.staging(cw, ch, uvf)?,
                 ],
                 cur: 0,
                 primed: false,
@@ -1888,11 +2085,12 @@ impl Compositor {
             rb.primed = true;
             return Ok(());
         }
-        let y = map_plane(&ctx, &rb.y[prev], w as usize, h as usize)?;
+        let bpp = if self.hdr.is_some() { 2 } else { 1 };
+        let y = map_plane(&ctx, &rb.y[prev], w as usize * bpp, h as usize)?;
         let uv = map_plane(
             &ctx,
             &rb.uv[prev],
-            (w.div_ceil(2) * 2) as usize,
+            (w.div_ceil(2) * 2) as usize * bpp,
             h.div_ceil(2) as usize,
         )?;
         write(&y, &uv);
@@ -1919,15 +2117,30 @@ impl Compositor {
             (t.rtv.clone(), t.tex.clone(), s.clone())
         };
         let vs = self.sh.vs_full.clone();
-        self.pass(
-            &vs,
-            &self.sh.ps_copy.clone(),
-            &[Some(src)],
-            &rtv,
-            pw,
-            ph,
-            None,
-        );
+        if let Some(h) = self.hdr {
+            // tonemapped like OBS' SDR preview of an HDR canvas
+            let mut cb = PassCb::default();
+            cb.fp[0] = [80.0 / h.sdr_white, 0.0, 0.0, 0.0];
+            self.pass(
+                &vs,
+                &self.sh.ps_hdr_preview.clone(),
+                &[Some(src)],
+                &rtv,
+                pw,
+                ph,
+                Some(&cb),
+            );
+        } else {
+            self.pass(
+                &vs,
+                &self.sh.ps_copy.clone(),
+                &[Some(src)],
+                &rtv,
+                pw,
+                ph,
+                None,
+            );
+        }
         unsafe { self.dev.context.CopyResource(&stage, &tex) };
         let data = map_plane(&self.dev.context, &stage, (pw * 4) as usize, ph as usize)?;
         Ok((pw, ph, data))

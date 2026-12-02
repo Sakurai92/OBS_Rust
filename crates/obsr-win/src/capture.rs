@@ -177,6 +177,74 @@ struct Latest {
     serial: u64,
 }
 
+/// Is this monitor in HDR mode (Windows "HDR を使用する")? Checked through
+/// DXGI like OBS' display capture.
+pub fn monitor_hdr(h: isize) -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            let mut j = 0;
+            while let Ok(o) = a.EnumOutputs(j) {
+                if let Ok(o6) = o.cast::<IDXGIOutput6>() {
+                    if let Ok(d) = o6.GetDesc1() {
+                        if d.Monitor.0 as isize == h {
+                            return d.ColorSpace
+                                == windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// SDR content brightness of HDR displays (Windows' "SDR コンテンツの明るさ"),
+/// in nits — the highest one if several. 240 when unknown.
+pub fn hdr_sdr_white() -> f32 {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let mut np = 0u32;
+        let mut nm = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+            return 240.0;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .is_err()
+        {
+            return 240.0;
+        }
+        let mut best: Option<f32> = None;
+        for p in paths.iter().take(np as usize) {
+            let mut w = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            w.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            w.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            w.header.adapterId = p.targetInfo.adapterId;
+            w.header.id = p.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut w.header) == 0 {
+                let nits = w.SDRWhiteLevel as f32 * 80.0 / 1000.0;
+                best = Some(best.map_or(nits, |b: f32| b.max(nits)));
+            }
+        }
+        best.unwrap_or(240.0)
+    }
+}
+
 /// A running WGC capture. The latest frame is kept in a GPU texture.
 pub struct WgcCapture {
     _item: GraphicsCaptureItem,
@@ -188,6 +256,18 @@ pub struct WgcCapture {
 impl WgcCapture {
     pub fn start(dev: &Device, target: CaptureTarget, cursor: bool) -> Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        // the monitor the capture shows (window: the monitor it is on)
+        let target_monitor: Option<isize> = match &target {
+            CaptureTarget::Monitor(h) => Some(*h),
+            CaptureTarget::Window(h) => Some(unsafe {
+                windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                    HWND(*h as _),
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                )
+                .0 as isize
+            }),
+            CaptureTarget::Item(_) => None,
+        };
         let item: GraphicsCaptureItem = unsafe {
             match target {
                 CaptureTarget::Monitor(h) => interop.CreateForMonitor(HMONITOR(h as _))?,
@@ -196,12 +276,21 @@ impl WgcCapture {
             }
         };
         let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &dev.winrt,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size,
-        )?;
+        // HDR displays are captured as scRGB (FP16) so nothing is clipped or
+        // washed out; the compositor converts to the canvas' space
+        let hdr = match target_monitor {
+            Some(m) => monitor_hdr(m),
+            None => false,
+        };
+        let pixfmt = if hdr {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        if hdr {
+            log::info!("capture: HDR display, capturing scRGB");
+        }
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev.winrt, pixfmt, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Windows 11: hide the yellow border (ignored when unsupported).
@@ -235,12 +324,7 @@ impl WgcCapture {
                 let mut ls = last_size.lock();
                 if content.Width != ls.Width || content.Height != ls.Height {
                     *ls = content;
-                    pool.Recreate(
-                        &d2.0.winrt,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        content,
-                    )?;
+                    pool.Recreate(&d2.0.winrt, pixfmt, 2, content)?;
                 }
             }
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;

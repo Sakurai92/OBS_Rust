@@ -175,6 +175,12 @@ impl App {
         live.output_height = cur.output_height;
         live.fps_num = cur.fps_num;
         live.fps_den = cur.fps_den;
+        // HDR on/off (colour format, Rec. 2100) needs a restart too
+        if d.profile.is_hdr() != cur.is_hdr() {
+            live.color_space = cur.color_space.clone();
+            live.color_format = cur.color_format.clone();
+            self.msg("HDR の切り替えは再起動後に反映されます");
+        }
         // audio format changes need a restart too
         live.sample_rate = cur.sample_rate;
         live.channels = cur.channels;

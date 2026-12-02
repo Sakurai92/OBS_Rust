@@ -183,6 +183,8 @@ pub struct EncOpts {
     pub rescale: Option<(u32, u32)>,
     /// advanced recording type "Custom Output (FFmpeg)"
     pub custom: Option<obsr_core::profile::FfCustom>,
+    /// 10-bit P010 frames (HDR)
+    pub hdr: bool,
 }
 
 impl Default for EncOpts {
@@ -200,6 +202,7 @@ impl Default for EncOpts {
             mux_custom: String::new(),
             rescale: None,
             custom: None,
+            hdr: false,
         }
     }
 }
@@ -313,7 +316,7 @@ impl OutputConfig {
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
-                    "nv12",
+                    if self.enc.hdr { "p010le" } else { "nv12" },
                     "-video_size",
                     &format!("{}x{}", self.width, self.height),
                     "-framerate",
@@ -495,6 +498,20 @@ impl OutputConfig {
             }
         };
         let mut enc: Vec<String> = enc.iter().map(|s| s.to_string()).collect();
+        if self.enc.hdr {
+            // 10-bit output (HDR)
+            if let Some(i) = enc.iter().position(|x| x == "yuv420p") {
+                enc[i] = "yuv420p10le".into();
+            } else {
+                enc.extend(["-pix_fmt".to_string(), "p010le".to_string()]);
+            }
+            if matches!(
+                self.encoder,
+                VideoEncoder::NvencHevc | VideoEncoder::QsvHevc | VideoEncoder::AmfHevc
+            ) {
+                enc.extend(["-profile:v".to_string(), "main10".to_string()]);
+            }
+        }
         // rate control: the encoders' own -rc flags are replaced for VBR / CQP
         if let Some(i) = enc.iter().position(|x| x == "-rc") {
             enc[i + 1] = match self.enc.rate_control.as_str() {

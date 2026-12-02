@@ -1938,21 +1938,59 @@ pub(super) fn page_advanced(ui: &mut Ui, d: &mut SettingsDraft, adapters: &[Stri
         });
         let p = &mut d.profile;
         form_row(ui, tr("Basic.Settings.Advanced.Video.ColorFormat"), |ui| {
-            egui::ComboBox::from_id_salt("cfmt")
-                .width(FIELD_W)
-                .selected_text("NV12 (8-bit, 4:2:0, 2 planes)")
-                .show_ui(ui, |ui| {
-                    let _ = ui.selectable_label(true, "NV12 (8-bit, 4:2:0, 2 planes)");
-                });
+            let opts: Vec<(&str, String)> = vec![
+                ("NV12", "NV12 (8-bit, 4:2:0, 2 planes)".into()),
+                ("P010", "P010 (10-bit, 4:2:0, 2 planes)".into()),
+            ];
+            combo_s(ui, "cfmt", &mut p.color_format, &opts, FIELD_W);
         });
         form_row(ui, tr("Basic.Settings.Advanced.Video.ColorSpace"), |ui| {
-            let opts: Vec<(&str, String)> =
-                [("sRGB", "sRGB"), ("709", "Rec. 709"), ("601", "Rec. 601")]
-                    .iter()
-                    .map(|(v, l)| (*v, l.to_string()))
-                    .collect();
+            let opts: Vec<(&str, String)> = [
+                ("sRGB", "sRGB"),
+                ("709", "Rec. 709"),
+                ("601", "Rec. 601"),
+                ("2100PQ", "Rec. 2100 (PQ)"),
+                ("2100HLG", "Rec. 2100 (HLG)"),
+            ]
+            .iter()
+            .map(|(v, l)| (*v, l.to_string()))
+            .collect();
             combo_s(ui, "cspace", &mut p.color_space, &opts, FIELD_W);
         });
+        let hdr_space = p.color_space.starts_with("2100");
+        if hdr_space && p.color_format == "NV12" {
+            warn(ui, tr("Basic.Settings.Advanced.FormatWarning2100"));
+        } else if !hdr_space && p.color_format == "P010" {
+            warn(ui, tr("Basic.Settings.Advanced.FormatWarningPreciseSdr"));
+        }
+        if hdr_space && p.color_format == "P010" {
+            muted(
+                ui,
+                "HDR では HEVC または AV1 エンコーダを使ってください（H.264 は不可）",
+            );
+        }
+        form_row(
+            ui,
+            tr("Basic.Settings.Advanced.Video.SdrWhiteLevel"),
+            |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut p.sdr_white)
+                        .range(80..=480)
+                        .suffix(" nits"),
+                );
+            },
+        );
+        form_row(
+            ui,
+            tr("Basic.Settings.Advanced.Video.HdrNominalPeakLevel"),
+            |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut p.hdr_peak)
+                        .range(400..=10000)
+                        .suffix(" nits"),
+                );
+            },
+        );
         form_row(ui, tr("Basic.Settings.Advanced.Video.ColorRange"), |ui| {
             let opts = vec![
                 (
