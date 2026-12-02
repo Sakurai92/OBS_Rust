@@ -235,6 +235,12 @@ float4 ps_deinterlace(VOut i) : SV_Target {
     return (up + dn) * 0.5;
 }
 
+// rtx_greenscreen.effect: rgba *= smoothstep(threshold - 0.1, threshold, mask.a)
+float4 ps_nvmask(VOut i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    return c * smoothstep(fp0.x - 0.1, fp0.x, tex2.Sample(samp, i.uv).a);
+}
+
 // stinger_matte_transition.effect: lerp(A, B, luma(matte)); fp0 = matte uv
 // offset/scale, fp1.x = invert
 float4 ps_matte(VOut i) : SV_Target {
@@ -554,7 +560,19 @@ struct StaticTex {
     _tex: ID3D11Texture2D,
 }
 
+/// NVIDIA greenscreen per filter stage: RGBA copy of the input, A8 mask,
+/// the effect (None after a failure), frame counter.
+struct NvState {
+    input: Target,
+    _mask: ID3D11Texture2D,
+    mask_srv: ID3D11ShaderResourceView,
+    fx: Option<crate::nvfx::Greenscreen>,
+    mode: u32,
+    frame: u32,
+}
+
 struct FilterTargets {
+    nv: HashMap<usize, NvState>,
     stages: Vec<Target>,
     used: bool,
     /// Delay filters: (time, copy of the input) per stage index.
@@ -581,6 +599,7 @@ struct Shaders {
     ps_deinterlace: ID3D11PixelShader,
     ps_matte: ID3D11PixelShader,
     ps_resample: ID3D11PixelShader,
+    ps_nvmask: ID3D11PixelShader,
     ps_sharp: ID3D11PixelShader,
     ps_mask: ID3D11PixelShader,
     ps_transition: ID3D11PixelShader,
@@ -751,6 +770,7 @@ impl Compositor {
             ps_deinterlace: ps("ps_deinterlace")?,
             ps_matte: ps("ps_matte")?,
             ps_resample: ps("ps_resample")?,
+            ps_nvmask: ps("ps_nvmask")?,
             ps_sharp: ps("ps_sharp")?,
             ps_mask: ps("ps_mask")?,
             ps_transition: ps("ps_transition")?,
@@ -1147,6 +1167,7 @@ impl Compositor {
                 .filters
                 .entry(key.to_string())
                 .or_insert(FilterTargets {
+                    nv: HashMap::new(),
                     stages: Vec::new(),
                     used: true,
                     delayed: HashMap::new(),
@@ -1245,6 +1266,80 @@ impl Compositor {
                         ih as f32,
                     ];
                     self.sh.ps_deinterlace.clone()
+                }
+                VideoFilter::NvGreenscreen {
+                    mode,
+                    threshold,
+                    interval,
+                } => {
+                    let (dw, dh) = (iw, ih);
+                    let dev = self.dev.clone();
+                    let need = {
+                        let ft = self.filters.get_mut(key).unwrap();
+                        ft.nv
+                            .get(&i)
+                            .map(|s| (s.input.w, s.input.h, s.mode) != (dw, dh, *mode))
+                            .unwrap_or(true)
+                    };
+                    if need {
+                        let input = Target::new(&dev, dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+                        let mask =
+                            dev.texture(dw, dh, DXGI_FORMAT_A8_UNORM, D3D11_BIND_SHADER_RESOURCE)?;
+                        let mut srv = None;
+                        unsafe {
+                            dev.device
+                                .CreateShaderResourceView(&mask, None, Some(&mut srv))?
+                        };
+                        let fx =
+                            match crate::nvfx::Greenscreen::new(&input.tex, &mask, dw, dh, *mode) {
+                                Ok(fx) => Some(fx),
+                                Err(e) => {
+                                    log::warn!("{e}");
+                                    None
+                                }
+                            };
+                        self.filters.get_mut(key).unwrap().nv.insert(
+                            i,
+                            NvState {
+                                input,
+                                _mask: mask,
+                                mask_srv: srv.unwrap(),
+                                fx,
+                                mode: *mode,
+                                frame: 0,
+                            },
+                        );
+                    }
+                    let (in_rtv, has_fx) = {
+                        let s = &self.filters[key].nv[&i];
+                        (s.input.rtv.clone(), s.fx.is_some())
+                    };
+                    if has_fx {
+                        let vs = self.sh.vs_pass.clone();
+                        let copy = self.sh.ps_copy_a.clone();
+                        self.pass(
+                            &vs,
+                            &copy,
+                            &[Some(cur_srv.clone()), None],
+                            &in_rtv,
+                            dw,
+                            dh,
+                            None,
+                        );
+                        let s = self.filters.get_mut(key).unwrap().nv.get_mut(&i).unwrap();
+                        if s.frame % interval.max(&1) == 0 {
+                            if let Err(e) = s.fx.as_mut().unwrap().process() {
+                                log::warn!("{e}");
+                                s.fx = None;
+                            }
+                        }
+                        s.frame = s.frame.wrapping_add(1);
+                        second = Some(s.mask_srv.clone());
+                        cb.fp[0] = [*threshold, 0.0, 0.0, 0.0];
+                        self.sh.ps_nvmask.clone()
+                    } else {
+                        self.sh.ps_copy_a.clone()
+                    }
                 }
                 VideoFilter::Lut { image, amount } => {
                     second = self.lut(image);

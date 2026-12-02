@@ -60,6 +60,12 @@ const NS_METHODS: &[(&str, &str)] = &[
     ("speex", "Speex (低品質、CPU使用率低)"),
     ("rnnoise", "RNNoise (高品質、CPU使用率高)"),
 ];
+const NV_MODES: &[(i64, &str)] = &[
+    (0, "品質"),
+    (1, "パフォーマンス"),
+    (2, "品質 (椅子の検出)"),
+    (3, "パフォーマンス (椅子の検出)"),
+];
 const TONEMAPS: &[(i64, &str)] = &[(0, "SDR: Reinhard"), (1, "HDR: MaxRGB"), (2, "SDR: MaxRGB")];
 const MATTE_LAYOUTS: &[(i64, &str)] = &[
     (0, "横並び (スティンガー左, マット右)"),
@@ -258,6 +264,11 @@ pub fn params(id: &str) -> Vec<Param> {
         "clut_filter" => vec![
             p("image_path", "パス (.png / .cube)", File),
             p("clut_amount", "量", Float(0.0, 1.0, 1.0)),
+        ],
+        "nv_greenscreen_filter" => vec![
+            p("mode", "モード", IntChoice(NV_MODES, 0)),
+            p("threshold", "閾値", Float(0.0, 1.0, 1.0)),
+            p("processing_interval", "処理間隔 (フレーム)", Int(1, 4, 1)),
         ],
         "hdr_tonemap_filter" => vec![
             p("transform", "変換", IntChoice(TONEMAPS, 0)),

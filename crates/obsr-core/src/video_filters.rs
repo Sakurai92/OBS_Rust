@@ -45,6 +45,7 @@ pub const VIDEO_FILTERS: &[(&str, &str)] = &[
     // hdr-tonemap-filter.c: only acts on HDR (scRGB / 709 extended) sources;
     // SDR sources are passed through, as in OBS. This pipeline is SDR.
     ("hdr_tonemap_filter", "HDR トーンマップ (上書き)"),
+    ("nv_greenscreen_filter", "NVIDIA 背景除去"),
 ];
 
 pub fn is_video_filter(id: &str) -> bool {
@@ -69,6 +70,7 @@ pub fn is_video_filter(id: &str) -> bool {
             | "gpu_delay"
             | "async_delay_filter"
             | "hdr_tonemap_filter"
+            | "nv_greenscreen_filter"
     )
 }
 
@@ -179,6 +181,13 @@ pub enum VideoFilter {
     Deinterlace {
         mode: u32,
         top: bool,
+    },
+    /// NVIDIA AI greenscreen (nv-filters): mode 0 quality / 1 performance,
+    /// mask threshold, run every `interval` frames.
+    NvGreenscreen {
+        mode: u32,
+        threshold: f32,
+        interval: u32,
     },
 }
 
@@ -370,6 +379,11 @@ impl VideoFilter {
             "clut_filter" => VideoFilter::Lut {
                 image: st(s, "image_path", "").to_string(),
                 amount: f(s, "clut_amount", 1.0),
+            },
+            "nv_greenscreen_filter" => VideoFilter::NvGreenscreen {
+                mode: i(s, "mode", 0).clamp(0, 3) as u32,
+                threshold: f(s, "threshold", 1.0),
+                interval: i(s, "processing_interval", 1).clamp(1, 4) as u32,
             },
             "gpu_delay" | "async_delay_filter" => VideoFilter::Delay {
                 ms: i(s, "delay_ms", 0).clamp(0, 500_000) as u32,

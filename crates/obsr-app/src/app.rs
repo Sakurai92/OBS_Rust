@@ -2727,6 +2727,11 @@ impl App {
                         } else {
                             let salt = format!("f{}", f.name);
                             props::edit(ui, &salt, &params, &mut f.settings);
+                            if f.id == "nv_greenscreen_filter" {
+                                if let Err(e) = obsr_win::nvfx::available() {
+                                    ui.colored_label(Color32::YELLOW, e);
+                                }
+                            }
                             if f.id == "compressor_filter" {
                                 let cur = f
                                     .settings

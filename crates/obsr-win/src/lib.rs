@@ -34,6 +34,8 @@ pub mod nvenc;
 #[cfg(windows)]
 mod nvenc_sys;
 #[cfg(windows)]
+pub mod nvfx;
+#[cfg(windows)]
 pub mod sources;
 #[cfg(windows)]
 pub mod virtualcam;
