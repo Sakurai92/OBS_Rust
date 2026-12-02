@@ -33,9 +33,10 @@ pub fn source_caps(id: &str) -> (SourceKind, u32) {
         | "color_source_v2" | "color_source_v3" | "text_gdiplus" | "text_gdiplus_v2"
         | "text_gdiplus_v3" | "text_ft2_source" | "text_ft2_source_v2" | "slideshow"
         | "slideshow_v2" => (SourceKind::Input, VIDEO),
-        "wasapi_input_capture" | "wasapi_output_capture" | "wasapi_process_output_capture" => {
-            (SourceKind::Input, AUDIO)
-        }
+        "wasapi_input_capture"
+        | "wasapi_output_capture"
+        | "wasapi_process_output_capture"
+        | "asio_input_capture" => (SourceKind::Input, AUDIO),
         "dshow_input" | "ffmpeg_source" | "vlc_source" | "browser_source" => {
             (SourceKind::Input, VIDEO | AUDIO | ASYNC)
         }

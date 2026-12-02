@@ -76,6 +76,8 @@ pub enum CaptureSource {
     /// Application audio (process loopback, Windows 10 2004+), OBS'
     /// wasapi_process_output_capture. The process tree of `pid`.
     Process(u32),
+    /// ASIO driver name and per-output-channel input routes (obs-asio).
+    Asio(String, Vec<i32>),
 }
 
 impl WasapiCapture {
@@ -88,6 +90,7 @@ impl WasapiCapture {
         let (device_id, loopback) = match &src {
             CaptureSource::Device(d, l) => (d.clone(), *l),
             CaptureSource::Process(pid) => (format!("process {pid}"), true),
+            CaptureSource::Asio(d, _) => (format!("asio {d}"), false),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
@@ -102,6 +105,28 @@ impl WasapiCapture {
                     let r = match &src {
                         CaptureSource::Device(..) => run(&device_id, loopback, &s2, &mut sink),
                         CaptureSource::Process(pid) => run_process(*pid, &s2, &mut sink),
+                        CaptureSource::Asio(driver, routes) => {
+                            com_init();
+                            // the driver calls back on its own thread; this one just waits
+                            let sink = std::mem::replace(&mut sink, Box::new(|_, _, _| {}));
+                            match crate::asio::AsioCapture::start(
+                                driver,
+                                routes.clone(),
+                                routes.len(),
+                                sink,
+                            ) {
+                                Ok(cap) => {
+                                    while !s2.load(Ordering::Relaxed) {
+                                        std::thread::sleep(std::time::Duration::from_millis(50));
+                                    }
+                                    drop(cap);
+                                    return;
+                                }
+                                Err(e) => {
+                                    Err(windows::core::Error::new(windows::core::HRESULT(-1), e))
+                                }
+                            }
+                        }
                     };
                     if let Err(e) = r {
                         log::warn!("wasapi {device_id}: {e}");

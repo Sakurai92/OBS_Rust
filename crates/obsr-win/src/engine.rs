@@ -2035,6 +2035,18 @@ fn audio_thread(shared: &Arc<Shared>) {
                         };
                         crate::wasapi::CaptureSource::Process(pid)
                     })
+                } else if s.id == "asio_input_capture" {
+                    // obs-asio: "device_id" = driver, "route 0".."route 7" = input channel per output channel
+                    let driver = s.setting_str("device_id").unwrap_or("").to_string();
+                    let routes: Vec<i32> = (0..p.channels.max(1))
+                        .map(|i| {
+                            s.settings
+                                .get(&format!("route {i}"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(i as i64) as i32
+                        })
+                        .collect();
+                    (!driver.is_empty()).then(|| crate::wasapi::CaptureSource::Asio(driver, routes))
                 } else if s.id == "browser_source" {
                     // obs-browser "reroute_audio": the page's audio becomes the source's audio
                     s.setting_bool("reroute_audio")
@@ -2056,7 +2068,8 @@ fn audio_thread(shared: &Arc<Shared>) {
                 let key = format!("{}|{:?}", s.id, target);
                 if (s.id.starts_with("wasapi_")
                     || s.id == "dshow_input"
-                    || s.id == "browser_source")
+                    || s.id == "browser_source"
+                    || s.id == "asio_input_capture")
                     && target.is_some()
                     && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
                 {

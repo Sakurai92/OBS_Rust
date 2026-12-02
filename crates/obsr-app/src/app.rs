@@ -118,6 +118,7 @@ const ADDABLE: &[(&str, &str)] = &[
     ("monitor_capture", "画面キャプチャ"),
     ("color_source_v3", "色ソース"),
     ("wasapi_input_capture", "音声入力キャプチャ"),
+    ("asio_input_capture", "ASIO 入力キャプチャ"),
     ("wasapi_output_capture", "音声出力キャプチャ"),
 ];
 
@@ -2497,6 +2498,60 @@ impl App {
                     }
                     "ffmpeg_source" => media_props(ui, &mut s),
                     "browser_source" => browser_props(ui, &mut s),
+                    "asio_input_capture" => {
+                        let drivers = obsr_win::asio::drivers();
+                        let cur = s
+                            .get("device_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        egui::ComboBox::from_label("デバイス")
+                            .width(300.0)
+                            .selected_text(if cur.is_empty() {
+                                "（未選択）".to_string()
+                            } else {
+                                cur.clone()
+                            })
+                            .show_ui(ui, |ui| {
+                                if drivers.is_empty() {
+                                    ui.label("ASIO ドライバが見つかりません");
+                                }
+                                for (n, _) in &drivers {
+                                    if ui.selectable_label(&cur == n, n).clicked() {
+                                        s.insert("device_id".into(), n.clone().into());
+                                    }
+                                }
+                            });
+                        if !cur.is_empty() {
+                            let names = obsr_win::asio::input_names(&cur);
+                            let chans = self.engine.shared.profile.lock().channels.max(1);
+                            for ch in 0..chans {
+                                let key = format!("route {ch}");
+                                let r = s.get(&key).and_then(|v| v.as_i64()).unwrap_or(ch as i64);
+                                let label = |r: i64| {
+                                    if r < 0 {
+                                        "なし".to_string()
+                                    } else {
+                                        names
+                                            .get(r as usize)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("入力 {}", r + 1))
+                                    }
+                                };
+                                egui::ComboBox::from_label(format!("チャンネル {}", ch + 1))
+                                    .selected_text(label(r))
+                                    .show_ui(ui, |ui| {
+                                        for v in
+                                            std::iter::once(-1).chain(0..names.len().max(2) as i64)
+                                        {
+                                            if ui.selectable_label(r == v, label(v)).clicked() {
+                                                s.insert(key.clone(), v.into());
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    }
                     "wasapi_process_output_capture" => {
                         let cur = s
                             .get("window")
