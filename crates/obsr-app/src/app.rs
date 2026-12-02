@@ -1773,6 +1773,11 @@ impl App {
             |ui| {
                 match src.id.as_str() {
                     "monitor_capture" => {
+                        capture_method(
+                            ui,
+                            &mut s,
+                            &["自動", "DXGI 画面複製", "Windows 10 (1903以降)"],
+                        );
                         let cur = s
                             .get("monitor_id")
                             .and_then(|v| v.as_str())
@@ -1810,6 +1815,13 @@ impl App {
                         }
                     }
                     "window_capture" | "game_capture" => {
+                        if src.id == "window_capture" {
+                            capture_method(
+                                ui,
+                                &mut s,
+                                &["自動", "BitBlt (Windows 7以降)", "Windows 10 (1903以降)"],
+                            );
+                        }
                         if src.id == "game_capture" {
                             ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
                         }
@@ -2240,6 +2252,29 @@ impl App {
         }
         self.transition_props = open;
     }
+}
+
+/// "キャプチャ方法" combo (win-capture "method": 0 auto, 1 legacy, 2 WGC).
+fn capture_method(
+    ui: &mut egui::Ui,
+    s: &mut serde_json::Map<String, serde_json::Value>,
+    labels: &[&str; 3],
+) {
+    let cur = s
+        .get("method")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, 2) as usize;
+    egui::ComboBox::from_label("キャプチャ方法")
+        .selected_text(labels[cur])
+        .width(260.0)
+        .show_ui(ui, |ui| {
+            for (i, l) in labels.iter().enumerate() {
+                if ui.selectable_label(cur == i, *l).clicked() {
+                    s.insert("method".into(), (i as i64).into());
+                }
+            }
+        });
 }
 
 /// ffmpeg_source properties (plugins/obs-ffmpeg/obs-ffmpeg-source.c keys).

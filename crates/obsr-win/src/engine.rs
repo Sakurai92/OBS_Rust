@@ -749,11 +749,42 @@ fn create_input(
                 log::warn!("capture: no monitor/window matches the settings of {id}");
                 return None;
             };
+            let target_fallback = match &target {
+                CaptureTarget::Monitor(h) => Some(CaptureTarget::Monitor(*h)),
+                CaptureTarget::Window(h) => Some(CaptureTarget::Window(*h)),
+            };
+            // OBS' "method": display 0 auto / 1 DXGI / 2 WGC, window 0 auto / 1 BitBlt / 2 WGC
+            let method = settings.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+            match (&target, method) {
+                (CaptureTarget::Monitor(h), 1) => {
+                    match crate::capture_alt::DxgiDuplication::start(dev, *h, cursor) {
+                        Ok(c) => return Some(Box::new(c)),
+                        Err(e) => log::warn!("capture: DXGI duplication failed ({e}), using WGC"),
+                    }
+                }
+                (CaptureTarget::Window(h), 1) => {
+                    return Some(Box::new(crate::capture_alt::BitBltCapture::start(
+                        dev, *h, cursor,
+                    )));
+                }
+                _ => {}
+            }
             match WgcCapture::start(dev, target, cursor) {
                 Ok(c) => Some(Box::new(c)),
                 Err(e) => {
                     log::warn!("capture: {e}");
-                    None
+                    // WGC unavailable (old Windows / blocked): fall back like OBS' "auto"
+                    match target_fallback {
+                        Some(CaptureTarget::Monitor(h)) => {
+                            crate::capture_alt::DxgiDuplication::start(dev, h, cursor)
+                                .ok()
+                                .map(|c| Box::new(c) as Box<dyn VideoInput>)
+                        }
+                        Some(CaptureTarget::Window(h)) => Some(Box::new(
+                            crate::capture_alt::BitBltCapture::start(dev, h, cursor),
+                        )),
+                        None => None,
+                    }
                 }
             }
         }

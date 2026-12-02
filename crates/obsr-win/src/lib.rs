@@ -14,6 +14,8 @@ pub mod camera;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
+pub mod capture_alt;
+#[cfg(windows)]
 pub mod compositor;
 #[cfg(windows)]
 pub mod d3d;
