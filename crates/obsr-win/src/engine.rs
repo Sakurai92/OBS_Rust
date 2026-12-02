@@ -1062,6 +1062,23 @@ fn audio_thread(shared: &Arc<Shared>) {
             drop(retired);
         }
 
+        // heartbeat for diagnosing audio problems on real machines (~every 10 s)
+        if sync_counter % 470 == 0 {
+            let m = shared.mixer.lock();
+            if let Some(m) = m.as_ref() {
+                let info: Vec<String> = m
+                    .sources
+                    .iter()
+                    .map(|s| format!("{}:{:?}", s.name, s.levels.peak_db))
+                    .collect();
+                log::info!(
+                    "audio heartbeat: tick {sync_counter}, sources [{}], outputs {}",
+                    info.join(", "),
+                    shared.outputs.lock().len()
+                );
+            }
+        }
+
         // mix one tick and feed outputs / monitoring
         let mut levels = HashMap::new();
         {

@@ -343,6 +343,7 @@ pub struct FfmpegOutput {
     channels: usize,
     failed: Arc<AtomicBool>,
     pub dropped_frames: AtomicU64,
+    pub dropped_audio: AtomicU64,
     log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
@@ -448,6 +449,7 @@ impl FfmpegOutput {
             channels: cfg.channels,
             failed,
             dropped_frames: AtomicU64::new(0),
+            dropped_audio: AtomicU64::new(0),
             log_lines: log_lines.clone(),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -529,8 +531,18 @@ impl FfmpegOutput {
                 buf.extend_from_slice(&planar[ch * AUDIO_OUTPUT_FRAMES + i].to_le_bytes());
             }
         }
-        if let Err(TrySendError::Disconnected(_)) = tx.try_send(buf) {
-            self.failed.store(true, Ordering::Relaxed);
+        match tx.try_send(buf) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                let n = self.dropped_audio.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 100 == 0 {
+                    log::warn!("audio to ffmpeg: queue full, {n} ticks dropped (ffmpeg is not reading audio)");
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                log::warn!("audio to ffmpeg: writer stopped");
+                self.failed.store(true, Ordering::Relaxed);
+            }
         }
     }
 
