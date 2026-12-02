@@ -2,6 +2,7 @@ name: windows
 
 # Free tier friendly: one run per push (no duplicate pull_request run),
 # docs-only changes skipped, superseded runs cancelled.
+# Public repository: Actions minutes are free.
 on:
   push:
     paths-ignore:
