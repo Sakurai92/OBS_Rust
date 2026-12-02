@@ -96,6 +96,31 @@ pub enum Target {
     },
 }
 
+/// OBS encoder settings (streamEncoder.json).
+#[derive(Clone, Debug)]
+pub struct EncOpts {
+    /// "CBR", "VBR", "CQP"
+    pub rate_control: String,
+    pub cqp: u32,
+    /// 0 = 2 s
+    pub keyint_sec: u32,
+    /// NVENC "p1".."p7" or an x264 preset
+    pub preset: String,
+    pub profile: String,
+}
+
+impl Default for EncOpts {
+    fn default() -> Self {
+        Self {
+            rate_control: "CBR".into(),
+            cqp: 20,
+            keyint_sec: 0,
+            preset: "p5".into(),
+            profile: "high".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OutputConfig {
     pub ffmpeg: PathBuf,
@@ -120,12 +145,19 @@ pub struct OutputConfig {
     pub split_secs: u32,
     /// color space / full range (signalled in the stream's VUI / container)
     pub color: (crate::compositor::ColorSpace, bool),
+    /// encoder options (rate control, keyframes, preset, profile)
+    pub enc: EncOpts,
 }
 
 impl OutputConfig {
     pub fn args(&self, audio_port: u16) -> Vec<String> {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
-        let gop = (2 * self.fps_num / self.fps_den.max(1)).max(1).to_string();
+        let ks = if self.enc.keyint_sec == 0 {
+            2
+        } else {
+            self.enc.keyint_sec
+        };
+        let gop = (ks * self.fps_num / self.fps_den.max(1)).max(1).to_string();
         let vb = format!("{}k", self.video_bitrate_kbps);
         let mut a: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y"]
             .into_iter()
@@ -227,12 +259,34 @@ impl OutputConfig {
     }
 
     fn encoder_args(&self, a: &mut Vec<String>, vb: &str, gop: &str) {
+        let nv_preset = if self.enc.preset.starts_with('p') && self.enc.preset.len() == 2 {
+            self.enc.preset.as_str()
+        } else {
+            "p5"
+        };
+        const X264: [&str; 10] = [
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+            "slower",
+            "veryslow",
+            "placebo",
+        ];
+        let x_preset = if X264.contains(&self.enc.preset.as_str()) {
+            self.enc.preset.as_str()
+        } else {
+            "veryfast"
+        };
         let enc: Vec<&str> = match self.encoder {
             VideoEncoder::NvencH264 => vec![
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p5",
+                nv_preset,
                 "-tune",
                 "hq",
                 "-rc",
@@ -244,7 +298,7 @@ impl OutputConfig {
                 "-c:v",
                 "hevc_nvenc",
                 "-preset",
-                "p5",
+                nv_preset,
                 "-tune",
                 "hq",
                 "-rc",
@@ -254,7 +308,7 @@ impl OutputConfig {
                 "-c:v",
                 "av1_nvenc",
                 "-preset",
-                "p5",
+                nv_preset,
                 "-tune",
                 "hq",
                 "-rc",
@@ -263,24 +317,56 @@ impl OutputConfig {
             VideoEncoder::QsvH264 => vec!["-c:v", "h264_qsv", "-preset", "medium"],
             VideoEncoder::AmfH264 => vec!["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cbr"],
             VideoEncoder::X264 => vec![
-                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", x_preset, "-pix_fmt", "yuv420p",
             ],
         };
-        a.extend(enc.iter().map(|s| s.to_string()));
-        a.extend(
-            [
-                "-b:v",
-                &vb,
-                "-maxrate",
-                &vb,
-                "-bufsize",
-                &format!("{}k", self.video_bitrate_kbps * 2),
-                "-g",
-                &gop,
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
+        let mut enc: Vec<String> = enc.iter().map(|s| s.to_string()).collect();
+        // rate control: the encoders' own -rc flags are replaced for VBR / CQP
+        if let Some(i) = enc.iter().position(|x| x == "-rc") {
+            enc[i + 1] = match self.enc.rate_control.as_str() {
+                "VBR" => "vbr".into(),
+                "CQP" => "constqp".into(),
+                _ => enc[i + 1].clone(),
+            };
+        }
+        a.extend(enc);
+        if matches!(
+            self.encoder,
+            VideoEncoder::NvencH264
+                | VideoEncoder::QsvH264
+                | VideoEncoder::AmfH264
+                | VideoEncoder::X264
+        ) && !self.enc.profile.is_empty()
+        {
+            a.extend(["-profile:v".to_string(), self.enc.profile.clone()]);
+        }
+        match self.enc.rate_control.as_str() {
+            "CQP" => {
+                let q = self.enc.cqp.to_string();
+                if self.encoder == VideoEncoder::X264 {
+                    a.extend(["-qp".to_string(), q]);
+                } else {
+                    a.extend(["-qp".to_string(), q.clone(), "-cq".to_string(), q]);
+                }
+            }
+            "VBR" => a.extend([
+                "-b:v".to_string(),
+                vb.to_string(),
+                "-maxrate".to_string(),
+                format!("{}k", self.video_bitrate_kbps * 3 / 2),
+                "-bufsize".to_string(),
+                format!("{}k", self.video_bitrate_kbps * 2),
+            ]),
+            _ => a.extend([
+                "-b:v".to_string(),
+                vb.to_string(),
+                "-maxrate".to_string(),
+                vb.to_string(),
+                "-bufsize".to_string(),
+                format!("{}k", self.video_bitrate_kbps * 2),
+            ]),
+        }
+        a.extend(["-g".to_string(), gop.to_string()]);
     }
 
     /// Where the network output finally goes (args after `-c copy`).
@@ -1025,6 +1111,7 @@ mod tests {
             delay_secs: 0,
             split_secs: 0,
             color: Default::default(),
+            enc: Default::default(),
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1095,6 +1182,7 @@ mod tests {
             delay_secs: 0,
             split_secs: 0,
             color: Default::default(),
+            enc: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let o2 = out.clone();
@@ -1173,6 +1261,7 @@ mod tests {
             delay_secs: 3,
             split_secs: 0,
             color: Default::default(),
+            enc: Default::default(),
         };
         assert!(cfg.args(1).join(" ").ends_with("-f mpegts pipe:1"));
         let out = FfmpegOutput::start(&cfg).unwrap();
@@ -1231,6 +1320,7 @@ mod tests {
             delay_secs: 0,
             split_secs: 0,
             color: Default::default(),
+            enc: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![100u8; 160 * 120];
@@ -1311,6 +1401,7 @@ mod tests {
             delay_secs: 0,
             split_secs: 0,
             color: Default::default(),
+            enc: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];

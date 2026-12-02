@@ -136,6 +136,12 @@ impl Paths {
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
         let mut p = Profile::from_ini(&ini, svc.as_ref());
+        if let Some(v) = std::fs::read_to_string(self.profile_dir.join("streamEncoder.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        {
+            p.read_encoder_json(&v);
+        }
         if !p.stream_service.is_empty() && (p.stream_server == "auto" || p.stream_server.is_empty())
         {
             p.stream_server = crate::services::resolve_url(&p.stream_service, &p.stream_server);
@@ -151,6 +157,10 @@ impl Paths {
         ini.set("SimpleOutput", "StreamEncoder", encoder_id);
         ini.set("SimpleOutput", "RecEncoder", encoder_id);
         std::fs::write(&path, ini.to_string())?;
+        std::fs::write(
+            self.profile_dir.join("streamEncoder.json"),
+            serde_json::to_string_pretty(&p.encoder_json()).unwrap(),
+        )?;
         let svc = if p.stream_service.is_empty() {
             serde_json::json!({
                 "type": "rtmp_custom",
@@ -403,6 +413,10 @@ impl Paths {
         g.projector_on_top = b("ProjectorAlwaysOnTop", g.projector_on_top);
         g.swap_scenes = b("SwapScenesMode", g.swap_scenes);
         g.python_path = ini.get("Python", "Path64bit").unwrap_or("").to_string();
+        g.priority = ini
+            .get("General", "ProcessPriority")
+            .unwrap_or("Normal")
+            .to_string();
         if let Some(v) = ini
             .get("BasicWindow", "ExtraBrowserDocks")
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
@@ -447,6 +461,7 @@ impl Paths {
         set("ProjectorAlwaysOnTop", g.projector_on_top);
         set("SwapScenesMode", g.swap_scenes);
         ini.set("Python", "Path64bit", &g.python_path);
+        ini.set("General", "ProcessPriority", &g.priority);
         let docks: Vec<serde_json::Value> = g
             .browser_docks
             .iter()
@@ -517,6 +532,8 @@ pub struct GeneralSettings {
     pub browser_docks: Vec<(String, String, String)>,
     /// スクリプト → Python 設定 ([Python] Path64bit)
     pub python_path: String,
+    /// [General] ProcessPriority: High / AboveNormal / Normal / BelowNormal / Idle
+    pub priority: String,
 }
 
 impl Default for GeneralSettings {
@@ -541,6 +558,7 @@ impl Default for GeneralSettings {
             swap_scenes: true,
             browser_docks: Vec::new(),
             python_path: String::new(),
+            priority: "Normal".into(),
         }
     }
 }

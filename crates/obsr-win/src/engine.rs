@@ -120,6 +120,8 @@ pub struct Shared {
     pub view_frames: Mutex<HashMap<u64, PreviewFrame>>,
     /// One-shot screenshots: (what, png path).
     pub screenshots: Mutex<Vec<(ViewTarget, PathBuf)>>,
+    /// pending stream reconnect: (due time ns, attempt)
+    pub reconnect: Mutex<Option<(u64, u32)>>,
     /// Per audio source: peak dB per channel.
     pub levels: Mutex<HashMap<String, Vec<f32>>>,
     pub stats: Mutex<EngineStats>,
@@ -166,6 +168,7 @@ impl Engine {
             views: Mutex::new(Vec::new()),
             view_frames: Mutex::new(HashMap::new()),
             screenshots: Mutex::new(Vec::new()),
+            reconnect: Mutex::new(None),
             levels: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             encoder: Mutex::new(encoder),
@@ -222,11 +225,16 @@ impl Engine {
                 let dir = rec_dir(&p);
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
-                let path = dir.join(format!(
-                    "{}.{}",
-                    local_timestamp(),
-                    OutputConfig::file_extension(&p.rec_format)
-                ));
+                let ext = OutputConfig::file_extension(&p.rec_format);
+                let base =
+                    obsr_core::profile::format_filename(&p.filename_format, local_time(), &p);
+                let mut path = dir.join(format!("{base}.{ext}"));
+                // OverwriteIfExists off: "name (2).mkv", like OBS
+                let mut n = 2;
+                while !p.overwrite && path.exists() {
+                    path = dir.join(format!("{base} ({n}).{ext}"));
+                    n += 1;
+                }
                 (
                     Target::File {
                         path: path.clone(),
@@ -285,6 +293,13 @@ impl Engine {
                 crate::compositor::ColorSpace::from_obs(&p.color_space),
                 p.full_range,
             ),
+            enc: crate::ffmpeg_out::EncOpts {
+                rate_control: p.rate_control.clone(),
+                cqp: p.cqp,
+                keyint_sec: p.keyint_sec,
+                preset: p.preset.clone(),
+                profile: p.h264_profile.clone(),
+            },
             split_secs: if kind == OutputKind::Recording && p.split_file {
                 if p.split_by_size {
                     // size → time with the configured bitrates (ffmpeg's segmenter splits by time)
@@ -349,6 +364,9 @@ impl Engine {
 
     /// Stop an output; returns the recording path if any. Finalizing runs in the background.
     pub fn stop_output(&self, kind: OutputKind) -> Option<PathBuf> {
+        if kind == OutputKind::Streaming {
+            *self.shared.reconnect.lock() = None;
+        }
         let p = stop_output(&self.shared, kind);
         if p.is_some() {
             *self.shared.last_output_path.lock() = p.clone();
@@ -435,6 +453,41 @@ impl Engine {
             .get(&OutputKind::Recording)
             .map(|o| o.out.paused.load(Ordering::Relaxed))
             .unwrap_or(false)
+    }
+
+    /// Called by the UI every frame: restarts a dropped stream when due.
+    pub fn poll_reconnect(&self) {
+        let due = { *self.shared.reconnect.lock() };
+        if let Some((at, attempt)) = due {
+            if now_ns() >= at {
+                match self.start_output(OutputKind::Streaming) {
+                    Ok(()) => {
+                        log::info!("stream reconnected (attempt {attempt})");
+                        // keep the attempt count until the stream stays up; reset on success
+                        *self.shared.reconnect.lock() = None;
+                    }
+                    Err(e) => {
+                        let p = self.shared.profile.lock().clone();
+                        if attempt < p.max_retries {
+                            *self.shared.reconnect.lock() = Some((
+                                now_ns() + p.retry_delay.max(1) as u64 * 1_000_000_000,
+                                attempt + 1,
+                            ));
+                        } else {
+                            *self.shared.reconnect.lock() = None;
+                            self.shared
+                                .messages
+                                .lock()
+                                .push(format!("再接続できませんでした: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn reconnecting(&self) -> bool {
+        self.shared.reconnect.lock().is_some()
     }
 
     /// OBS' screenshot: saved as "Screenshot <date>.png" in the recording folder.
@@ -681,13 +734,56 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     }
     drop(st);
     let out = o.out;
+    // Advanced → 自動再多重化: mkv/flv/ts/mov recordings are rewrapped to mp4
+    let remux = (kind == OutputKind::Recording)
+        .then(|| {
+            let p = shared.profile.lock();
+            (p.auto_remux
+                && !p.split_file
+                && matches!(p.rec_format.as_str(), "mkv" | "flv" | "ts" | "mov"))
+            .then(|| o.path.clone())
+            .flatten()
+        })
+        .flatten();
     std::thread::spawn(move || {
         out.stop();
         if kind == OutputKind::ReplayBuffer {
             let _ = std::fs::remove_dir_all(replay_dir());
         }
+        if let Some(src) = remux {
+            let dst = src.with_extension("mp4");
+            if !dst.exists() {
+                let mut cmd = std::process::Command::new(find_ffmpeg());
+                cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+                    .arg(&src)
+                    .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+                    .arg(&dst)
+                    .stdin(std::process::Stdio::null());
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                match cmd.status() {
+                    Ok(s) if s.success() => log::info!("auto remux: {}", dst.display()),
+                    r => log::warn!("auto remux failed: {r:?}"),
+                }
+            }
+        }
     });
     o.path
+}
+
+fn local_time() -> obsr_core::profile::TimeParts {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    obsr_core::profile::TimeParts {
+        year: t.wYear as u32,
+        month: t.wMonth as u32,
+        day: t.wDay as u32,
+        hour: t.wHour as u32,
+        minute: t.wMinute as u32,
+        second: t.wSecond as u32,
+        weekday: t.wDayOfWeek as u32,
+    }
 }
 
 /// OBS default filename format "%CCYY-%MM-%DD %hh-%mm-%ss".
@@ -1639,7 +1735,12 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         fps_num: p.fps_num,
                         fps_den: p.fps_den,
                         bitrate_kbps: p.video_bitrate_kbps,
-                        gop: 2 * p.fps_num / p.fps_den.max(1),
+                        gop: (if p.keyint_sec == 0 { 2 } else { p.keyint_sec }) * p.fps_num
+                            / p.fps_den.max(1),
+                        rate_control: p.rate_control.clone(),
+                        cqp: p.cqp,
+                        preset: p.preset.trim_start_matches('p').parse().unwrap_or(5),
+                        profile: p.h264_profile.clone(),
                     };
                     match crate::nvenc::NvencEncoder::new(&dev.device, &settings) {
                         Ok(e) => {
@@ -1761,6 +1862,28 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 .map(|o| o.out.error_text())
                 .unwrap_or_default();
             stop_output(shared, k);
+            // Advanced → 自動的に再接続
+            if k == OutputKind::Streaming {
+                let p = shared.profile.lock();
+                if p.reconnect {
+                    let mut r = shared.reconnect.lock();
+                    let attempt = r.map(|x| x.1).unwrap_or(0) + 1;
+                    if attempt <= p.max_retries {
+                        *r = Some((
+                            now_ns() + p.retry_delay.max(1) as u64 * 1_000_000_000,
+                            attempt,
+                        ));
+                        shared.messages.lock().push(format!(
+                            "配信が切断されました。{} 秒後に再接続します（{}/{}）: {detail}",
+                            p.retry_delay.max(1),
+                            attempt,
+                            p.max_retries
+                        ));
+                        continue;
+                    }
+                    *r = None;
+                }
+            }
             let what = match k {
                 OutputKind::Recording => "録画が停止しました",
                 OutputKind::Streaming => "配信が切断されました",
@@ -2347,5 +2470,20 @@ impl obsr_core::websocket::ObsBackend for WebSocketBackend {
     }
     fn set_record_paused(&self, pause: bool) {
         self.engine.set_recording_paused(pause);
+    }
+}
+
+/// Advanced → プロセスの優先度 (OBS' SetProcessPriority).
+pub fn set_process_priority(name: &str) {
+    use windows::Win32::System::Threading::*;
+    let class = match name {
+        "High" => HIGH_PRIORITY_CLASS,
+        "AboveNormal" => ABOVE_NORMAL_PRIORITY_CLASS,
+        "BelowNormal" => BELOW_NORMAL_PRIORITY_CLASS,
+        "Idle" => IDLE_PRIORITY_CLASS,
+        _ => NORMAL_PRIORITY_CLASS,
+    };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
     }
 }

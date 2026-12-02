@@ -521,6 +521,9 @@ impl App {
         app.profile_name = app.paths.profile_name();
         app.general = app.paths.load_general();
         crate::theme::request(&app.general.theme);
+        if app.general.priority != "Normal" {
+            obsr_win::engine::set_process_priority(&app.general.priority);
+        }
         if app.general.open_stats_on_startup {
             app.stats_window = true;
         }
@@ -3769,6 +3772,7 @@ impl eframe::App for App {
                     self.context_bar(&mut bui);
                 }
             });
+        self.engine.poll_reconnect();
         self.tools_tick();
         // VST editors closed: store the plug-in state like obs-vst's vst_save
         for (key, path, chunk) in obsr_win::vst::take_chunk_updates() {

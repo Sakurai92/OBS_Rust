@@ -85,6 +85,23 @@ pub struct Profile {
     /// Automatic file splitting ([AdvOut] RecSplitFile, RecSplitFileType
     /// "Time"/"Size", RecSplitFileTime minutes, RecSplitFileSize MB).
     pub split_file: bool,
+    /// Encoder settings (OBS streamEncoder.json): rate_control CBR/VBR/CQP,
+    /// cqp, keyint_sec (0 = auto), preset2 ("p1".."p7"), profile.
+    pub rate_control: String,
+    pub cqp: u32,
+    pub keyint_sec: u32,
+    pub preset: String,
+    pub h264_profile: String,
+    /// [Output] FilenameFormatting / OverwriteIfExists, [Video] AutoRemux
+    pub filename_format: String,
+    pub overwrite: bool,
+    pub auto_remux: bool,
+    /// [Output] Reconnect / RetryDelay / MaxRetries
+    pub reconnect: bool,
+    pub retry_delay: u32,
+    pub max_retries: u32,
+    /// [Video] ScaleType: bilinear / bicubic / lanczos / area
+    pub scale_type: String,
     /// [Video] ColorSpace ("601", "709", "sRGB") and ColorRange ("Partial"/"Full")
     pub color_space: String,
     pub full_range: bool,
@@ -120,6 +137,18 @@ impl Default for Profile {
             replay_buffer_enabled: false,
             delay_enabled: false,
             split_file: false,
+            rate_control: "CBR".into(),
+            cqp: 20,
+            keyint_sec: 0,
+            preset: "p5".into(),
+            h264_profile: "high".into(),
+            filename_format: "%CCYY-%MM-%DD %hh-%mm-%ss".into(),
+            overwrite: false,
+            auto_remux: true,
+            reconnect: true,
+            retry_delay: 2,
+            max_retries: 25,
+            scale_type: "bicubic".into(),
             color_space: "709".into(),
             full_range: false,
             split_by_size: false,
@@ -134,12 +163,58 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Encoder settings from OBS' streamEncoder.json.
+    pub fn read_encoder_json(&mut self, v: &serde_json::Value) {
+        let st = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+        let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as u32);
+        if let Some(r) = st("rate_control") {
+            self.rate_control = r;
+        }
+        if let Some(c) = n("cqp") {
+            self.cqp = c;
+        }
+        if let Some(k) = n("keyint_sec") {
+            self.keyint_sec = k;
+        }
+        if let Some(p) = st("preset2").or_else(|| st("preset")) {
+            self.preset = p;
+        }
+        if let Some(p) = st("profile") {
+            self.h264_profile = p;
+        }
+        if let Some(b) = n("bitrate") {
+            self.video_bitrate_kbps = b;
+        }
+    }
+
+    pub fn encoder_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rate_control": self.rate_control, "bitrate": self.video_bitrate_kbps,
+            "cqp": self.cqp, "keyint_sec": self.keyint_sec, "preset2": self.preset,
+            "profile": self.h264_profile,
+        })
+    }
+
     /// Read the keys OBS writes to basic.ini. `service` is the profile's service.json if present.
     pub fn from_ini(ini: &Ini, service: Option<&serde_json::Value>) -> Self {
         let mut p = Profile::default();
         p.delay_enabled = ini.get("Output", "DelayEnable") == Some("true");
         p.delay_secs = ini.get_u32("Output", "DelaySec").unwrap_or(20);
         p.split_file = ini.get("AdvOut", "RecSplitFile") == Some("true");
+        if let Some(f) = ini
+            .get("Output", "FilenameFormatting")
+            .filter(|f| !f.is_empty())
+        {
+            p.filename_format = f.to_string();
+        }
+        p.overwrite = ini.get("Output", "OverwriteIfExists") == Some("true");
+        p.auto_remux = ini.get("Video", "AutoRemux") != Some("false");
+        p.reconnect = ini.get("Output", "Reconnect") != Some("false");
+        p.retry_delay = ini.get_u32("Output", "RetryDelay").unwrap_or(2);
+        p.max_retries = ini.get_u32("Output", "MaxRetries").unwrap_or(25);
+        if let Some(s) = ini.get("Video", "ScaleType") {
+            p.scale_type = s.to_string();
+        }
         p.color_space = ini.get("Video", "ColorSpace").unwrap_or("709").to_string();
         p.full_range = ini.get("Video", "ColorRange") == Some("Full");
         p.split_by_size = ini.get("AdvOut", "RecSplitFileType") == Some("Size");
@@ -281,6 +356,25 @@ impl Profile {
             if self.delay_enabled { "true" } else { "false" },
         );
         ini.set("Output", "DelaySec", self.delay_secs);
+        ini.set("Output", "FilenameFormatting", &self.filename_format);
+        ini.set(
+            "Output",
+            "OverwriteIfExists",
+            if self.overwrite { "true" } else { "false" },
+        );
+        ini.set(
+            "Video",
+            "AutoRemux",
+            if self.auto_remux { "true" } else { "false" },
+        );
+        ini.set(
+            "Output",
+            "Reconnect",
+            if self.reconnect { "true" } else { "false" },
+        );
+        ini.set("Output", "RetryDelay", self.retry_delay);
+        ini.set("Output", "MaxRetries", self.max_retries);
+        ini.set("Video", "ScaleType", &self.scale_type);
         ini.set("Video", "ColorSpace", &self.color_space);
         ini.set(
             "Video",
@@ -326,5 +420,133 @@ mod tests {
         assert_eq!((p.fps_num, p.fps_den), (60000, 1001));
         assert_eq!(p.video_bitrate_kbps, 8000);
         assert_eq!(p.stream_key, "k");
+    }
+}
+
+/// Local time parts for [`format_filename`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimeParts {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// 0 = Sunday
+    pub weekday: u32,
+}
+
+/// os_generate_formatted_filename: OBS' recording file name specifiers
+/// (%CCYY %YY %MM %DD %hh %mm %ss, strftime-style %Y %m %d %H %M %S %y %a %A
+/// %b %B %I %p, %FPS %CRES %ORES %VF, %%). Characters Windows doesn't allow
+/// in file names are replaced by '_' like OBS.
+pub fn format_filename(fmt: &str, t: TimeParts, p: &Profile) -> String {
+    const WD: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MO: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let mo = MO[(t.month.clamp(1, 12) - 1) as usize];
+    let wd = WD[(t.weekday % 7) as usize];
+    let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 };
+    let fps = if p.fps_den <= 1 {
+        format!("{}", p.fps_num)
+    } else {
+        format!("{:.2}", p.fps_num as f64 / p.fps_den as f64)
+    };
+    let specs: [(&str, String); 26] = [
+        ("%CCYY", format!("{:04}", t.year)),
+        ("%YY", format!("{:02}", t.year % 100)),
+        ("%MM", format!("{:02}", t.month)),
+        ("%DD", format!("{:02}", t.day)),
+        ("%hh", format!("{:02}", t.hour)),
+        ("%mm", format!("{:02}", t.minute)),
+        ("%ss", format!("{:02}", t.second)),
+        ("%FPS", fps),
+        ("%CRES", format!("{}x{}", p.base_width, p.base_height)),
+        ("%ORES", format!("{}x{}", p.output_width, p.output_height)),
+        ("%VF", "NV12".into()),
+        ("%%", "%".into()),
+        ("%a", wd[..3].to_string()),
+        ("%A", wd.to_string()),
+        ("%b", mo[..3].to_string()),
+        ("%B", mo.to_string()),
+        ("%d", format!("{:02}", t.day)),
+        ("%H", format!("{:02}", t.hour)),
+        ("%I", format!("{h12:02}")),
+        ("%m", format!("{:02}", t.month)),
+        ("%M", format!("{:02}", t.minute)),
+        ("%p", if t.hour < 12 { "AM" } else { "PM" }.into()),
+        ("%S", format!("{:02}", t.second)),
+        ("%y", format!("{:02}", t.year % 100)),
+        ("%Y", format!("{:04}", t.year)),
+        ("%s", String::new()),
+    ];
+    let mut out = String::new();
+    let mut i = 0;
+    let b = fmt.as_bytes();
+    'outer: while i < b.len() {
+        if b[i] == b'%' {
+            for (k, v) in &specs {
+                if fmt[i..].starts_with(k) && !k.is_empty() && *k != "%s" {
+                    out.push_str(v);
+                    i += k.len();
+                    continue 'outer;
+                }
+            }
+        }
+        let c = fmt[i..].chars().next().unwrap();
+        out.push(if "<>:\"/\\|?*".contains(c) { '_' } else { c });
+        i += c.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod filename_tests {
+    use super::*;
+
+    #[test]
+    fn obs_specifiers() {
+        let t = TimeParts {
+            year: 2026,
+            month: 12,
+            day: 2,
+            hour: 15,
+            minute: 4,
+            second: 9,
+            weekday: 3,
+        };
+        let p = Profile::default();
+        assert_eq!(
+            format_filename("%CCYY-%MM-%DD %hh-%mm-%ss", t, &p),
+            "2026-12-02 15-04-09"
+        );
+        assert_eq!(
+            format_filename("%Y%m%d_%I%p %a %%", t, &p),
+            "20261202_03PM Wed %"
+        );
+        assert_eq!(
+            format_filename("rec %CRES:%FPS", t, &p),
+            format!("rec {}x{}_{}", p.base_width, p.base_height, p.fps_num)
+        );
     }
 }

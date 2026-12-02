@@ -85,14 +85,71 @@ fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> sys::GUID {
     }
 }
 
-/// NV_ENC_PRESET_P5_GUID (OBS' default "P5: Slow (Good Quality)")
-fn preset_p5() -> sys::GUID {
-    guid(
-        0x21c6e6b4,
-        0x297a,
-        0x4cba,
-        [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3],
-    )
+/// NV_ENC_PRESET_P1..P7_GUID (OBS default P5 "Slow (Good Quality)")
+fn preset_guid(p: u32) -> sys::GUID {
+    match p {
+        1 => guid(
+            0xfc0a8d3e,
+            0x45f8,
+            0x4cf8,
+            [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
+        ),
+        2 => guid(
+            0xf581cfb8,
+            0x88d6,
+            0x4381,
+            [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab],
+        ),
+        3 => guid(
+            0x36850110,
+            0x3a07,
+            0x441f,
+            [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6],
+        ),
+        4 => guid(
+            0x90a7b826,
+            0xdf06,
+            0x4862,
+            [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81],
+        ),
+        6 => guid(
+            0x8e75c279,
+            0x6299,
+            0x4ab6,
+            [0x83, 0x02, 0x0b, 0x21, 0x5a, 0x33, 0x5c, 0xf5],
+        ),
+        7 => guid(
+            0x84848c12,
+            0x6f71,
+            0x4c13,
+            [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74],
+        ),
+        _ => guid(
+            0x21c6e6b4,
+            0x297a,
+            0x4cba,
+            [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3],
+        ),
+    }
+}
+
+/// NV_ENC_H264_PROFILE_MAIN / BASELINE GUIDs (high comes from Codec::profile)
+fn h264_profile_guid(p: &str) -> Option<sys::GUID> {
+    match p {
+        "main" => Some(guid(
+            0x60b5c1d4,
+            0x67fe,
+            0x4790,
+            [0x94, 0xd5, 0xc4, 0x72, 0x6d, 0x7b, 0x6e, 0x6d],
+        )),
+        "baseline" => Some(guid(
+            0x0727bcaa,
+            0x78c4,
+            0x4c83,
+            [0x8c, 0x2f, 0xef, 0x3d, 0xff, 0x26, 0x7c, 0x6a],
+        )),
+        _ => None,
+    }
 }
 
 const API_VERSION: u32 = sys::NVENCAPI_MAJOR_VERSION | (sys::NVENCAPI_MINOR_VERSION << 24);
@@ -158,6 +215,13 @@ pub struct EncoderSettings {
     pub bitrate_kbps: u32,
     /// keyframe interval in frames
     pub gop: u32,
+    /// "CBR" / "VBR" / "CQP"
+    pub rate_control: String,
+    pub cqp: u32,
+    /// 1..=7 (P1 fastest .. P7 best quality)
+    pub preset: u32,
+    /// H.264 "high" / "main" / "baseline"
+    pub profile: String,
 }
 
 pub struct NvencEncoder {
@@ -237,7 +301,7 @@ impl NvencEncoder {
     unsafe fn init(&mut self, s: &EncoderSettings) -> Result<(), String> {
         let enc = self.enc;
         let codec = s.codec.guid();
-        let preset = preset_p5();
+        let preset = preset_guid(s.preset);
         let mut pc: sys::NV_ENC_PRESET_CONFIG = std::mem::zeroed();
         pc.version = struct_ver(4) | (1 << 31);
         pc.presetCfg.version = struct_ver(8) | (1 << 31);
@@ -252,15 +316,33 @@ impl NvencEncoder {
         );
         let mut cfg = pc.presetCfg;
         cfg.version = struct_ver(8) | (1 << 31);
-        cfg.profileGUID = s.codec.profile();
+        cfg.profileGUID = match (s.codec, h264_profile_guid(&s.profile)) {
+            (Codec::H264, Some(g)) => g,
+            _ => s.codec.profile(),
+        };
         cfg.gopLength = s.gop.max(1);
         // No B-frames: the elementary stream is muxed by ffmpeg without timestamps.
         cfg.frameIntervalP = 1;
         let rc = &mut cfg.rcParams;
         rc.version = struct_ver(1);
-        rc.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
+        match s.rate_control.as_str() {
+            "CQP" => {
+                rc.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CONSTQP;
+                rc.constQP.qpInterP = s.cqp;
+                rc.constQP.qpInterB = s.cqp;
+                rc.constQP.qpIntra = s.cqp;
+            }
+            "VBR" => {
+                rc.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
+            }
+            _ => rc.rateControlMode = sys::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR,
+        }
         rc.averageBitRate = s.bitrate_kbps * 1000;
-        rc.maxBitRate = s.bitrate_kbps * 1000;
+        rc.maxBitRate = if s.rate_control == "VBR" {
+            s.bitrate_kbps * 1500
+        } else {
+            s.bitrate_kbps * 1000
+        };
         rc.vbvBufferSize = s.bitrate_kbps * 1000; // 1 s, like OBS' CBR
         rc.vbvInitialDelay = rc.vbvBufferSize;
         match s.codec {

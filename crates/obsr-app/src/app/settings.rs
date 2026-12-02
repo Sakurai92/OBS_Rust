@@ -187,6 +187,9 @@ impl App {
         if self.general.theme != d.general.theme {
             crate::theme::request(&d.general.theme);
         }
+        if self.general.priority != d.general.priority {
+            obsr_win::engine::set_process_priority(&d.general.priority);
+        }
         self.general = d.general.clone();
         self.apply_websocket(&d.websocket);
     }
@@ -458,6 +461,82 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                             }
                         });
                 });
+                form_row(ui, tr("Basic.Settings.Output.Adv.Encoder"), |ui| {
+                    egui::ComboBox::from_id_salt("rc")
+                        .width(120.0)
+                        .selected_text(p.rate_control.clone())
+                        .show_ui(ui, |ui| {
+                            for r in ["CBR", "VBR", "CQP"] {
+                                ui.selectable_value(&mut p.rate_control, r.to_string(), r);
+                            }
+                        });
+                    if p.rate_control == "CQP" {
+                        ui.label("CQ");
+                        ui.add(egui::DragValue::new(&mut p.cqp).range(0..=51));
+                    }
+                });
+                form_row(ui, "キーフレーム間隔 (0=自動)", |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut p.keyint_sec)
+                            .range(0..=20)
+                            .suffix(" s"),
+                    );
+                });
+                form_row(
+                    ui,
+                    tr("Basic.Settings.Output.EncoderPreset").trim_end_matches(':'),
+                    |ui| {
+                        let x264 = d.encoder == VideoEncoder::X264;
+                        let opts: Vec<(&str, &str)> = if x264 {
+                            vec![
+                                ("ultrafast", "ultrafast"),
+                                ("superfast", "superfast"),
+                                ("veryfast", "veryfast (既定値)"),
+                                ("faster", "faster"),
+                                ("fast", "fast"),
+                                ("medium", "medium"),
+                                ("slow", "slow"),
+                            ]
+                        } else {
+                            vec![
+                                ("p1", "P1: 最速 (最低品質)"),
+                                ("p2", "P2: より高速 (低品質)"),
+                                ("p3", "P3: 高速 (低品質)"),
+                                ("p4", "P4: 中速 (中品質)"),
+                                ("p5", "P5: 低速 (高品質)"),
+                                ("p6", "P6: より低速 (より高品質)"),
+                                ("p7", "P7: 最低速 (最高品質)"),
+                            ]
+                        };
+                        let cur = opts
+                            .iter()
+                            .find(|o| o.0 == p.preset)
+                            .map(|o| o.1)
+                            .unwrap_or(if x264 {
+                                "veryfast (既定値)"
+                            } else {
+                                "P5: 低速 (高品質)"
+                            });
+                        egui::ComboBox::from_id_salt("preset")
+                            .width(220.0)
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                for (v, l) in &opts {
+                                    ui.selectable_value(&mut p.preset, v.to_string(), *l);
+                                }
+                            });
+                    },
+                );
+                form_row(ui, "プロファイル", |ui| {
+                    egui::ComboBox::from_id_salt("profile")
+                        .width(120.0)
+                        .selected_text(p.h264_profile.clone())
+                        .show_ui(ui, |ui| {
+                            for v in ["high", "main", "baseline"] {
+                                ui.selectable_value(&mut p.h264_profile, v.to_string(), v);
+                            }
+                        });
+                });
                 form_row(ui, tr("Basic.Settings.Output.AudioBitrate"), |ui| {
                     egui::ComboBox::from_id_salt("ab")
                         .width(120.0)
@@ -566,12 +645,26 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                     ui.label(format!("{} kHz", p.sample_rate as f32 / 1000.0));
                 });
                 form_row(ui, tr("Basic.Settings.Audio.Channels"), |ui| {
-                    ui.label(if p.channels == 1 {
-                        "モノラル"
-                    } else {
-                        "ステレオ"
-                    });
+                    egui::ComboBox::from_id_salt("channels")
+                        .selected_text(if p.channels == 1 {
+                            "モノラル"
+                        } else {
+                            "ステレオ"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut p.channels, 1, "モノラル");
+                            ui.selectable_value(&mut p.channels, 2, "ステレオ");
+                        });
                 });
+                form_row(ui, tr("Basic.Settings.Audio.SampleRate"), |ui| {
+                    egui::ComboBox::from_id_salt("srate")
+                        .selected_text(format!("{} kHz", p.sample_rate as f32 / 1000.0))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut p.sample_rate, 44100, "44.1 kHz");
+                            ui.selectable_value(&mut p.sample_rate, 48000, "48 kHz");
+                        });
+                });
+                ui.label(RichText::new(tr("Basic.Settings.ProgramRestart")).color(YELLOW2));
             });
         }
         5 => {
@@ -586,6 +679,22 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                 });
                 form_row(ui, tr("Basic.Settings.Video.ScaledResolution"), |ui| {
                     res(ui, &mut p.output_width, &mut p.output_height)
+                });
+                form_row(ui, tr("Basic.Settings.Video.DownscaleFilter"), |ui| {
+                    let label = |s: &str| match s {
+                        "bilinear" => tr("Basic.Settings.Video.DownscaleFilter.Bilinear"),
+                        "lanczos" => tr("Basic.Settings.Video.DownscaleFilter.Lanczos"),
+                        "area" => tr("Basic.Settings.Video.DownscaleFilter.Area"),
+                        _ => tr("Basic.Settings.Video.DownscaleFilter.Bicubic"),
+                    };
+                    egui::ComboBox::from_id_salt("downscale")
+                        .width(360.0)
+                        .selected_text(label(&p.scale_type))
+                        .show_ui(ui, |ui| {
+                            for v in ["bilinear", "area", "bicubic", "lanczos"] {
+                                ui.selectable_value(&mut p.scale_type, v.to_string(), label(v));
+                            }
+                        });
                 });
                 form_row(ui, tr("Basic.Settings.Video.FPSCommon"), |ui| {
                     let now = format!("{:.2}", p.fps_num as f64 / p.fps_den.max(1) as f64);
@@ -722,6 +831,66 @@ fn settings_page(ui: &mut Ui, d: &mut SettingsDraft, out_devices: &[wasapi::Audi
                     },
                 );
             });
+            group(ui, "録画", |ui| {
+                let p = &mut d.profile;
+                form_row(
+                    ui,
+                    tr("Basic.Settings.Output.Adv.Recording.Filename"),
+                    |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut p.filename_format).desired_width(300.0))
+                        .on_hover_text("%CCYY 年 / %MM 月 / %DD 日 / %hh 時 / %mm 分 / %ss 秒 / %FPS / %CRES / %ORES");
+                    },
+                );
+                ui.checkbox(
+                    &mut p.overwrite,
+                    tr("Basic.Settings.Output.Adv.Recording.OverwriteIfExists"),
+                );
+                ui.checkbox(
+                    &mut p.auto_remux,
+                    crate::locale::trf("Basic.Settings.Advanced.AutoRemux", &["mp4"]),
+                );
+            });
+            group(ui, tr("Basic.Settings.Output.Reconnect"), |ui| {
+                let p = &mut d.profile;
+                ui.checkbox(&mut p.reconnect, tr("Enable"));
+                form_row(ui, tr("Basic.Settings.Output.RetryDelay"), |ui| {
+                    ui.add_enabled(
+                        p.reconnect,
+                        egui::DragValue::new(&mut p.retry_delay)
+                            .range(1..=30)
+                            .suffix(" s"),
+                    );
+                });
+                form_row(ui, tr("Basic.Settings.Output.MaxRetries"), |ui| {
+                    ui.add_enabled(
+                        p.reconnect,
+                        egui::DragValue::new(&mut p.max_retries).range(1..=10000),
+                    );
+                });
+            });
+            group(
+                ui,
+                tr("Basic.Settings.Advanced.General.ProcessPriority"),
+                |ui| {
+                    let g = &mut d.general;
+                    egui::ComboBox::from_id_salt("prio")
+                        .selected_text(tr(&format!(
+                            "Basic.Settings.Advanced.General.ProcessPriority.{}",
+                            g.priority
+                        )))
+                        .show_ui(ui, |ui| {
+                            for v in ["High", "AboveNormal", "Normal", "BelowNormal", "Idle"] {
+                                ui.selectable_value(
+                                    &mut g.priority,
+                                    v.to_string(),
+                                    tr(&format!(
+                                        "Basic.Settings.Advanced.General.ProcessPriority.{v}"
+                                    )),
+                                );
+                            }
+                        });
+                },
+            );
             group(ui, tr("Basic.Settings.Advanced.StreamDelay"), |ui| {
                 ui.checkbox(&mut d.profile.delay_enabled, tr("Enable"));
                 form_row(
