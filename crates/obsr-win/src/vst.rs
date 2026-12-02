@@ -346,6 +346,9 @@ impl AudioFilter for VstFilter {
 }
 
 /// Factory for obsr_core's external filters ("vst_filter").
+/// Safe mode: third-party (VST) plugins are not loaded.
+pub static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn create_filter(
     id: &str,
     s: &Map<String, Value>,
@@ -355,7 +358,7 @@ pub fn create_filter(
     if id == "nvidia_audiofx_filter" {
         return crate::nvafx::create(s, sample_rate, _channels);
     }
-    if id != "vst_filter" {
+    if id != "vst_filter" || DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     let path = s.get("plugin_path").and_then(|v| v.as_str()).unwrap_or("");

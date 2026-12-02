@@ -83,11 +83,54 @@ pub fn error_box(text: &str) {
     }
 }
 
+/// Started with --safe-mode (Help → セーフモードで再起動): scripts, the
+/// WebSocket server and VST plugins stay off, like OBS' safe mode.
+pub(crate) fn safe_mode() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::args().any(|a| a == "--safe-mode"))
+}
+
+/// Crash reports folder (like obs-studio/crashes).
+pub(crate) fn crash_dir() -> std::path::PathBuf {
+    log_dir()
+        .parent()
+        .map(|p| p.join("crashes"))
+        .unwrap_or_else(|| "crashes".into())
+}
+
+fn install_crash_handler() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = crash_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bt = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let _ = std::fs::write(
+            dir.join(format!("Crash {t}.txt")),
+            format!(
+                "OBS_Rust {} crash report\nthread: {thread}\n{info}\n\n{bt}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        log::error!("panic: {info}");
+        prev(info);
+    }));
+}
+
 pub fn run() -> eframe::Result {
     init_logging();
+    install_crash_handler();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("OBS_Rust")
+            .with_title(if safe_mode() {
+                "OBS_Rust - セーフモード"
+            } else {
+                "OBS_Rust"
+            })
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
@@ -426,6 +469,9 @@ struct App {
     resize_output_to: Option<(u32, u32)>,
     /// browser source being interacted with, and its view texture
     interact: Option<String>,
+    /// restart requested: Some(true) = into safe mode
+    restart_safe: Option<bool>,
+    missing_files: Option<Vec<(String, String, String)>>,
     interact_tex: Option<(Option<TextureHandle>, u64)>,
     filter_clipboard: Option<Vec<Filter>>,
     ctx_item: Option<i64>,
@@ -508,6 +554,7 @@ impl App {
             obsr_win::engine::LOW_LATENCY_AUDIO.store(g.low_latency_audio, Ordering::Relaxed);
             obsr_win::wasapi::DISABLE_DUCKING.store(g.disable_ducking, Ordering::Relaxed);
             obsr_win::browser::HW_ACCEL.store(g.browser_hwaccel, Ordering::Relaxed);
+            obsr_win::vst::DISABLED.store(safe_mode(), Ordering::Relaxed);
         }
         let engine = Arc::new(Engine::start(collection, profile));
         let mut app = Self {
@@ -560,6 +607,8 @@ impl App {
             transform_clip: None,
             resize_output_to: None,
             interact: None,
+            restart_safe: None,
+            missing_files: None,
             interact_tex: None,
             filter_clipboard: None,
             ctx_item: None,
@@ -611,6 +660,7 @@ impl App {
             app.check_updates_with(false);
         }
         app.install_browser_api();
+        app.check_missing_files(false);
         crate::theme::request(&app.general.theme);
         if app.general.priority != "Normal" {
             obsr_win::engine::set_process_priority(&app.general.priority);
@@ -726,7 +776,7 @@ impl App {
     /// (Re)start the obs-websocket server with the given settings.
     fn apply_websocket(&mut self, cfg: &crate::paths::WebSocketConfig) {
         self.ws = None;
-        if !cfg.enabled {
+        if !cfg.enabled || safe_mode() {
             return;
         }
         let backend = Arc::new(obsr_win::engine::WebSocketBackend::new(self.engine.clone()));
@@ -3921,6 +3971,24 @@ fn app_focused() -> bool {
     }
 }
 
+impl App {
+    fn bottom_docks_panel(&mut self, ui: &mut egui::Ui, plain: egui::Frame) {
+        let docks = egui::Panel::bottom("docks")
+            .resizable(!self.docks_locked)
+            .default_size(self.dock_height)
+            .min_size(150.0)
+            .frame(plain.inner_margin(egui::Margin {
+                left: 4,
+                right: 0,
+                top: 4,
+                bottom: 0,
+            }))
+            .show_separator_line(false)
+            .show(ui, |ui| self.dock_area(ui));
+        self.dock_height = docks.response.rect.height();
+    }
+}
+
 /// Output/scene state as seen by browser pages (obs-browser events).
 #[derive(Clone, Default, PartialEq)]
 struct PageState {
@@ -4617,6 +4685,12 @@ impl eframe::App for App {
                     self.status_bar(ui)
                 });
         }
+        // OBS' "フルハイト ドック": left docks span the full height; otherwise
+        // the bottom dock row spans the full width
+        let side = self.general.side_docks;
+        if !side {
+            self.bottom_docks_panel(ui, plain);
+        }
         let left = egui::Panel::left("left-docks")
             .resizable(!self.docks_locked)
             .default_size(self.left_width)
@@ -4630,19 +4704,9 @@ impl eframe::App for App {
             .show_separator_line(false)
             .show(ui, |ui| self.left_docks(ui));
         self.left_width = left.response.rect.width();
-        let docks = egui::Panel::bottom("docks")
-            .resizable(!self.docks_locked)
-            .default_size(self.dock_height)
-            .min_size(150.0)
-            .frame(plain.inner_margin(egui::Margin {
-                left: 4,
-                right: 0,
-                top: 4,
-                bottom: 0,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| self.dock_area(ui));
-        self.dock_height = docks.response.rect.height();
+        if side {
+            self.bottom_docks_panel(ui, plain);
+        }
         egui::CentralPanel::default()
             .frame(plain.inner_margin(egui::Margin {
                 left: 5,
@@ -4725,6 +4789,41 @@ impl eframe::App for App {
         self.wizard_dialog(&ctx);
         self.update_dialog(&ctx);
         self.interact_window(&ctx);
+        self.missing_files_dialog(&ctx);
+        if let Some(safe) = self.restart_safe {
+            use crate::locale::tr;
+            let mut ans = None;
+            egui::Modal::new(egui::Id::new("obs-safe-restart")).show(&ctx, |ui| {
+                ui.label(tr(if safe {
+                    "SafeMode.Restart"
+                } else {
+                    "SafeMode.RestartNormal"
+                }));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Yes")).clicked() {
+                        ans = Some(true);
+                    }
+                    if ui.button(tr("No")).clicked() {
+                        ans = Some(false);
+                    }
+                });
+            });
+            if let Some(a) = ans {
+                self.restart_safe = None;
+                if a {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let mut c = std::process::Command::new(exe);
+                        if safe {
+                            c.arg("--safe-mode");
+                        }
+                        if c.spawn().is_ok() {
+                            self.exit_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            }
+        }
         if let Some((w, h)) = self.resize_output_to {
             use crate::locale::tr;
             let mut ans = None;

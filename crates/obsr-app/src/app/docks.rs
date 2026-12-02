@@ -259,6 +259,16 @@ impl App {
                 {
                     ui.close();
                 }
+                if ui
+                    .checkbox(
+                        &mut self.general.side_docks,
+                        tr("Basic.MainMenu.Docks.SideDocks"),
+                    )
+                    .clicked()
+                {
+                    self.paths.save_general(&self.general);
+                    ui.close();
+                }
                 if ui.button(tr("Basic.MainMenu.Docks.ResetDocks")).clicked() {
                     self.dock_widths = DEFAULT_DOCK_WIDTHS;
                     self.dock_height = DEFAULT_DOCK_HEIGHT;
@@ -343,6 +353,29 @@ impl App {
                         ui.close();
                     }
                 });
+                ui.menu_button(tr("Basic.MainMenu.Help.CrashLogs"), |ui| {
+                    if ui
+                        .button(tr("Basic.MainMenu.Help.CrashLogs.ShowLogs"))
+                        .clicked()
+                    {
+                        let d = super::crash_dir();
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = std::process::Command::new("explorer").arg(d).spawn();
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ui
+                    .button(if super::safe_mode() {
+                        tr("Basic.MainMenu.Help.RestartNormal")
+                    } else {
+                        tr("Basic.MainMenu.Help.RestartSafeMode")
+                    })
+                    .clicked()
+                {
+                    self.restart_safe = Some(!super::safe_mode());
+                    ui.close();
+                }
                 ui.separator();
                 if ui
                     .button(tr("Basic.MainMenu.Help.CheckForUpdates"))
@@ -360,6 +393,13 @@ impl App {
     }
 
     fn file_menu(&mut self, ui: &mut Ui) {
+        if ui
+            .button(tr("Basic.MainMenu.File.ShowMissingFiles"))
+            .clicked()
+        {
+            ui.close();
+            self.check_missing_files(true);
+        }
         if ui
             .button(tr("Basic.MainMenu.File.ShowRecordings"))
             .clicked()
@@ -526,6 +566,24 @@ impl App {
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button(tr("Basic.MainMenu.View.SceneListMode"), |ui| {
+            if ui
+                .radio(!self.general.scene_grid, tr("Basic.Main.ListMode"))
+                .clicked()
+            {
+                self.general.scene_grid = false;
+                self.paths.save_general(&self.general);
+                ui.close();
+            }
+            if ui
+                .radio(self.general.scene_grid, tr("Basic.Main.GridMode"))
+                .clicked()
+            {
+                self.general.scene_grid = true;
+                self.paths.save_general(&self.general);
+                ui.close();
+            }
+        });
         if ui.button(tr("Basic.MainMenu.View.ResetUI")).clicked() {
             self.dock_widths = DEFAULT_DOCK_WIDTHS;
             self.dock_height = DEFAULT_DOCK_HEIGHT;
@@ -767,57 +825,88 @@ impl App {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for name in &order {
-                            let (r, resp) = list_item(
-                                ui,
-                                *name == current,
-                                ui.scope_id().with(("scene", name)),
-                            );
-                            row_text(ui, r, 6.0, name, TEXT());
-                            if studio && *name == program {
-                                // OBS marks the program scene with a red border in studio mode
-                                ui.painter().rect_stroke(
-                                    r,
-                                    RADIUS,
-                                    Stroke::new(1.0, RED2),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            if resp.clicked() {
-                                actions.push((name.clone(), 0));
-                            }
-                            if resp.double_clicked() {
-                                actions.push((name.clone(), 1));
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button(tr("Duplicate")).clicked() {
-                                    actions.push((name.clone(), 4));
-                                    ui.close();
-                                }
-                                if ui.button(tr("Rename")).clicked() {
-                                    actions.push((name.clone(), 2));
-                                    ui.close();
-                                }
-                                if ui.button(tr("Remove")).clicked() {
-                                    actions.push((name.clone(), 3));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(tr("SceneFilters")).clicked() {
-                                    actions.push((name.clone(), 5));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(tr("Projector.Open.Scene")).clicked() {
-                                    actions.push((name.clone(), 9));
-                                    ui.close();
-                                }
-                                if ui.button(tr("Screenshot.Scene")).clicked() {
-                                    actions.push((name.clone(), 10));
-                                    ui.close();
-                                }
-                            });
+                        let grid = self.general.scene_grid;
+                        if grid {
+                            ui.spacing_mut().item_spacing = EVec2::new(4.0, 4.0);
                         }
+                        let mut grid_ui = |ui: &mut Ui, f: &mut dyn FnMut(&mut Ui)| {
+                            if grid {
+                                ui.horizontal_wrapped(|ui| f(ui));
+                            } else {
+                                f(ui);
+                            }
+                        };
+                        grid_ui(ui, &mut |ui: &mut Ui| {
+                            for name in &order {
+                                let (r, resp) = if grid {
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        EVec2::new(120.0, 36.0),
+                                        Sense::click(),
+                                    );
+                                    let bg = if *name == current { PRIMARY() } else { GREY4() };
+                                    ui.painter().rect_filled(r, RADIUS, bg);
+                                    ui.painter().text(
+                                        r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        name,
+                                        egui::FontId::proportional(FONT_BASE()),
+                                        TEXT(),
+                                    );
+                                    (r, resp)
+                                } else {
+                                    let (r, resp) = list_item(
+                                        ui,
+                                        *name == current,
+                                        ui.scope_id().with(("scene", name)),
+                                    );
+                                    row_text(ui, r, 6.0, name, TEXT());
+                                    (r, resp)
+                                };
+                                if studio && *name == program {
+                                    // OBS marks the program scene with a red border in studio mode
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        RADIUS,
+                                        Stroke::new(1.0, RED2),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    actions.push((name.clone(), 0));
+                                }
+                                if resp.double_clicked() {
+                                    actions.push((name.clone(), 1));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button(tr("Duplicate")).clicked() {
+                                        actions.push((name.clone(), 4));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr("Rename")).clicked() {
+                                        actions.push((name.clone(), 2));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr("Remove")).clicked() {
+                                        actions.push((name.clone(), 3));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(tr("SceneFilters")).clicked() {
+                                        actions.push((name.clone(), 5));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(tr("Projector.Open.Scene")).clicked() {
+                                        actions.push((name.clone(), 9));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr("Screenshot.Scene")).clicked() {
+                                        actions.push((name.clone(), 10));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
                         let rest = ui.available_rect_before_wrap();
                         if rest.height() > 0.0 {
                             let r = ui.allocate_rect(rest, Sense::click());

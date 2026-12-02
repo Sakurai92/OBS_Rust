@@ -109,6 +109,40 @@ impl App {
             self.remove_confirm = Some((true, self.profile_name.clone()));
             ui.close();
         }
+        ui.separator();
+        // OBS: import = copy a profile folder in; export = copy this profile's folder out
+        if ui.button(tr("Basic.MainMenu.Profile.Import")).clicked() {
+            ui.close();
+            if let Some(src) = rfd::FileDialog::new().pick_folder() {
+                if !src.join("basic.ini").exists() {
+                    self.msg(
+                        "basic.ini が見つかりません（OBS のプロファイルフォルダを選んでください）",
+                    );
+                } else {
+                    let name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Imported".into());
+                    let dest = self.paths.profiles_dir().join(&name);
+                    if dest.exists() {
+                        self.msg(format!("プロファイル「{name}」は既に存在します"));
+                    } else if let Err(e) = copy_dir(&src, &dest) {
+                        self.msg(format!("インポートできません: {e}"));
+                    }
+                }
+            }
+        }
+        if ui.button(tr("Basic.MainMenu.Profile.Export")).clicked() {
+            ui.close();
+            if let Some(dst) = rfd::FileDialog::new().pick_folder() {
+                self.save_now();
+                let src = self.paths.profile_dir.clone();
+                let name = src.file_name().map(|n| n.to_owned()).unwrap_or_default();
+                if let Err(e) = copy_dir(&src, &dst.join(name)) {
+                    self.msg(format!("エクスポートできません: {e}"));
+                }
+            }
+        }
     }
 
     pub(super) fn switch_collection(&mut self, stem: &str, name: &str) {
@@ -320,4 +354,183 @@ impl App {
             }
         }
     }
+}
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &dst.join(e.file_name()))?;
+        } else {
+            std::fs::copy(&p, dst.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Settings keys that hold file paths (OBS' missing-files check: OBS_PROPERTY_PATH).
+const PATH_KEYS: [&str; 6] = [
+    "file",
+    "local_file",
+    "path",
+    "font_file",
+    "image_file",
+    "text_file",
+];
+
+impl App {
+    /// OBSMissingFiles: (source, key, path) of files that no longer exist.
+    pub(super) fn check_missing_files(&mut self, always: bool) {
+        let c = self.engine.shared.collection.lock();
+        let mut list = Vec::new();
+        let all = c
+            .sources
+            .iter()
+            .chain(c.global_audio.iter().map(|(_, s)| s));
+        for s in all {
+            for k in PATH_KEYS {
+                if let Some(p) = s.settings.get(k).and_then(|v| v.as_str()) {
+                    let local = s.settings.get("is_local_file").and_then(|v| v.as_bool());
+                    if p.is_empty() || local == Some(false) || p.contains("://") {
+                        continue;
+                    }
+                    if !std::path::Path::new(p).exists() {
+                        list.push((s.name.clone(), k.to_string(), p.to_string()));
+                    }
+                }
+            }
+            if let Some(files) = s.settings.get("files").and_then(|v| v.as_array()) {
+                for (i, f) in files.iter().enumerate() {
+                    if let Some(p) = f.get("value").and_then(|v| v.as_str()) {
+                        if !p.is_empty() && !std::path::Path::new(p).exists() {
+                            list.push((s.name.clone(), format!("files#{i}"), p.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        drop(c);
+        if !list.is_empty() || always {
+            self.missing_files = Some(list);
+        }
+    }
+
+    pub(super) fn missing_files_dialog(&mut self, ctx: &egui::Context) {
+        let Some(list) = self.missing_files.clone() else {
+            return;
+        };
+        let mut fixes: Vec<(usize, String)> = Vec::new();
+        let mut close = false;
+        let mut search: Option<std::path::PathBuf> = None;
+        let open = egui::Window::new(tr("MissingFiles"))
+            .collapsible(false)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.label(tr("MissingFiles.HelpText"));
+                ui.add_space(6.0);
+                egui::Grid::new("missing").striped(true).show(ui, |ui| {
+                    ui.strong("ソース");
+                    ui.strong(tr("MissingFiles.MissingFile"));
+                    ui.strong("");
+                    ui.end_row();
+                    for (i, (src, _, p)) in list.iter().enumerate() {
+                        ui.label(src);
+                        let ok = std::path::Path::new(p).exists();
+                        ui.label(egui::RichText::new(p).color(if ok {
+                            crate::theme::TEXT()
+                        } else {
+                            crate::theme::RED2
+                        }));
+                        if ui.button(tr("MissingFiles.SelectFile")).clicked() {
+                            if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                fixes.push((i, f.display().to_string()));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+                let found = list
+                    .iter()
+                    .filter(|x| std::path::Path::new(&x.2).exists())
+                    .count();
+                ui.label(crate::locale::trf(
+                    "MissingFiles.NumFound",
+                    &[&found.to_string(), &list.len().to_string()],
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("MissingFiles.Search")).clicked() {
+                        search = rfd::FileDialog::new().pick_folder();
+                    }
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if open.is_none() {
+            close = true;
+        }
+        // search a folder for files with the same names
+        if let Some(dir) = search {
+            for (i, (_, _, p)) in list.iter().enumerate() {
+                if let Some(n) = std::path::Path::new(p).file_name() {
+                    if let Some(hit) = find_file(&dir, n, 4) {
+                        fixes.push((i, hit.display().to_string()));
+                    }
+                }
+            }
+        }
+        if !fixes.is_empty() {
+            let mut l = list.clone();
+            for (i, newp) in fixes {
+                let (src, key, _) = l[i].clone();
+                self.with_coll(|c| {
+                    if let Some(s) = super::source_any_mut(c, &src) {
+                        if let Some(idx) = key
+                            .strip_prefix("files#")
+                            .and_then(|x| x.parse::<usize>().ok())
+                        {
+                            if let Some(f) = s
+                                .settings
+                                .get_mut("files")
+                                .and_then(|v| v.as_array_mut())
+                                .and_then(|a| a.get_mut(idx))
+                            {
+                                f["value"] = newp.clone().into();
+                            }
+                        } else {
+                            s.settings.insert(key.clone(), newp.clone().into());
+                        }
+                    }
+                });
+                l[i].2 = newp;
+            }
+            self.missing_files = Some(l);
+        }
+        if close {
+            self.missing_files = None;
+        }
+    }
+}
+
+fn find_file(
+    dir: &std::path::Path,
+    name: &std::ffi::OsStr,
+    depth: u32,
+) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut sub = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            sub.push(p);
+        } else if p.file_name() == Some(name) {
+            return Some(p);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    sub.into_iter().find_map(|d| find_file(&d, name, depth - 1))
 }

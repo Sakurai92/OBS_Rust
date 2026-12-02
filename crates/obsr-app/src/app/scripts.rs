@@ -224,6 +224,9 @@ impl Default for Scripts {
 }
 
 fn saved_scripts(c: &SceneCollection) -> Vec<(PathBuf, Map<String, Value>)> {
+    if crate::app::safe_mode() {
+        return Vec::new();
+    }
     c.extra
         .get("modules")
         .and_then(|m| m.get("scripts-tool"))
@@ -252,6 +255,10 @@ impl Scripts {
 
 impl App {
     pub(super) fn store_scripts_now(&mut self) {
+        if crate::app::safe_mode() {
+            // scripts were not loaded: keep the saved list untouched
+            return;
+        }
         self.store_scripts();
     }
 

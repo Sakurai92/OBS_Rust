@@ -244,7 +244,7 @@ impl Paths {
         self.root().join("basic").join("scenes")
     }
 
-    fn profiles_dir(&self) -> PathBuf {
+    pub fn profiles_dir(&self) -> PathBuf {
         self.root().join("basic").join("profiles")
     }
 
@@ -530,6 +530,8 @@ impl Paths {
         g.hotkey_focus = gs("General", "HotkeyFocusType", "NeverDisableHotkeys");
         g.browser_hwaccel = gb("General", "BrowserHWAccel", true);
         g.renderer = gs("Video", "Renderer", "Direct3D 11");
+        g.scene_grid = gb(bw, "gridMode", false);
+        g.side_docks = gb(bw, "SideDocks", false);
         g
     }
 
@@ -586,6 +588,8 @@ impl Paths {
         sb(bw, "HideProjectorCursor", g.hide_projector_cursor);
         sb(bw, "SaveProjectors", g.save_projectors);
         sb(bw, "CloseExistingProjectors", g.close_projectors);
+        sb(bw, "gridMode", g.scene_grid);
+        sb(bw, "SideDocks", g.side_docks);
         sb(
             "General",
             "AutomaticCollectionSearch",
@@ -707,6 +711,9 @@ pub struct GeneralSettings {
     pub hotkey_focus: String,
     pub browser_hwaccel: bool,
     pub renderer: String,
+    /// [BasicWindow] gridMode (scene list as a grid) / SideDocks (full-height docks)
+    pub scene_grid: bool,
+    pub side_docks: bool,
 }
 
 /// OBS' accessibility colour keys in [Accessibility] (same order as `a11y_colors`).
@@ -785,6 +792,8 @@ impl Default for GeneralSettings {
             hotkey_focus: "NeverDisableHotkeys".into(),
             browser_hwaccel: true,
             renderer: "Direct3D 11".into(),
+            scene_grid: false,
+            side_docks: false,
         }
     }
 }
