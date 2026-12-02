@@ -275,6 +275,10 @@ impl App {
         };
         let wsc = app.paths.load_websocket();
         app.apply_websocket(&wsc);
+        // used by the UI screenshot CI job
+        if std::env::args().any(|a| a == "--open-settings") {
+            app.open_settings();
+        }
         {
             let p = app.engine.shared.profile.lock();
             app.target_fps = p.fps_num as f64 / p.fps_den.max(1) as f64;

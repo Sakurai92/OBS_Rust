@@ -73,13 +73,21 @@ jobs:
         run: |
           $cfg = "$env:APPDATA/obs-studio"
           New-Item -ItemType Directory -Force $cfg | Out-Null
-          "[General]`r`nLanguage=ja-JP`r`nFirstRun=true`r`nLastVersion=999999999`r`n[BasicWindow]`r`ngeometry=`r`n" | Set-Content -Encoding utf8 "$cfg/user.ini"
+          New-Item -ItemType Directory -Force "$cfg/basic/scenes", "$cfg/basic/profiles/Untitled" | Out-Null
+          Copy-Item ci/test-collection.json "$cfg/basic/scenes/test.json"
+          "[General]`r`nLanguage=ja-JP`r`nFirstRun=true`r`nLastVersion=999999999`r`n[Basic]`r`nSceneCollection=テスト`r`nSceneCollectionFile=test`r`nProfile=Untitled`r`nProfileDir=Untitled`r`n" | Set-Content -Encoding utf8 "$cfg/user.ini"
           Copy-Item "$cfg/user.ini" "$cfg/global.ini"
           $exe = Get-ChildItem "C:/Program Files/obs-studio/bin/64bit/obs64.exe"
           Start-Process $exe.FullName -WorkingDirectory $exe.DirectoryName -ArgumentList "--disable-updater","--disable-shutdown-check","--multi"
           Start-Sleep 25
           ./shot.ps1 "$PWD/shots/obs-reference.png"
-          Start-Sleep 5
+          # settings dialog via the File menu (Alt+F, S)
+          $ws = New-Object -ComObject WScript.Shell
+          $null = $ws.AppActivate("OBS")
+          Start-Sleep 1
+          $ws.SendKeys("%f"); Start-Sleep 1; $ws.SendKeys("s"); Start-Sleep 4
+          ./shot.ps1 "$PWD/shots/obs-settings.png"
+          Start-Sleep 2
           Get-Process obs64 -ErrorAction SilentlyContinue | Stop-Process -Force
           Get-ChildItem "$cfg" -Recurse -Filter *.txt | Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName shots/obs-log.txt }
       - name: OBS_Rust screenshot
@@ -91,6 +99,11 @@ jobs:
           Start-Process target/release/obs-rust.exe -WorkingDirectory target/release
           Start-Sleep 20
           ./shot.ps1 "$PWD/shots/obs-rust.png"
+          Get-Process obs-rust -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          Start-Process target/release/obs-rust.exe -WorkingDirectory target/release -ArgumentList "--open-settings"
+          Start-Sleep 15
+          ./shot.ps1 "$PWD/shots/obs-rust-settings.png"
           Get-Process obs-rust -ErrorAction SilentlyContinue | Stop-Process -Force
           Copy-Item "$env:APPDATA/obs-rust/logs/obs-rust.log" shots/ -ErrorAction SilentlyContinue
       - name: Publish screenshots to the ui-shots branch

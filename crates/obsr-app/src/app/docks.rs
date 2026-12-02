@@ -655,7 +655,7 @@ impl App {
             if tool_button(ui, icons::plus(), tr("Basic.Main.AddSceneDlg.Title"), true) {
                 tb_act.push(6);
             }
-            if tool_button(ui, icons::trash(), tr("RemoveScene"), n_scenes > 1) {
+            if tool_button(ui, icons::trash(), tr("RemoveScene"), true) && n_scenes > 1 {
                 tb_act.push(3);
             }
             tool_separator(ui);
@@ -1341,13 +1341,7 @@ impl App {
                     ui.add_space(3.0);
                     ui.label(tr("Basic.TransitionDuration"));
                     let w = ui.available_width() - 3.0;
-                    ui.add_sized(
-                        [w, 32.0],
-                        egui::DragValue::new(&mut dur)
-                            .range(50..=20000)
-                            .suffix(" ms")
-                            .speed(10),
-                    );
+                    spin_box(ui, &mut dur, 50..=20000, 50, " ms", EVec2::new(w, 32.0));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -2249,4 +2243,109 @@ impl CpuMeter {
         }
         self.value
     }
+}
+
+/// QSpinBox (Yami): value left-aligned, up/down buttons on the right.
+/// Drag or scroll to change, click the text to type.
+pub(super) fn spin_box(
+    ui: &mut Ui,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    step: u32,
+    suffix: &str,
+    size: EVec2,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let id = resp.id.with("edit");
+    let mut changed = false;
+    let editing = ui.data(|d| d.get_temp::<String>(id));
+    let btn_w = 20.0;
+    let text_r = Rect::from_min_max(rect.min, Pos2::new(rect.max.x - btn_w, rect.max.y));
+    let up_r = Rect::from_min_max(
+        Pos2::new(rect.max.x - btn_w, rect.min.y),
+        Pos2::new(rect.max.x, rect.center().y),
+    );
+    let dn_r = Rect::from_min_max(Pos2::new(rect.max.x - btn_w, rect.center().y), rect.max);
+    let p = ui.painter().clone();
+    let border = if resp.hovered() || editing.is_some() {
+        GREY1
+    } else {
+        GREY4
+    };
+    p.rect(
+        rect,
+        RADIUS,
+        GREY4,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let clamp = |v: i64| v.clamp(*range.start() as i64, *range.end() as i64) as u32;
+    if let Some(mut text) = editing {
+        let mut child =
+            ui.new_child(UiBuilder::new().max_rect(text_r.shrink2(EVec2::new(6.0, 4.0))));
+        let te = child.add(
+            egui::TextEdit::singleline(&mut text)
+                .frame(egui::Frame::NONE)
+                .desired_width(text_r.width() - 12.0),
+        );
+        te.request_focus();
+        let done = te.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if done {
+            if let Ok(v) = text
+                .trim()
+                .trim_end_matches(suffix.trim())
+                .trim()
+                .parse::<i64>()
+            {
+                *value = clamp(v);
+                changed = true;
+            }
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, text));
+        }
+    } else {
+        p.text(
+            Pos2::new(text_r.min.x + 10.0, text_r.center().y),
+            Align2::LEFT_CENTER,
+            format!("{value}{suffix}"),
+            FontId::proportional(FONT_BASE),
+            TEXT,
+        );
+        if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if up_r.contains(pos) {
+                    *value = clamp(*value as i64 + step as i64);
+                    changed = true;
+                } else if dn_r.contains(pos) {
+                    *value = clamp(*value as i64 - step as i64);
+                    changed = true;
+                } else {
+                    ui.data_mut(|d| d.insert_temp(id, value.to_string()));
+                }
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta().x - resp.drag_delta().y;
+            if d != 0.0 {
+                *value = clamp(*value as i64 + (d * step as f32 / 5.0) as i64);
+                changed = true;
+            }
+        }
+        if resp.hovered() {
+            let s = ui.input(|i| i.smooth_scroll_delta.y);
+            if s != 0.0 {
+                *value = clamp(*value as i64 + s.signum() as i64 * step as i64);
+                changed = true;
+            }
+        }
+    }
+    for (r, icon) in [(up_r, icons::up()), (dn_r, icons::down())] {
+        let hov = ui.rect_contains_pointer(r);
+        if hov {
+            p.rect_filled(r.shrink(1.0), 2.0, GREY3);
+        }
+        icons::img(icon, 10.0).paint_at(ui, Rect::from_center_size(r.center(), EVec2::splat(10.0)));
+    }
+    changed
 }
