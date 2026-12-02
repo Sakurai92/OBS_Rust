@@ -343,6 +343,9 @@ pub struct FfmpegOutput {
     channels: usize,
     failed: Arc<AtomicBool>,
     pub dropped_frames: AtomicU64,
+    /// Recording pause: nothing is written, timestamps continue seamlessly
+    /// (frames/samples are counted, not clocked), like OBS' pause.
+    pub paused: std::sync::atomic::AtomicBool,
     pub dropped_audio: AtomicU64,
     /// IVF header (sent before the first encoded frame) and frame counter.
     ivf: parking_lot::Mutex<(Option<Vec<u8>>, u64)>,
@@ -451,6 +454,7 @@ impl FfmpegOutput {
             channels: cfg.channels,
             failed,
             dropped_frames: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
             dropped_audio: AtomicU64::new(0),
             ivf: parking_lot::Mutex::new((
                 cfg.encoded.as_ref().map(|fourcc| ivf_header(fourcc, cfg)),
@@ -487,6 +491,9 @@ impl FfmpegOutput {
     /// Queue one raw NV12 frame (planes tightly packed). Never blocks: if
     /// ffmpeg falls behind the frame is dropped (counted in `dropped_frames`).
     pub fn write_video(&self, planes: &[Vec<u8>]) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(tx) = self.video_tx.lock().clone() else {
             return;
         };
@@ -510,6 +517,9 @@ impl FfmpegOutput {
     /// Queue one encoded access unit (NVENC texture path). Packets cannot be
     /// dropped without corrupting the stream, so a full queue fails the output.
     pub fn write_encoded(&self, data: &[u8]) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(tx) = self.video_tx.lock().clone() else {
             return;
         };
@@ -539,6 +549,9 @@ impl FfmpegOutput {
 
     /// Queue one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
     pub fn write_audio(&self, planar: &[f32]) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(tx) = self.audio_tx.lock().clone() else {
             return;
         };

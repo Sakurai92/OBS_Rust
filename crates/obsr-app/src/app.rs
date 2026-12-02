@@ -191,6 +191,10 @@ struct App {
     ws: Option<obsr_core::websocket::WebSocketServer>,
     program_projector: bool,
     thumbs: std::collections::HashMap<String, (TextureHandle, u64)>,
+    opened_dialogs: std::collections::HashSet<String>,
+    profile_name: String,
+    /// Source as it was when its properties opened (キャンセル restores it).
+    props_orig: Option<Source>,
 }
 
 impl App {
@@ -272,7 +276,11 @@ impl App {
             ws: None,
             program_projector: false,
             thumbs: Default::default(),
+            opened_dialogs: Default::default(),
+            profile_name: String::new(),
+            props_orig: None,
         };
+        app.profile_name = app.paths.profile_name();
         let wsc = app.paths.load_websocket();
         app.apply_websocket(&wsc);
         // used by the UI screenshot CI job
@@ -330,7 +338,7 @@ impl App {
             "OBS_Rust {} - {}: {} - {}: {}",
             env!("CARGO_PKG_VERSION"),
             tr("TitleBar.Profile"),
-            self.paths.profile_name(),
+            self.profile_name,
             tr("TitleBar.Scenes"),
             coll
         );
@@ -1132,165 +1140,274 @@ impl App {
         let mut s = src.settings.clone();
         let mut monitoring = src.monitoring_type;
         let mut sync_ms = (src.sync / 1_000_000) as i32;
-        let mut open = true;
-        egui::Window::new(format!("'{}' のプロパティ", name)).open(&mut open).default_width(440.0).show(ctx, |ui| {
-            match src.id.as_str() {
-                "monitor_capture" => {
-                    let cur = s.get("monitor_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let cur_label = self
-                        .monitors
-                        .iter()
-                        .find(|m| m.device == cur)
-                        .map(|m| format!("{} ({}x{})", m.device, m.width, m.height))
-                        .unwrap_or_else(|| "（既定のモニター）".into());
-                    egui::ComboBox::from_label("ディスプレイ").selected_text(cur_label).show_ui(ui, |ui| {
-                        for (i, m) in self.monitors.iter().enumerate() {
-                            let l = format!("{} ({}x{}){}", m.device, m.width, m.height, if m.primary { " [プライマリ]" } else { "" });
-                            if ui.selectable_label(m.device == cur, l).clicked() {
-                                s.insert("monitor_id".into(), m.device.clone().into());
-                                s.insert("monitor".into(), (i as i64).into());
-                            }
-                        }
-                    });
-                    let mut cursor = s.get("capture_cursor").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
-                        s.insert("capture_cursor".into(), cursor.into());
-                    }
-                }
-                "window_capture" | "game_capture" => {
-                    if src.id == "game_capture" {
-                        ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
-                    }
-                    let cur = s.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let cur_label = cur
-                        .split(':')
-                        .next()
-                        .map(|t| t.replace("#3A", ":"))
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| "（未選択）".into());
-                    egui::ComboBox::from_label("ウィンドウ").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
-                        for w in &self.windows {
-                            let id = w.obs_id();
-                            if ui.selectable_label(id == cur, format!("[{}]: {}", w.exe, w.title)).clicked() {
-                                s.insert("window".into(), id.into());
-                                s.insert("capture_mode".into(), "window".into());
-                            }
-                        }
-                    });
-                    if ui.button("ウィンドウ一覧を更新").clicked() {
-                        self.windows = capture::windows();
-                    }
-                    let mut cursor = s.get("cursor").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
-                        s.insert("cursor".into(), cursor.into());
-                    }
-                }
-                "dshow_input" => {
-                    let cur = s.get("video_device_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let cur_label = cur
-                        .split(':')
-                        .next()
-                        .map(|t| t.replace("#3A", ":"))
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| "（未選択）".into());
-                    let mut picked = None;
-                    egui::ComboBox::from_label("デバイス").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
-                        for d in &self.cameras {
-                            let id = d.obs_id();
-                            if ui.selectable_label(id == cur, &d.name).clicked() {
-                                picked = Some(id);
-                            }
-                        }
-                    });
-                    if let Some(id) = picked {
-                        self.camera_modes = camera::resolutions(&id);
-                        s.insert("video_device_id".into(), id.into());
-                    }
-                    let mut custom = s.get("res_type").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
-                    if ui.checkbox(&mut custom, "解像度を指定する").changed() {
-                        s.insert("res_type".into(), (custom as i64).into());
-                    }
-                    if custom {
-                        let cur_res = s.get("resolution").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        egui::ComboBox::from_label("解像度").selected_text(cur_res.clone()).show_ui(ui, |ui| {
-                            for (w, h) in &self.camera_modes {
-                                let r = format!("{w}x{h}");
-                                if ui.selectable_label(r == cur_res, &r).clicked() {
-                                    s.insert("resolution".into(), r.into());
+        if self
+            .props_orig
+            .as_ref()
+            .map(|o| o.name != name)
+            .unwrap_or(true)
+        {
+            self.props_orig = Some(src.clone());
+        }
+        let title = crate::locale::trf("Basic.PropertiesWindow", &[&name]);
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, ok, cancel) = dialog(
+            ctx,
+            "props",
+            &title,
+            [720.0, 620.0],
+            &mut opened,
+            true,
+            |ui| {
+                match src.id.as_str() {
+                    "monitor_capture" => {
+                        let cur = s
+                            .get("monitor_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let cur_label = self
+                            .monitors
+                            .iter()
+                            .find(|m| m.device == cur)
+                            .map(|m| format!("{} ({}x{})", m.device, m.width, m.height))
+                            .unwrap_or_else(|| "（既定のモニター）".into());
+                        egui::ComboBox::from_label("ディスプレイ")
+                            .selected_text(cur_label)
+                            .show_ui(ui, |ui| {
+                                for (i, m) in self.monitors.iter().enumerate() {
+                                    let l = format!(
+                                        "{} ({}x{}){}",
+                                        m.device,
+                                        m.width,
+                                        m.height,
+                                        if m.primary { " [プライマリ]" } else { "" }
+                                    );
+                                    if ui.selectable_label(m.device == cur, l).clicked() {
+                                        s.insert("monitor_id".into(), m.device.clone().into());
+                                        s.insert("monitor".into(), (i as i64).into());
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        let mut cursor = s
+                            .get("capture_cursor")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
+                            s.insert("capture_cursor".into(), cursor.into());
+                        }
                     }
-                    ui.label("キャプチャボードの音声は「音声入力キャプチャ」で追加してください。");
+                    "window_capture" | "game_capture" => {
+                        if src.id == "game_capture" {
+                            ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
+                        }
+                        let cur = s
+                            .get("window")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let cur_label = cur
+                            .split(':')
+                            .next()
+                            .map(|t| t.replace("#3A", ":"))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "（未選択）".into());
+                        egui::ComboBox::from_label("ウィンドウ")
+                            .selected_text(cur_label)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for w in &self.windows {
+                                    let id = w.obs_id();
+                                    if ui
+                                        .selectable_label(
+                                            id == cur,
+                                            format!("[{}]: {}", w.exe, w.title),
+                                        )
+                                        .clicked()
+                                    {
+                                        s.insert("window".into(), id.into());
+                                        s.insert("capture_mode".into(), "window".into());
+                                    }
+                                }
+                            });
+                        if ui.button("ウィンドウ一覧を更新").clicked() {
+                            self.windows = capture::windows();
+                        }
+                        let mut cursor = s.get("cursor").and_then(|v| v.as_bool()).unwrap_or(true);
+                        if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
+                            s.insert("cursor".into(), cursor.into());
+                        }
+                    }
+                    "dshow_input" => {
+                        let cur = s
+                            .get("video_device_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let cur_label = cur
+                            .split(':')
+                            .next()
+                            .map(|t| t.replace("#3A", ":"))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "（未選択）".into());
+                        let mut picked = None;
+                        egui::ComboBox::from_label("デバイス")
+                            .selected_text(cur_label)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for d in &self.cameras {
+                                    let id = d.obs_id();
+                                    if ui.selectable_label(id == cur, &d.name).clicked() {
+                                        picked = Some(id);
+                                    }
+                                }
+                            });
+                        if let Some(id) = picked {
+                            self.camera_modes = camera::resolutions(&id);
+                            s.insert("video_device_id".into(), id.into());
+                        }
+                        let mut custom =
+                            s.get("res_type").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
+                        if ui.checkbox(&mut custom, "解像度を指定する").changed() {
+                            s.insert("res_type".into(), (custom as i64).into());
+                        }
+                        if custom {
+                            let cur_res = s
+                                .get("resolution")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            egui::ComboBox::from_label("解像度")
+                                .selected_text(cur_res.clone())
+                                .show_ui(ui, |ui| {
+                                    for (w, h) in &self.camera_modes {
+                                        let r = format!("{w}x{h}");
+                                        if ui.selectable_label(r == cur_res, &r).clicked() {
+                                            s.insert("resolution".into(), r.into());
+                                        }
+                                    }
+                                });
+                        }
+                        ui.label(
+                            "キャプチャボードの音声は「音声入力キャプチャ」で追加してください。",
+                        );
+                    }
+                    "wasapi_input_capture" | "wasapi_output_capture" => {
+                        let devs = if src.id == "wasapi_input_capture" {
+                            &self.in_devices
+                        } else {
+                            &self.out_devices
+                        };
+                        let cur = s
+                            .get("device_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default")
+                            .to_string();
+                        let cur_label = if cur == "default" {
+                            "既定".to_string()
+                        } else {
+                            devs.iter()
+                                .find(|d| d.id == cur)
+                                .map(|d| d.name.clone())
+                                .unwrap_or(cur.clone())
+                        };
+                        egui::ComboBox::from_label("デバイス")
+                            .selected_text(cur_label)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(cur == "default", "既定").clicked() {
+                                    s.insert("device_id".into(), "default".into());
+                                }
+                                for d in devs {
+                                    if ui.selectable_label(d.id == cur, &d.name).clicked() {
+                                        s.insert("device_id".into(), d.id.clone().into());
+                                    }
+                                }
+                            });
+                    }
+                    "image_source" => {
+                        props::edit(
+                            ui,
+                            "img",
+                            &[props::Param {
+                                key: "file",
+                                label: "画像ファイル",
+                                kind: props::Kind::File,
+                            }],
+                            &mut s,
+                        );
+                    }
+                    "ffmpeg_source" => media_props(ui, &mut s),
+                    "slideshow" | "slideshow_v2" => slideshow_props(ui, &mut s),
+                    id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
+                        text_props(ui, &mut s);
+                    }
+                    id if id.starts_with("color_source") => {
+                        use props::{Kind, Param};
+                        props::edit(
+                            ui,
+                            "color",
+                            &[
+                                Param {
+                                    key: "color",
+                                    label: "色",
+                                    kind: Kind::Color(0xFFD1D1D1, true),
+                                },
+                                Param {
+                                    key: "width",
+                                    label: "幅",
+                                    kind: Kind::Int(1, 16384, 1920),
+                                },
+                                Param {
+                                    key: "height",
+                                    label: "高さ",
+                                    kind: Kind::Int(1, 16384, 1080),
+                                },
+                            ],
+                            &mut s,
+                        );
+                    }
+                    other => {
+                        ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' はまだ移植されていません。設定は保持されます。"));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    serde_json::to_string_pretty(&s).unwrap_or_default(),
+                                )
+                                .monospace(),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
-                "wasapi_input_capture" | "wasapi_output_capture" => {
-                    let devs = if src.id == "wasapi_input_capture" { &self.in_devices } else { &self.out_devices };
-                    let cur = s.get("device_id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
-                    let cur_label = if cur == "default" {
-                        "既定".to_string()
-                    } else {
-                        devs.iter().find(|d| d.id == cur).map(|d| d.name.clone()).unwrap_or(cur.clone())
-                    };
-                    egui::ComboBox::from_label("デバイス").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(cur == "default", "既定").clicked() {
-                            s.insert("device_id".into(), "default".into());
-                        }
-                        for d in devs {
-                            if ui.selectable_label(d.id == cur, &d.name).clicked() {
-                                s.insert("device_id".into(), d.id.clone().into());
-                            }
-                        }
+                if src.has_audio() {
+                    ui.separator();
+                    ui.strong("詳細オーディオプロパティ");
+                    ui.horizontal(|ui| {
+                        ui.label("同期オフセット");
+                        ui.add(
+                            egui::DragValue::new(&mut sync_ms)
+                                .range(-950..=20000)
+                                .suffix(" ms"),
+                        );
+                    });
+                    let names = [
+                        "モニターオフ",
+                        "モニターのみ（出力はミュート）",
+                        "モニターと出力",
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.label("音声モニタリング");
+                        egui::ComboBox::from_id_salt("monitoring")
+                            .selected_text(names[monitoring.clamp(0, 2) as usize])
+                            .show_ui(ui, |ui| {
+                                for (i, n) in names.iter().enumerate() {
+                                    ui.selectable_value(&mut monitoring, i as i64, *n);
+                                }
+                            });
                     });
                 }
-                "image_source" => {
-                    props::edit(ui, "img", &[props::Param { key: "file", label: "画像ファイル", kind: props::Kind::File }], &mut s);
-                }
-                "ffmpeg_source" => media_props(ui, &mut s),
-                "slideshow" | "slideshow_v2" => slideshow_props(ui, &mut s),
-                id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
-                    text_props(ui, &mut s);
-                }
-                id if id.starts_with("color_source") => {
-                    use props::{Kind, Param};
-                    props::edit(
-                        ui,
-                        "color",
-                        &[
-                            Param { key: "color", label: "色", kind: Kind::Color(0xFFD1D1D1, true) },
-                            Param { key: "width", label: "幅", kind: Kind::Int(1, 16384, 1920) },
-                            Param { key: "height", label: "高さ", kind: Kind::Int(1, 16384, 1080) },
-                        ],
-                        &mut s,
-                    );
-                }
-                other => {
-                    ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' はまだ移植されていません。設定は保持されます。"));
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(serde_json::to_string_pretty(&s).unwrap_or_default()).monospace())
-                            .wrap(),
-                    );
-                }
-            }
-            if src.has_audio() {
-                ui.separator();
-                ui.strong("詳細オーディオプロパティ");
-                ui.horizontal(|ui| {
-                    ui.label("同期オフセット");
-                    ui.add(egui::DragValue::new(&mut sync_ms).range(-950..=20000).suffix(" ms"));
-                });
-                let names = ["モニターオフ", "モニターのみ（出力はミュート）", "モニターと出力"];
-                ui.horizontal(|ui| {
-                    ui.label("音声モニタリング");
-                    egui::ComboBox::from_id_salt("monitoring")
-                        .selected_text(names[monitoring.clamp(0, 2) as usize])
-                        .show_ui(ui, |ui| {
-                            for (i, n) in names.iter().enumerate() {
-                                ui.selectable_value(&mut monitoring, i as i64, *n);
-                            }
-                        });
-                });
-            }
-        });
+            },
+        );
         let sync = sync_ms as i64 * 1_000_000;
         if s != src.settings || monitoring != src.monitoring_type || sync != src.sync {
             self.with_coll(|c| {
@@ -1301,8 +1418,21 @@ impl App {
                 }
             });
         }
-        if !open {
+        self.opened_dialogs = opened;
+        if cancel {
+            if let Some(o) = self.props_orig.take() {
+                self.with_coll(|c| {
+                    if let Some(x) = source_any_mut(c, &o.name) {
+                        x.settings = o.settings;
+                        x.monitoring_type = o.monitoring_type;
+                        x.sync = o.sync;
+                    }
+                });
+            }
+        }
+        if closed || ok || cancel {
             self.props = None;
+            self.props_orig = None;
         }
     }
 
@@ -1315,9 +1445,17 @@ impl App {
             return;
         };
         let mut list = src.filters.clone();
-        let mut open = true;
-        egui::Window::new(format!("'{}' のフィルタ", name)).open(&mut open).default_width(560.0).show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
+        let title = crate::locale::trf("Basic.Filters.Title", &[&name]);
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, _, _) = dialog(
+            ctx,
+            "filters",
+            &title,
+            [860.0, 560.0],
+            &mut opened,
+            false,
+            |ui| {
+                ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     let mut remove = None;
@@ -1387,7 +1525,8 @@ impl App {
                     }
                 });
             });
-        });
+            },
+        );
         let changed = list.len() != src.filters.len()
             || list.iter().zip(&src.filters).any(|(a, b)| {
                 a.name != b.name
@@ -1402,7 +1541,8 @@ impl App {
                 }
             });
         }
-        self.filters = open.then_some((name, sel));
+        self.opened_dialogs = opened;
+        self.filters = (!closed).then_some((name, sel));
     }
 
     fn transition_window(&mut self, ctx: &egui::Context) {
@@ -1424,17 +1564,26 @@ impl App {
             return;
         };
         let mut s = tr.settings.clone();
-        let mut open = true;
-        egui::Window::new(format!("トランジション '{}' のプロパティ", name))
-            .open(&mut open)
-            .show(ctx, |ui| {
+        let title = crate::locale::trf("Basic.PropertiesWindow", &[&name]);
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, ok, cancel) = dialog(
+            ctx,
+            "transition",
+            &title,
+            [560.0, 360.0],
+            &mut opened,
+            true,
+            |ui| {
                 let params = props::params(&tr.id);
                 if params.is_empty() {
                     ui.label("設定項目はありません。");
                 } else {
                     props::edit(ui, "tr", &params, &mut s);
                 }
-            });
+            },
+        );
+        self.opened_dialogs = opened;
+        let open = !(closed || ok || cancel);
         if s != tr.settings {
             self.with_coll(|c| {
                 if let Some(t) = c.transitions.iter_mut().find(|t| t.name == name) {
@@ -1850,6 +1999,84 @@ fn run_action(engine: &Engine, action: &str) {
         }
         _ => {}
     }
+}
+
+/// A dialog in its own OS window (like OBS' Qt dialogs), centred over the
+/// main window and brought to the front when it opens. Returns
+/// (close requested, OK, cancel) when `buttons` is set.
+fn dialog(
+    ctx: &egui::Context,
+    key: &str,
+    title: &str,
+    size: [f32; 2],
+    opened: &mut std::collections::HashSet<String>,
+    buttons: bool,
+    mut body: impl FnMut(&mut egui::Ui),
+) -> (bool, bool, bool) {
+    use crate::locale::tr;
+    let id = egui::ViewportId::from_hash_of(("obs-dialog", key));
+    let main = ctx.input(|i| i.viewport().outer_rect);
+    let mut b = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_min_inner_size([size[0] * 0.6, size[1] * 0.5])
+        .with_minimize_button(false)
+        .with_taskbar(false)
+        .with_active(true);
+    if let Some(m) = main {
+        b = b.with_position(Pos2::new(
+            m.center().x - size[0] / 2.0,
+            (m.center().y - size[1] / 2.0).max(m.min.y),
+        ));
+    }
+    if opened.insert(key.to_string()) {
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+    }
+    let (mut ok, mut cancel) = (false, false);
+    let closed = ctx.show_viewport_immediate(id, b, |ui, _| {
+        let vctx = ui.ctx().clone();
+        if buttons {
+            egui::Panel::bottom(("dlg-buttons", key))
+                .frame(
+                    egui::Frame::new()
+                        .fill(crate::theme::BG_WINDOW)
+                        .inner_margin(8),
+                )
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(tr("Cancel")).min_size(EVec2::new(90.0, 26.0)))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(tr("OK")).min_size(EVec2::new(90.0, 26.0)))
+                            .clicked()
+                        {
+                            ok = true;
+                        }
+                    });
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(crate::theme::BG_WINDOW)
+                    .inner_margin(10),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| body(ui));
+            });
+        vctx.input(|i| i.viewport().close_requested())
+    });
+    if closed || ok || cancel {
+        opened.remove(key);
+    }
+    (closed, ok, cancel)
 }
 
 fn move_in(v: &mut [String], name: &str, delta: i32) {

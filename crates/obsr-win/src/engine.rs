@@ -44,6 +44,8 @@ pub struct EngineStats {
     pub skipped_frames: u64,
     pub total_frames: u64,
     pub recording_since: Option<u64>,
+    /// Recording paused at this time (the timer stops while paused).
+    pub recording_paused_at: Option<u64>,
     pub streaming_since: Option<u64>,
     pub replay_since: Option<u64>,
     pub last_error: Option<String>,
@@ -344,6 +346,34 @@ impl Engine {
         }
     }
 
+    /// Pause / resume the recording (OBS' pause button).
+    pub fn set_recording_paused(&self, pause: bool) {
+        let outs = self.shared.outputs.lock();
+        let Some(o) = outs.get(&OutputKind::Recording) else {
+            return;
+        };
+        if o.out.paused.swap(pause, Ordering::Relaxed) == pause {
+            return;
+        }
+        let mut st = self.shared.stats.lock();
+        let now = now_ns();
+        if pause {
+            st.recording_paused_at = Some(now);
+        } else if let (Some(at), Some(since)) = (st.recording_paused_at.take(), st.recording_since)
+        {
+            st.recording_since = Some(since + (now - at));
+        }
+    }
+
+    pub fn recording_paused(&self) -> bool {
+        self.shared
+            .outputs
+            .lock()
+            .get(&OutputKind::Recording)
+            .map(|o| o.out.paused.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
     /// Bytes written so far by an active output.
     pub fn output_bytes(&self, kind: OutputKind) -> u64 {
         self.shared
@@ -453,7 +483,10 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     }
     let mut st = shared.stats.lock();
     match kind {
-        OutputKind::Recording => st.recording_since = None,
+        OutputKind::Recording => {
+            st.recording_since = None;
+            st.recording_paused_at = None;
+        }
         OutputKind::Streaming => st.streaming_since = None,
         OutputKind::ReplayBuffer => st.replay_since = None,
     }
@@ -1022,6 +1055,11 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     }
                 }
                 let enc = encoders.get_mut(kind).unwrap();
+                if out.paused.load(Ordering::Relaxed) {
+                    // resume with a keyframe: the frames in between are never sent
+                    enc.force_idr = true;
+                    continue;
+                }
                 // duplicate frames we fell behind on, like video-io does
                 for _ in 0..count {
                     match enc.encode(&tex, &mut packet) {
@@ -1608,5 +1646,11 @@ impl obsr_core::websocket::ObsBackend for WebSocketBackend {
     }
     fn mark_dirty(&self) {
         self.engine.shared.dirty.store(true, Ordering::Relaxed);
+    }
+    fn record_paused(&self) -> bool {
+        self.engine.recording_paused()
+    }
+    fn set_record_paused(&self, pause: bool) {
+        self.engine.set_recording_paused(pause);
     }
 }

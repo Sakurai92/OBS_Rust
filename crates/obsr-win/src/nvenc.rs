@@ -161,6 +161,8 @@ pub struct EncoderSettings {
 }
 
 pub struct NvencEncoder {
+    /// Next frame is an IDR (after a recording pause).
+    pub force_idr: bool,
     api: Api,
     enc: *mut c_void,
     bitstream: sys::NV_ENC_OUTPUT_PTR,
@@ -221,6 +223,7 @@ impl NvencEncoder {
                 enc,
                 bitstream: std::ptr::null_mut(),
                 registered: HashMap::new(),
+                force_idr: false,
                 width: s.width,
                 height: s.height,
                 frame: 0,
@@ -339,7 +342,7 @@ impl NvencEncoder {
             pic.bufferFmt = map.mappedBufferFmt;
             pic.pictureStruct = sys::_NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             pic.inputTimeStamp = self.frame;
-            if self.frame == 0 {
+            if self.frame == 0 || std::mem::take(&mut self.force_idr) {
                 pic.encodePicFlags = (sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR
                     | sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_OUTPUT_SPSPPS)
                     as u32;

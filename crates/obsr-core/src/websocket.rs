@@ -51,6 +51,10 @@ pub trait ObsBackend: Send + Sync + 'static {
     fn media_action(&self, input: &str, action: &str);
     /// Called after any change of the collection so it gets saved.
     fn mark_dirty(&self);
+    fn record_paused(&self) -> bool {
+        false
+    }
+    fn set_record_paused(&self, _pause: bool) {}
 }
 
 #[derive(Clone, Debug)]
@@ -1047,7 +1051,7 @@ pub fn handle_request(b: &dyn ObsBackend, req: &Value) -> Value {
             ok_response(
                 req,
                 Some(
-                    json!({"outputActive": a, "outputPaused": false, "outputTimecode": timecode(ns),
+                    json!({"outputActive": a, "outputPaused": b.record_paused(), "outputTimecode": timecode(ns),
                              "outputDuration": ns / 1_000_000, "outputBytes": b.output_bytes(Output::Record)}),
                 ),
             )
@@ -1072,6 +1076,27 @@ pub fn handle_request(b: &dyn ObsBackend, req: &Value) -> Value {
             req,
             Some(json!({"outputActive": b.output_active(Output::VirtualCam)})),
         ),
+        "PauseRecord" | "ResumeRecord" | "ToggleRecordPause" => {
+            if !b.output_active(Output::Record) {
+                return err_response(req, OUTPUT_NOT_RUNNING, "The output is not running.");
+            }
+            let p = b.record_paused();
+            let want = match ty {
+                "PauseRecord" => true,
+                "ResumeRecord" => false,
+                _ => !p,
+            };
+            if ty != "ToggleRecordPause" && want == p {
+                let (code, msg) = if p {
+                    (502, "The output is paused.")
+                } else {
+                    (503, "The output is not paused.")
+                };
+                return err_response(req, code, msg);
+            }
+            b.set_record_paused(want);
+            ok_response(req, None)
+        }
         "StartRecord" => output_req(Output::Record, "Start"),
         "StopRecord" => output_req(Output::Record, "Stop"),
         "ToggleRecord" => output_req(Output::Record, "Toggle"),
@@ -1190,6 +1215,9 @@ const AVAILABLE_REQUESTS: &[&str] = &[
     "StartRecord",
     "StopRecord",
     "ToggleRecord",
+    "PauseRecord",
+    "ResumeRecord",
+    "ToggleRecordPause",
     "StartStream",
     "StopStream",
     "ToggleStream",

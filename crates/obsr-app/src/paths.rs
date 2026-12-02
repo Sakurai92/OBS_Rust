@@ -48,7 +48,13 @@ impl Paths {
         self.profile_dir.clone()
     }
 
+    /// The profile's display name (basic.ini [General] Name, as OBS shows it).
     pub fn profile_name(&self) -> String {
+        if let Ok(ini) = Ini::load(&self.profile_dir.join("basic.ini")) {
+            if let Some(n) = ini.get("General", "Name") {
+                return n.to_string();
+            }
+        }
         self.profile_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

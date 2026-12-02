@@ -12,14 +12,14 @@ use eframe::egui::{Align, Align2, CornerRadius, FontId, Layout, StrokeKind, Ui, 
 // Measured on OBS 33 (Yami, 100% scaling)
 pub(super) const DOCK_TITLE_H: f32 = 21.0;
 const TOOLBAR_H: f32 = 31.0;
-const ROW_H: f32 = 30.0;
+const ROW_H: f32 = 29.0;
 pub(super) const SPLIT: f32 = 4.0;
 
 /// OBS 33 default layout: scenes / sources share the left column (280 px,
 /// half each), mixer / transitions / controls at the bottom (593:185:210 px).
 pub(super) const DEFAULT_DOCK_WIDTHS: [f32; 5] = [0.5, 0.5, 593.0, 185.0, 210.0];
 pub(super) const DEFAULT_LEFT_WIDTH: f32 = 280.0;
-pub(super) const DEFAULT_DOCK_HEIGHT: f32 = 200.0;
+pub(super) const DEFAULT_DOCK_HEIGHT: f32 = 245.0;
 
 /// Paints an OBS dock (OBSDock + Yami): bold small title bar with the float
 /// button, base-coloured body, optional toolbar along the bottom.
@@ -1050,15 +1050,22 @@ impl App {
 
     // ------------------------------------------------------------ mixer
 
+    /// OBS 33 vertical audio mixer: one strip per source with category
+    /// header, name menu, dB label, vertical fader with ticks, stereo meter
+    /// with dB scale, mute and monitor buttons.
     pub(super) fn mixer_dock(&mut self, ui: &mut Ui, rect: Rect) {
-        let list: Vec<Source> = {
+        let list: Vec<(Source, bool)> = {
             let c = self.engine.shared.collection.lock();
-            let mut v: Vec<Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
+            let mut v: Vec<(Source, bool)> = c
+                .global_audio
+                .iter()
+                .map(|(_, s)| (s.clone(), true))
+                .collect();
             if let Some(sc) = c.scene(&c.current_scene) {
                 for it in &sc.items {
                     if let Some(s) = c.source(&it.source) {
-                        if s.has_audio() && !v.iter().any(|x| x.name == s.name) {
-                            v.push(s.clone());
+                        if s.has_audio() && !v.iter().any(|x| x.0.name == s.name) {
+                            v.push((s.clone(), false));
                         }
                     }
                 }
@@ -1067,7 +1074,7 @@ impl App {
         };
         let levels = self.engine.shared.levels.lock().clone();
         let fader = self.fader;
-        let mut changes: Vec<(String, Option<f32>, Option<bool>)> = Vec::new();
+        let mut changes: Vec<(String, Option<f32>, Option<bool>, Option<i64>)> = Vec::new();
         let mut menu: Vec<(String, u8)> = Vec::new();
         let mut tb_menu: Vec<(String, u8)> = Vec::new();
         let mut toolbar = |ui: &mut Ui| {
@@ -1085,145 +1092,34 @@ impl App {
             tr("Mixer"),
             BG_WINDOW,
             |ui| {
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::horizontal()
                     .id_salt("mixer")
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for s in &list {
-                            let peaks = levels.get(&s.name).cloned().unwrap_or_default();
-                            let w = ui.available_width();
-                            // ---- name + dB label
-                            let (r1, _) =
-                                ui.allocate_exact_size(EVec2::new(w, 22.0), Sense::hover());
-                            let name_r =
-                                Rect::from_min_max(r1.min, Pos2::new(r1.max.x - 64.0, r1.max.y));
-                            let nr = ui.interact(
-                                name_r,
-                                ui.scope_id().with(("mxname", &s.name)),
-                                Sense::click(),
-                            );
-                            if nr.hovered() {
-                                ui.painter().rect(
-                                    name_r,
-                                    RADIUS,
-                                    GREY3,
-                                    Stroke::new(1.0, GREY1),
-                                    StrokeKind::Inside,
+                        ui.spacing_mut().item_spacing = EVec2::ZERO;
+                        ui.horizontal_top(|ui| {
+                            for (s, global) in &list {
+                                let peaks = levels.get(&s.name).cloned().unwrap_or_default();
+                                let h = ui.available_height().max(200.0);
+                                let (r, _) =
+                                    ui.allocate_exact_size(EVec2::new(91.0, h), Sense::hover());
+                                self.mixer_strip(
+                                    ui,
+                                    r,
+                                    s,
+                                    *global,
+                                    &peaks,
+                                    fader,
+                                    &mut changes,
+                                    &mut menu,
                                 );
                             }
-                            row_text(
-                                ui,
-                                name_r,
-                                6.0,
-                                &s.name,
-                                if s.muted { TEXT_MUTED } else { TEXT },
-                            );
-                            let db = obsr_core::audio::mul_to_db(s.volume);
-                            ui.painter().text(
-                                Pos2::new(r1.max.x - 4.0, r1.center().y),
-                                Align2::RIGHT_CENTER,
-                                if db.is_finite() {
-                                    format!("{db:.1} dB")
-                                } else {
-                                    "-inf dB".into()
-                                },
-                                FontId::proportional(FONT_SMALL),
-                                TEXT_MUTED,
-                            );
-                            if nr.clicked() || nr.secondary_clicked() {
-                                menu.push((s.name.clone(), 0));
-                            }
-                            // ---- meter
-                            let ch = peaks.len().clamp(1, 8);
-                            let mh = ch as f32 * 4.0 - 1.0;
-                            let (mr, _) =
-                                ui.allocate_exact_size(EVec2::new(w, mh + 14.0), Sense::hover());
-                            let meter = Rect::from_min_size(
-                                mr.min + EVec2::new(8.0, 0.0),
-                                EVec2::new(mr.width() - 16.0, mh),
-                            );
-                            draw_meter(ui, meter, &peaks, ch, s.muted);
-                            // ---- slider + mute + menu
-                            let (r3, _) =
-                                ui.allocate_exact_size(EVec2::new(w, 26.0), Sense::hover());
-                            let btn = 24.0;
-                            let slider_r = Rect::from_min_max(
-                                Pos2::new(r3.min.x + 8.0, r3.min.y),
-                                Pos2::new(r3.max.x - 2.0 * btn - 8.0, r3.max.y),
-                            );
-                            let mut def = fader.db_to_def(db);
-                            if let Some(v) = volume_slider(
-                                ui,
-                                slider_r,
-                                &mut def,
-                                ui.scope_id().with(("vol", &s.name)),
-                            ) {
-                                changes.push((
-                                    s.name.clone(),
-                                    Some(obsr_core::audio::db_to_mul(fader.def_to_db(v))),
-                                    None,
-                                ));
-                            }
-                            let mute_r = Rect::from_min_size(
-                                Pos2::new(r3.max.x - 2.0 * btn - 2.0, r3.min.y + 1.0),
-                                EVec2::splat(btn),
-                            );
-                            let mresp = ui
-                                .interact(
-                                    mute_r,
-                                    ui.scope_id().with(("mute", &s.name)),
-                                    Sense::click(),
-                                )
-                                .on_hover_text(tr("Mute"));
-                            if mresp.hovered() {
-                                ui.painter().rect_filled(mute_r, RADIUS, GREY3);
-                            }
-                            let mic = if s.muted {
-                                icons::mute()
-                            } else {
-                                icons::unmute()
-                            };
-                            let tint = if s.muted {
-                                hex_color(0xE33B57)
-                            } else {
-                                Color32::WHITE
-                            };
-                            icons::img(mic, 16.0).tint(tint).paint_at(
-                                ui,
-                                Rect::from_center_size(mute_r.center(), EVec2::splat(16.0)),
-                            );
-                            if mresp.clicked() {
-                                changes.push((s.name.clone(), None, Some(!s.muted)));
-                            }
-                            let dots_r = mute_r.translate(EVec2::new(btn, 0.0));
-                            let dresp = ui.interact(
-                                dots_r,
-                                ui.scope_id().with(("dots", &s.name)),
-                                Sense::click(),
-                            );
-                            if dresp.hovered() {
-                                ui.painter().rect_filled(dots_r, RADIUS, GREY3);
-                            }
-                            icons::img(icons::dots_vert(), 16.0).paint_at(
-                                ui,
-                                Rect::from_center_size(dots_r.center(), EVec2::splat(16.0)),
-                            );
-                            if dresp.clicked() {
-                                menu.push((s.name.clone(), 0));
-                            }
-                            let (sep, _) =
-                                ui.allocate_exact_size(EVec2::new(w, 5.0), Sense::hover());
-                            ui.painter().line_segment(
-                                [sep.left_center(), sep.right_center()],
-                                Stroke::new(1.0, BORDER),
-                            );
-                        }
+                        });
                     });
             },
             if show_tb { Some(&mut toolbar) } else { None },
         );
-        for (name, vol, mute) in changes {
+        for (name, vol, mute, mon) in changes {
             self.with_coll(|c| {
                 if let Some(src) = source_any_mut(c, &name) {
                     if let Some(v) = vol {
@@ -1231,6 +1127,9 @@ impl App {
                     }
                     if let Some(m) = mute {
                         src.muted = m;
+                    }
+                    if let Some(m) = mon {
+                        src.monitoring_type = m;
                     }
                 }
             });
@@ -1261,9 +1160,9 @@ impl App {
                 };
                 if name.is_empty() {
                     ui.menu_button("フェーダー曲線", |ui| {
-                        ui.radio_value(&mut self.fader, FaderType::Cubic, "Cubic");
+                        ui.radio_value(&mut self.fader, FaderType::Cubic, "3次（既定）");
                         ui.radio_value(&mut self.fader, FaderType::Iec, "IEC 60268-18");
-                        ui.radio_value(&mut self.fader, FaderType::Log, "Logarithmic");
+                        ui.radio_value(&mut self.fader, FaderType::Log, "対数");
                     });
                     if ui.button(tr("Basic.AdvAudio")).clicked() {
                         self.adv_audio = true;
@@ -1289,6 +1188,282 @@ impl App {
                     ui.close();
                 }
             });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mixer_strip(
+        &self,
+        ui: &mut Ui,
+        r: Rect,
+        s: &Source,
+        global: bool,
+        peaks: &[f32],
+        fader: FaderType,
+        changes: &mut Vec<(String, Option<f32>, Option<bool>, Option<i64>)>,
+        menu: &mut Vec<(String, u8)>,
+    ) {
+        let p = ui.painter().clone();
+        let x0 = r.min.x;
+        let y0 = r.min.y;
+        let strip = Rect::from_min_max(r.min, Pos2::new(r.max.x - 1.0, r.max.y));
+        p.rect_filled(strip, 0.0, BG_BASE);
+        p.line_segment(
+            [
+                Pos2::new(r.max.x - 0.5, r.min.y),
+                Pos2::new(r.max.x - 0.5, r.max.y),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+        // category header
+        let head = Rect::from_min_size(Pos2::new(x0 + 1.0, y0 + 1.0), EVec2::new(88.0, 13.0));
+        p.rect_filled(head, 0.0, hex_color(0x1A3278));
+        p.text(
+            head.center(),
+            Align2::CENTER_CENTER,
+            tr(if global {
+                "Basic.AudioMixer.Category.Global"
+            } else {
+                "Basic.AudioMixer.Category.Active"
+            }),
+            FontId::new(9.0, theme::bold()),
+            TEXT,
+        );
+        // name + dropdown (VolumeName)
+        let name_r = Rect::from_min_size(Pos2::new(x0 + 1.0, y0 + 15.0), EVec2::new(88.0, 20.0));
+        let nr = ui.interact(
+            name_r,
+            ui.scope_id().with(("mxname", &s.name)),
+            Sense::click(),
+        );
+        if nr.hovered() {
+            p.rect(
+                name_r,
+                RADIUS,
+                GREY3,
+                Stroke::new(1.0, GREY1),
+                StrokeKind::Inside,
+            );
+        }
+        p.with_clip_rect(Rect::from_min_max(
+            name_r.min,
+            Pos2::new(name_r.max.x - 16.0, name_r.max.y),
+        ))
+        .text(
+            Pos2::new(name_r.min.x + 4.0, name_r.center().y),
+            Align2::LEFT_CENTER,
+            &s.name,
+            FontId::proportional(FONT_SMALL),
+            if s.muted { TEXT_MUTED } else { TEXT },
+        );
+        let a = Pos2::new(name_r.max.x - 9.0, name_r.center().y);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                a + EVec2::new(-4.0, -2.0),
+                a + EVec2::new(4.0, -2.0),
+                a + EVec2::new(0.0, 2.5),
+            ],
+            TEXT,
+            Stroke::NONE,
+        ));
+        if nr.clicked() || nr.secondary_clicked() {
+            menu.push((s.name.clone(), 0));
+        }
+        // dB label
+        let db = obsr_core::audio::mul_to_db(s.volume);
+        p.text(
+            Pos2::new(x0 + 8.0, y0 + 45.0),
+            Align2::LEFT_CENTER,
+            if db.is_finite() {
+                format!("{db:.1} dB")
+            } else {
+                "-inf dB".into()
+            },
+            FontId::proportional(10.0),
+            TEXT_MUTED,
+        );
+        // fader + ticks
+        let top = y0 + 58.0;
+        let bottom = (r.max.y - 34.0).max(top + 60.0);
+        let cx = x0 + 24.5;
+        for k in 0..=10 {
+            let db = -6.0 * k as f32;
+            let y = bottom - fader.db_to_def(db) * (bottom - top);
+            p.line_segment(
+                [Pos2::new(cx - 6.0, y), Pos2::new(cx + 6.0, y)],
+                Stroke::new(1.0, GREY1),
+            );
+        }
+        let groove = Rect::from_min_max(Pos2::new(cx - 2.0, top), Pos2::new(cx + 2.0, bottom));
+        let mut def = fader.db_to_def(db).clamp(0.0, 1.0);
+        let sr = Rect::from_min_max(
+            Pos2::new(cx - 10.0, top - 10.0),
+            Pos2::new(cx + 10.0, bottom + 10.0),
+        );
+        let sresp = ui.interact(
+            sr,
+            ui.scope_id().with(("vol", &s.name)),
+            Sense::click_and_drag(),
+        );
+        let mut changed = None;
+        if sresp.dragged() || sresp.clicked() {
+            if let Some(pp) = sresp.interact_pointer_pos() {
+                def = ((bottom - pp.y) / (bottom - top)).clamp(0.0, 1.0);
+                changed = Some(def);
+            }
+        }
+        if sresp.hovered() {
+            let sc = ui.input(|i| i.smooth_scroll_delta.y);
+            if sc != 0.0 {
+                def = (def + sc.signum() * 0.02).clamp(0.0, 1.0);
+                changed = Some(def);
+            }
+        }
+        if let Some(v) = changed {
+            changes.push((
+                s.name.clone(),
+                Some(obsr_core::audio::db_to_mul(fader.def_to_db(v))),
+                None,
+                None,
+            ));
+        }
+        let hy = bottom - def * (bottom - top);
+        p.rect_filled(
+            Rect::from_min_max(groove.min, Pos2::new(groove.max.x, hy)),
+            2.0,
+            BG_WINDOW,
+        );
+        p.rect_filled(
+            Rect::from_min_max(Pos2::new(groove.min.x, hy), groove.max),
+            2.0,
+            BLUE2,
+        );
+        let hc = if sresp.is_pointer_button_down_on() {
+            WHITE3
+        } else if sresp.hovered() {
+            WHITE4
+        } else {
+            WHITE1
+        };
+        p.rect_filled(
+            Rect::from_center_size(Pos2::new(cx, hy), EVec2::new(10.0, 20.0)),
+            RADIUS,
+            hc,
+        );
+        // meter (linear dB, 0 at the top) + scale
+        let mtop = top;
+        let mbot = bottom - 4.0;
+        let ch = peaks.len().clamp(1, 2);
+        let y_of = |db: f32| mbot - (mbot - mtop) * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let (bg_n, bg_w, bg_e, fg_n, fg_w, fg_e) = if s.muted {
+            (
+                hex_color(0x646464),
+                hex_color(0x828282),
+                hex_color(0x414141),
+                WHITE3,
+                WHITE3,
+                WHITE4,
+            )
+        } else {
+            (GREEN5, YELLOW5, RED5, GREEN2, YELLOW2, RED2)
+        };
+        for c in 0..ch {
+            let bx = x0 + 37.0 + c as f32 * 7.0;
+            let seg = |a: f32, b: f32, col: Color32| {
+                p.rect_filled(
+                    Rect::from_min_max(Pos2::new(bx, y_of(b)), Pos2::new(bx + 6.0, y_of(a))),
+                    0.0,
+                    col,
+                );
+            };
+            seg(-60.0, -20.0, bg_n);
+            seg(-20.0, -9.0, bg_w);
+            seg(-9.0, 0.0, bg_e);
+            let pk = peaks.get(c).copied().unwrap_or(f32::NEG_INFINITY);
+            if pk > -60.0 {
+                seg(-60.0, pk.min(-20.0), fg_n);
+                if pk > -20.0 {
+                    seg(-20.0, pk.min(-9.0), fg_w);
+                }
+                if pk > -9.0 {
+                    seg(-9.0, pk.min(0.0), fg_e);
+                }
+            }
+        }
+        let lx = x0 + 37.0 + ch as f32 * 7.0;
+        for k in 0..=10 {
+            let db = -6 * k;
+            let y = y_of(db as f32);
+            p.line_segment(
+                [Pos2::new(lx, y), Pos2::new(lx + 3.0, y)],
+                Stroke::new(1.0, WHITE5),
+            );
+            p.text(
+                Pos2::new(lx + 5.0, y),
+                Align2::LEFT_CENTER,
+                db.to_string(),
+                FontId::new(8.0, theme::bold()),
+                WHITE5,
+            );
+        }
+        // mute / monitor buttons
+        let by = r.max.y - 16.0;
+        let mute_r = Rect::from_center_size(Pos2::new(x0 + 34.0, by), EVec2::splat(22.0));
+        let mon_r = Rect::from_center_size(Pos2::new(x0 + 57.0, by), EVec2::splat(22.0));
+        let mresp = ui
+            .interact(
+                mute_r,
+                ui.scope_id().with(("mute", &s.name)),
+                Sense::click(),
+            )
+            .on_hover_text(tr("Mute"));
+        if mresp.hovered() {
+            p.rect_filled(mute_r, RADIUS, GREY3);
+        }
+        icons::img(
+            if s.muted {
+                icons::mute()
+            } else {
+                icons::unmute()
+            },
+            16.0,
+        )
+        .tint(if s.muted { RED2 } else { Color32::WHITE })
+        .paint_at(
+            ui,
+            Rect::from_center_size(mute_r.center(), EVec2::splat(16.0)),
+        );
+        if mresp.clicked() {
+            changes.push((s.name.clone(), None, Some(!s.muted), None));
+        }
+        let monitoring = s.monitoring_type != 0;
+        let oresp = ui
+            .interact(mon_r, ui.scope_id().with(("mon", &s.name)), Sense::click())
+            .on_hover_text(tr("Basic.AdvAudio.Monitoring"));
+        if monitoring {
+            p.rect_filled(mon_r, RADIUS, hex_color(0x1E8528));
+        } else if oresp.hovered() {
+            p.rect_filled(mon_r, RADIUS, GREY3);
+        }
+        icons::img(
+            if monitoring {
+                icons::headphones()
+            } else {
+                icons::headphones_off()
+            },
+            16.0,
+        )
+        .paint_at(
+            ui,
+            Rect::from_center_size(mon_r.center(), EVec2::splat(16.0)),
+        );
+        if oresp.clicked() {
+            changes.push((
+                s.name.clone(),
+                None,
+                None,
+                Some(if monitoring { 0 } else { 2 }),
+            ));
+        }
     }
 
     // ------------------------------------------------------------ transitions
@@ -1489,12 +1664,17 @@ impl App {
                     ) {
                         act.push(1);
                     }
+                    let paused = self.engine.recording_paused();
                     if recording
                         && icon_square_button(
                             ui,
                             icons::media_pause(),
-                            tr("Basic.Main.PauseRecording"),
-                            false,
+                            tr(if paused {
+                                "Basic.Main.UnpauseRecording"
+                            } else {
+                                "Basic.Main.PauseRecording"
+                            }),
+                            paused,
                         )
                     {
                         act.push(9);
@@ -1586,7 +1766,10 @@ impl App {
                 }
                 6 => self.open_settings(),
                 7 => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                9 => self.msg("録画の一時停止は移植中です"),
+                9 => {
+                    let p = self.engine.recording_paused();
+                    self.engine.set_recording_paused(!p);
+                }
                 _ => {}
             }
         }
@@ -1967,10 +2150,16 @@ impl App {
                     ui.label(format!("CPU: {:.1}%", cpu));
                 });
                 seg(ui, &mut |ui| {
-                    ui.label(fmt_time(st.recording_since));
+                    let shown = match (st.recording_since, st.recording_paused_at) {
+                        (Some(s), Some(at)) => Some(s + now_ns().saturating_sub(at)),
+                        (s, _) => s,
+                    };
+                    ui.label(fmt_time(shown));
                     let rec = st.recording_since.is_some();
                     ui.add(icons::img(
-                        if rec {
+                        if st.recording_paused_at.is_some() {
+                            icons::rec_pause()
+                        } else if rec {
                             icons::rec_active()
                         } else {
                             icons::rec_inactive()
@@ -2089,122 +2278,6 @@ fn icon_square_button(
         Rect::from_center_size(rect.center(), EVec2::splat(16.0)),
     );
     resp.clicked()
-}
-
-/// Horizontal volume slider as in the OBS mixer: thin groove in the window
-/// colour, blue fill up to the handle, white 20x10 handle.
-fn volume_slider(ui: &mut Ui, rect: Rect, def: &mut f32, id: egui::Id) -> Option<f32> {
-    let resp = ui.interact(rect, id, Sense::click_and_drag());
-    let groove = Rect::from_center_size(rect.center(), EVec2::new(rect.width() - 20.0, 4.0));
-    let mut changed = None;
-    if resp.dragged() || resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let v = ((p.x - groove.min.x) / groove.width()).clamp(0.0, 1.0);
-            *def = v;
-            changed = Some(v);
-        }
-    }
-    if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            let v = (*def + scroll.signum() * 0.02).clamp(0.0, 1.0);
-            *def = v;
-            changed = Some(v);
-        }
-    }
-    let p = ui.painter();
-    p.rect_filled(groove, 2.0, BG_WINDOW);
-    let x = groove.min.x + groove.width() * def.clamp(0.0, 1.0);
-    p.rect_filled(
-        Rect::from_min_max(groove.min, Pos2::new(x, groove.max.y)),
-        2.0,
-        BLUE2,
-    );
-    let handle = Rect::from_center_size(Pos2::new(x, groove.center().y), EVec2::new(20.0, 10.0));
-    let hc = if resp.is_pointer_button_down_on() {
-        WHITE3
-    } else if resp.hovered() {
-        WHITE4
-    } else {
-        WHITE1
-    };
-    p.rect_filled(handle, RADIUS, hc);
-    changed
-}
-
-/// OBS VolumeMeter (horizontal): background nominal/warning/error bands,
-/// foreground up to the current peak, ticks every 5 dB with labels.
-fn draw_meter(ui: &Ui, rect: Rect, peaks: &[f32], channels: usize, muted: bool) {
-    const MIN_DB: f32 = -60.0;
-    const WARN_DB: f32 = -20.0;
-    const ERR_DB: f32 = -9.0;
-    let p = ui.painter();
-    let x_of = |db: f32| rect.min.x + rect.width() * ((db - MIN_DB) / -MIN_DB).clamp(0.0, 1.0);
-    let (bg_n, bg_w, bg_e, fg_n, fg_w, fg_e) = if muted {
-        (
-            hex_color(0x646464),
-            hex_color(0x828282),
-            hex_color(0x414141),
-            WHITE3,
-            WHITE3,
-            WHITE4,
-        )
-    } else {
-        (GREEN5, YELLOW5, RED5, GREEN2, YELLOW2, RED2)
-    };
-    for c in 0..channels {
-        let y0 = rect.min.y + c as f32 * 4.0;
-        let bar = Rect::from_min_max(Pos2::new(rect.min.x, y0), Pos2::new(rect.max.x, y0 + 3.0));
-        let seg = |a: f32, b: f32, col: Color32| {
-            p.rect_filled(
-                Rect::from_min_max(Pos2::new(x_of(a), bar.min.y), Pos2::new(x_of(b), bar.max.y)),
-                0.0,
-                col,
-            );
-        };
-        seg(MIN_DB, WARN_DB, bg_n);
-        seg(WARN_DB, ERR_DB, bg_w);
-        seg(ERR_DB, 0.0, bg_e);
-        let peak = peaks.get(c).copied().unwrap_or(f32::NEG_INFINITY);
-        if peak > MIN_DB {
-            seg(MIN_DB, peak.min(WARN_DB), fg_n);
-            if peak > WARN_DB {
-                seg(WARN_DB, peak.min(ERR_DB), fg_w);
-            }
-            if peak > ERR_DB {
-                seg(ERR_DB, peak.min(0.0), fg_e);
-            }
-        }
-    }
-    // ticks + labels under the bars
-    let ty = rect.max.y + 1.0;
-    let mut db = 0.0;
-    while db >= MIN_DB {
-        let x = x_of(db);
-        p.line_segment(
-            [Pos2::new(x, ty), Pos2::new(x, ty + 2.0)],
-            Stroke::new(1.0, WHITE5),
-        );
-        p.text(
-            Pos2::new(x, ty + 2.0),
-            Align2::CENTER_TOP,
-            format!("{}", db as i32),
-            FontId::new(8.0, theme::bold()),
-            GREY1,
-        );
-        db -= 5.0;
-    }
-    let mut db = -1.0;
-    while db > MIN_DB {
-        if (db as i32) % 5 != 0 {
-            let x = x_of(db);
-            p.line_segment(
-                [Pos2::new(x, ty), Pos2::new(x, ty + 1.0)],
-                Stroke::new(1.0, GREY1),
-            );
-        }
-        db -= 1.0;
-    }
 }
 
 fn open_url(url: &str) -> std::io::Result<std::process::Child> {

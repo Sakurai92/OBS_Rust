@@ -63,10 +63,19 @@ impl App {
         };
         let mut result = 0u8; // 1 = OK, 2 = cancel, 3 = apply
         let out_devices = self.out_devices.clone();
+        if self.opened_dialogs.insert("settings".into()) {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("obs-settings"),
+                egui::ViewportCommand::Focus,
+            );
+        }
         let closed = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("obs-settings"),
             egui::ViewportBuilder::default()
-                .with_title(tr("Basic.Settings"))
+                .with_title(tr("Settings"))
+                .with_minimize_button(false)
+                .with_taskbar(false)
+                .with_active(true)
                 .with_inner_size([900.0, 640.0])
                 .with_min_inner_size([700.0, 480.0]),
             |ui, _| {
@@ -148,6 +157,7 @@ impl App {
             self.apply_settings(&d);
         }
         if result == 1 || result == 2 || closed {
+            self.opened_dialogs.remove("settings");
             return;
         }
         self.settings = Some(d);

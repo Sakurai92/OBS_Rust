@@ -544,6 +544,40 @@ fn d2d_color(c: [f32; 4]) -> D2D1_COLOR_F {
     }
 }
 
+/// unitsPerEm / (ascent + descent) of a system font: converts a GDI cell
+/// height (what OBS' text source size means) to a DirectWrite em size.
+unsafe fn gdi_cell_to_em(dw: &IDWriteFactory, face: &str, bold: bool, italic: bool) -> Option<f32> {
+    let mut coll = None;
+    dw.GetSystemFontCollection(&mut coll, false).ok()?;
+    let coll = coll?;
+    let (mut idx, mut exists) = (0u32, windows::Win32::Foundation::BOOL(0));
+    coll.FindFamilyName(&HSTRING::from(face), &mut idx, &mut exists)
+        .ok()?;
+    if !exists.as_bool() {
+        return None;
+    }
+    let fam = coll.GetFontFamily(idx).ok()?;
+    let font = fam
+        .GetFirstMatchingFont(
+            if bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            DWRITE_FONT_STRETCH_NORMAL,
+            if italic {
+                DWRITE_FONT_STYLE_ITALIC
+            } else {
+                DWRITE_FONT_STYLE_NORMAL
+            },
+        )
+        .ok()?;
+    let mut m = DWRITE_FONT_METRICS::default();
+    font.GetMetrics(&mut m);
+    let cell = m.ascent as f32 + m.descent as f32;
+    (cell > 0.0).then(|| m.designUnitsPerEm as f32 / cell)
+}
+
 /// Lay out and draw the text into a new premultiplied BGRA texture.
 pub fn render_text(dev: &Device, ts: &TextSettings) -> Result<Option<(ID3D11Texture2D, u32, u32)>> {
     let text = if ts.text.is_empty() {
@@ -553,6 +587,9 @@ pub fn render_text(dev: &Device, ts: &TextSettings) -> Result<Option<(ID3D11Text
     };
     let wide: Vec<u16> = text.encode_utf16().collect();
     let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+    // OBS builds a GDI LOGFONT with lfHeight = size (cell height), so the em
+    // size is smaller than `size` by unitsPerEm / (ascent + descent).
+    let em_scale = unsafe { gdi_cell_to_em(&dw, &ts.face, ts.bold, ts.italic) }.unwrap_or(1.0);
     let format = unsafe {
         dw.CreateTextFormat(
             &HSTRING::from(ts.face.as_str()),
@@ -568,7 +605,7 @@ pub fn render_text(dev: &Device, ts: &TextSettings) -> Result<Option<(ID3D11Text
                 DWRITE_FONT_STYLE_NORMAL
             },
             DWRITE_FONT_STRETCH_NORMAL,
-            ts.size.max(1.0),
+            (ts.size * em_scale).max(1.0),
             &HSTRING::from("ja-jp"),
         )?
     };

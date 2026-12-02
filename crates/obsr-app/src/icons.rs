@@ -27,6 +27,8 @@ icons! {
     locked => "locked.svg",
     unlocked => "color/unlocked.svg",
     mute => "mute.svg",
+    headphones => "headphones.svg",
+    headphones_off => "headphones-off.svg",
     unmute => "settings/audio.svg",
     close => "close.svg",
     popout => "popout.svg",
