@@ -1241,17 +1241,36 @@ fn audio_thread(shared: &Arc<Shared>) {
             for s in &wanted {
                 let device = s.setting_str("device_id").unwrap_or("default").to_string();
                 let loopback = s.id != "wasapi_input_capture";
-                let key = format!("{}|{}", s.id, device);
+                // application audio: the process owning the selected window
+                let target = if s.id == "wasapi_process_output_capture" {
+                    let w = s.setting_str("window").unwrap_or("");
+                    capture::find_window(w).map(|w| {
+                        let mut pid = 0u32;
+                        unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                                windows::Win32::Foundation::HWND(w.hwnd as _),
+                                Some(&mut pid),
+                            )
+                        };
+                        crate::wasapi::CaptureSource::Process(pid)
+                    })
+                } else {
+                    Some(crate::wasapi::CaptureSource::Device(
+                        device.clone(),
+                        loopback,
+                    ))
+                };
+                let key = format!("{}|{:?}", s.id, target);
                 if s.id.starts_with("wasapi_")
+                    && target.is_some()
                     && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
                 {
                     let sh = shared.clone();
                     let name = s.name.clone();
                     let mut resampler: Option<Resampler> = None;
                     let mut buf = Vec::new();
-                    let cap = WasapiCapture::start(
-                        device,
-                        loopback,
+                    let cap = WasapiCapture::start_source(
+                        target.clone().unwrap(),
                         Box::new(move |ts, dev_rate, planes| {
                             let r = resampler.get_or_insert_with(|| {
                                 Resampler::new(dev_rate, rate, planes.len())

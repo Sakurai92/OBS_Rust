@@ -68,9 +68,27 @@ pub struct WasapiCapture {
     thread: Option<JoinHandle<()>>,
 }
 
+/// What to capture.
+#[derive(Clone, Debug)]
+pub enum CaptureSource {
+    /// "default" or an endpoint id; loopback = output device.
+    Device(String, bool),
+    /// Application audio (process loopback, Windows 10 2004+), OBS'
+    /// wasapi_process_output_capture. The process tree of `pid`.
+    Process(u32),
+}
+
 impl WasapiCapture {
     /// `device_id` is "default" or an endpoint id (OBS' `device_id` setting).
-    pub fn start(device_id: String, loopback: bool, mut sink: AudioSink) -> Self {
+    pub fn start(device_id: String, loopback: bool, sink: AudioSink) -> Self {
+        Self::start_source(CaptureSource::Device(device_id, loopback), sink)
+    }
+
+    pub fn start_source(src: CaptureSource, mut sink: AudioSink) -> Self {
+        let (device_id, loopback) = match &src {
+            CaptureSource::Device(d, l) => (d.clone(), *l),
+            CaptureSource::Process(pid) => (format!("process {pid}"), true),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -81,7 +99,11 @@ impl WasapiCapture {
             .spawn(move || {
                 // Reconnect loop (like win-wasapi's reconnect thread).
                 while !s2.load(Ordering::Relaxed) {
-                    if let Err(e) = run(&device_id, loopback, &s2, &mut sink) {
+                    let r = match &src {
+                        CaptureSource::Device(..) => run(&device_id, loopback, &s2, &mut sink),
+                        CaptureSource::Process(pid) => run_process(*pid, &s2, &mut sink),
+                    };
+                    if let Err(e) = r {
                         log::warn!("wasapi {device_id}: {e}");
                     }
                     for _ in 0..30 {
@@ -107,6 +129,85 @@ impl Drop for WasapiCapture {
             let _ = t.join();
         }
     }
+}
+
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler)]
+struct ActivateHandler {
+    event: windows::Win32::Foundation::HANDLE,
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivateHandler_Impl {
+    fn ActivateCompleted(&self, _op: Option<&IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        unsafe { windows::Win32::System::Threading::SetEvent(self.event)? };
+        Ok(())
+    }
+}
+
+/// Process loopback client (win-wasapi's process capture path).
+fn process_client(pid: u32) -> Result<IAudioClient> {
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        ..Default::default()
+    };
+    params.Anonymous.ProcessLoopbackParams = AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+        TargetProcessId: pid,
+        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    };
+    // a raw VT_BLOB PROPVARIANT: the windows_core wrapper would free the blob
+    let mut raw: windows_core::imp::PROPVARIANT = unsafe { std::mem::zeroed() };
+    raw.Anonymous.Anonymous.vt = 65; // VT_BLOB
+    raw.Anonymous.Anonymous.Anonymous.blob = windows_core::imp::BLOB {
+        cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+        pBlobData: &mut params as *mut _ as *mut u8,
+    };
+    let event = unsafe { CreateEventW(None, false, false, None)? };
+    let handler: IActivateAudioInterfaceCompletionHandler = ActivateHandler { event }.into();
+    let op = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&raw as *const _ as *const windows_core::PROPVARIANT),
+            &handler,
+        )?
+    };
+    unsafe {
+        WaitForSingleObject(event, 5000);
+        let _ = CloseHandle(event);
+    }
+    let mut hr = windows::core::HRESULT(0);
+    let mut unk = None;
+    unsafe { op.GetActivateResult(&mut hr, &mut unk)? };
+    hr.ok()?;
+    unk.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?
+        .cast()
+}
+
+fn run_process(pid: u32, stop: &AtomicBool, sink: &mut AudioSink) -> Result<()> {
+    let client = process_client(pid)?;
+    // process loopback has no mix format: ask for float stereo 48 kHz
+    let fmt = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+        nChannels: 2,
+        nSamplesPerSec: 48_000,
+        nAvgBytesPerSec: 48_000 * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            200_000,
+            0,
+            &fmt,
+            None,
+        )?;
+    }
+    log::info!("wasapi: application audio, process {pid}");
+    capture_loop(client, 2, 48_000, 32, true, true, stop, sink)
 }
 
 fn run(device_id: &str, loopback: bool, stop: &AtomicBool, sink: &mut AudioSink) -> Result<()> {
@@ -144,13 +245,27 @@ fn run(device_id: &str, loopback: bool, stop: &AtomicBool, sink: &mut AudioSink)
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, fmt, None)?;
         CoTaskMemFree(Some(fmt as _));
     }
+    log::info!(
+        "wasapi: {device_id} {channels}ch {rate}Hz {bits}bit float={is_float} loopback={loopback}"
+    );
+    capture_loop(client, channels, rate, bits, is_float, loopback, stop, sink)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_loop(
+    client: IAudioClient,
+    channels: usize,
+    rate: u32,
+    bits: u16,
+    is_float: bool,
+    loopback: bool,
+    stop: &AtomicBool,
+    sink: &mut AudioSink,
+) -> Result<()> {
     let event = unsafe { CreateEventW(None, false, false, None)? };
     unsafe { client.SetEventHandle(event)? };
     let cap: IAudioCaptureClient = unsafe { client.GetService()? };
     unsafe { client.Start()? };
-    log::info!(
-        "wasapi: {device_id} {channels}ch {rate}Hz {bits}bit float={is_float} loopback={loopback}"
-    );
 
     let mut planes: Vec<Vec<f32>> = vec![Vec::new(); channels];
     let result = (|| -> Result<()> {

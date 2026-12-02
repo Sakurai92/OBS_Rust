@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod docks;
 mod projector;
 mod settings;
+mod transform;
 
 /// Log to %APPDATA%\obs-rust\logs\obs-rust.log (previous run kept as .prev.log)
 /// and show a dialog on crash, so problems on real machines can be diagnosed.
@@ -95,6 +96,10 @@ pub fn run() -> eframe::Result {
 /// Source types offered in the "+" menu (OBS id, label as in OBS' ja-JP locale).
 /// Same order as OBS' menu on a Japanese system.
 const ADDABLE: &[(&str, &str)] = &[
+    (
+        "wasapi_process_output_capture",
+        "アプリケーション音声キャプチャ (ベータ)",
+    ),
     ("window_capture", "ウィンドウキャプチャ"),
     ("game_capture", "ゲームキャプチャ"),
     ("scene", "シーン"),
@@ -193,6 +198,7 @@ struct App {
     thumbs: std::collections::HashMap<String, (TextureHandle, u64)>,
     opened_dialogs: std::collections::HashSet<String>,
     profile_name: String,
+    transform_dialog: bool,
     /// Source as it was when its properties opened (キャンセル restores it).
     props_orig: Option<Source>,
 }
@@ -278,6 +284,7 @@ impl App {
             thumbs: Default::default(),
             opened_dialogs: Default::default(),
             profile_name: String::new(),
+            transform_dialog: false,
             props_orig: None,
         };
         app.profile_name = app.paths.profile_name();
@@ -966,6 +973,14 @@ impl App {
                 ui.close();
             }
         };
+        if ui
+            .button(tr("Basic.MainMenu.Edit.Transform.EditTransform"))
+            .clicked()
+        {
+            self.selected_item = Some(id);
+            self.transform_dialog = true;
+            ui.close();
+        }
         item(
             self,
             ui,
@@ -1337,6 +1352,40 @@ impl App {
                         );
                     }
                     "ffmpeg_source" => media_props(ui, &mut s),
+                    "wasapi_process_output_capture" => {
+                        let cur = s
+                            .get("window")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let cur_label = cur
+                            .split(':')
+                            .next()
+                            .map(|t| t.replace("#3A", ":"))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "（未選択）".into());
+                        egui::ComboBox::from_label("ウィンドウ")
+                            .selected_text(cur_label)
+                            .width(360.0)
+                            .show_ui(ui, |ui| {
+                                for w in &self.windows {
+                                    let id = w.obs_id();
+                                    if ui
+                                        .selectable_label(
+                                            id == cur,
+                                            format!("[{}]: {}", w.exe, w.title),
+                                        )
+                                        .clicked()
+                                    {
+                                        s.insert("window".into(), id.into());
+                                    }
+                                }
+                            });
+                        if ui.button("ウィンドウ一覧を更新").clicked() {
+                            self.windows = capture::windows();
+                        }
+                        ui.label(egui::RichText::new("選んだウィンドウのアプリ（子プロセスを含む）の音声だけを取り込みます。Windows 10 2004 以降が必要です。").color(crate::theme::TEXT_MUTED));
+                    }
                     "slideshow" | "slideshow_v2" => slideshow_props(ui, &mut s),
                     id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
                         text_props(ui, &mut s);
@@ -2202,6 +2251,7 @@ impl eframe::App for App {
             });
         self.dialogs(&ctx);
         self.projectors(&ctx);
+        self.transform_window(&ctx);
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) {
             self.save_now();
         }
