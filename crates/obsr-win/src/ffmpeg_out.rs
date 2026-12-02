@@ -856,8 +856,73 @@ pub fn save_replay(
     Ok(())
 }
 
-/// Find ffmpeg: next to the executable, then PATH.
+/// The ffmpeg.exe built into obs-rust.exe, extracted once to
+/// %LOCALAPPDATA%\OBS_Rust\ffmpeg-<hash>.exe (reused by later runs).
+#[cfg(embedded_ffmpeg)]
+fn embedded_ffmpeg() -> Option<PathBuf> {
+    static P: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        static DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ffmpeg.exe.zst"));
+        let len: u64 = env!("OBSR_FFMPEG_LEN").parse().unwrap_or(0);
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("OBS_Rust");
+        let path = base.join(concat!("ffmpeg-", env!("OBSR_FFMPEG_HASH"), ".exe"));
+        if std::fs::metadata(&path).map(|m| m.len() == len).unwrap_or(false) {
+            return Some(path);
+        }
+        let _ = std::fs::create_dir_all(&base);
+        // remove copies from older builds
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with("ffmpeg-") && n.ends_with(".exe") && e.path() != path {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let r = (|| -> std::io::Result<()> {
+            let mut src = DATA;
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut src)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            std::io::copy(&mut dec, &mut f)?;
+            use std::io::Write;
+            f.flush()?;
+            drop(f);
+            std::fs::rename(&tmp, &path).or_else(|e| {
+                // another instance won the race
+                if path.exists() {
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
+        })();
+        match r {
+            Ok(()) => {
+                log::info!("ffmpeg: extracted built-in copy to {}", path.display());
+                Some(path)
+            }
+            Err(e) => {
+                log::warn!("ffmpeg: cannot extract the built-in copy: {e}");
+                let _ = std::fs::remove_file(&tmp);
+                None
+            }
+        }
+    })
+    .clone()
+}
+
+/// Find ffmpeg: built into the program, next to the executable, then PATH.
 pub fn find_ffmpeg() -> PathBuf {
+    #[cfg(embedded_ffmpeg)]
+    if let Some(p) = embedded_ffmpeg() {
+        return p;
+    }
     let exe = if cfg!(windows) {
         "ffmpeg.exe"
     } else {

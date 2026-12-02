@@ -24,7 +24,7 @@ OBS Studio（libobs とフロントエンド）のソースを参照しながら
 ## 使い方
 
 1. GitHub の Actions タブで、最新の `windows` ワークフローを開き、成果物 `obs-rust-windows` をダウンロードします
-2. 展開した中にある `obs-rust.exe` を実行します（同じフォルダの `ffmpeg.exe` を録画・配信に使います）
+2. 展開した中にある `obs-rust.exe` を実行します（録画・配信に使う ffmpeg は `obs-rust.exe` に組み込まれていて、初回に `%LOCALAPPDATA%\OBS_Rust\` へ展開されます）
 
 設定ファイルの保存場所は `%APPDATA%\obs-rust\` です。OBS 本体の設定は書き換えません。
 
@@ -34,7 +34,7 @@ OBS Studio（libobs とフロントエンド）のソースを参照しながら
 cargo build --release
 ```
 
-録画・配信には `ffmpeg.exe` が必要です。`obs-rust.exe` と同じフォルダに置くか、PATH を通してください。
+環境変数 `OBSR_EMBED_FFMPEG` に ffmpeg.exe のパスを指定してビルドすると、ffmpeg が `obs-rust.exe` に組み込まれます（zstd 圧縮）。指定しない場合は、`obs-rust.exe` と同じフォルダの `ffmpeg.exe` か PATH 上の ffmpeg を使います。
 
 ## 構成
 

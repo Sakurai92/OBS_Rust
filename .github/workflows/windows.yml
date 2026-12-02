@@ -19,7 +19,12 @@ jobs:
           OBSR_REQUIRE_D3D: "1"
         run: cargo test --workspace --release
       - name: Build
-        run: cargo build --workspace --release
+        shell: pwsh
+        run: |
+          # embed the real ffmpeg.exe (not the chocolatey shim; gyan.dev builds include NVENC/QSV/AMF)
+          $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $env:OBSR_EMBED_FFMPEG = $ff.FullName
+          cargo build --workspace --release
       - name: Package
         shell: pwsh
         run: |
@@ -27,9 +32,6 @@ jobs:
           Copy-Item target/release/obs-rust.exe dist
           Copy-Item LICENSE dist
           Copy-Item -Recurse data dist/data
-          # bundle the real ffmpeg.exe (not the chocolatey shim); gyan.dev builds include NVENC/QSV/AMF
-          $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          Copy-Item $ff.FullName dist
       - uses: actions/upload-artifact@v4
         with:
           name: obs-rust-windows
