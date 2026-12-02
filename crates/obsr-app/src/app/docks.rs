@@ -310,6 +310,13 @@ impl App {
                 }
                 ui.separator();
                 ui.menu_button(tr("Basic.MainMenu.Help.Logs"), |ui| {
+                    if ui
+                        .button(tr("Basic.MainMenu.Help.Logs.ViewCurrentLog"))
+                        .clicked()
+                    {
+                        self.log_viewer = Some((String::new(), None));
+                        ui.close();
+                    }
                     if ui.button(tr("Basic.MainMenu.Help.Logs.ShowLogs")).clicked() {
                         let _ = std::process::Command::new("explorer")
                             .arg(super::log_dir())

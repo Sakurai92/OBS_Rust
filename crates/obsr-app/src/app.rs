@@ -394,6 +394,8 @@ struct App {
     wizard: wizard::Wizard,
     undo: undo::Undo,
     remux: remux::Remux,
+    /// ヘルプ → ログ → 現在のログを表示 (text, last read)
+    log_viewer: Option<(String, Option<Instant>)>,
     update_result: Arc<std::sync::Mutex<Option<String>>>,
     profile_name: String,
     transform_dialog: bool,
@@ -498,6 +500,7 @@ impl App {
             wizard: Default::default(),
             undo: Default::default(),
             remux: Default::default(),
+            log_viewer: None,
             update_result: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
@@ -896,6 +899,54 @@ impl App {
         } else {
             let t = self.preview.clone();
             self.canvas_view(ui, t.as_ref(), true);
+        }
+    }
+
+    /// OBSLogViewer: the current log, refreshed every second.
+    fn log_viewer_dialog(&mut self, ctx: &egui::Context) {
+        let Some((text, last)) = &mut self.log_viewer else {
+            return;
+        };
+        if last.is_none_or(|l| l.elapsed() > Duration::from_secs(1)) {
+            *last = Some(Instant::now());
+            let t = std::fs::read_to_string(log_dir().join("obs-rust.log")).unwrap_or_default();
+            // keep the window light: last 3000 lines
+            let lines: Vec<&str> = t.lines().collect();
+            *text = lines[lines.len().saturating_sub(3000)..].join("\n");
+        }
+        let text = text.clone();
+        let mut opened = std::mem::take(&mut self.opened_dialogs);
+        let (closed, _, _) = dialog(
+            ctx,
+            "logviewer",
+            "ログビューア",
+            [900.0, 560.0],
+            &mut opened,
+            false,
+            |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("ログファイルの場所を開く").clicked() {
+                        let _ = std::process::Command::new("explorer")
+                            .arg(log_dir())
+                            .spawn();
+                    }
+                });
+                egui::ScrollArea::both()
+                    .stick_to_bottom(true)
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        let mut t = text.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut t)
+                                .code_editor()
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+            },
+        );
+        self.opened_dialogs = opened;
+        if closed {
+            self.log_viewer = None;
         }
     }
 
@@ -3610,6 +3661,7 @@ impl eframe::App for App {
         self.scripts_dialog(&ctx);
         self.wizard_dialog(&ctx);
         self.remux_dialog(&ctx);
+        self.log_viewer_dialog(&ctx);
         let upd = self.update_result.lock().unwrap().take();
         if let Some(m) = upd {
             self.msg(m);

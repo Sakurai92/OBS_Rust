@@ -4,7 +4,7 @@
 //! Direct2D instead of GDI+ (same settings keys).
 
 use crate::capture::WgcCapture;
-use crate::compositor::{load_image_texture, AlphaMode};
+use crate::compositor::{load_image_texture, texture_from_rgba, AlphaMode};
 use crate::d3d::Device;
 use obsr_core::video_filters::rgba_from_obs;
 use serde_json::{Map, Value};
@@ -375,25 +375,91 @@ impl VideoInput for WgcCapture {
 
 pub struct ImageSource {
     tex: Option<(ID3D11Texture2D, u32, u32)>,
+    dev: Device,
+    /// animated GIF: frames (RGBA) and their durations; MEMORY: frames are
+    /// kept as compact CPU buffers and uploaded into one texture.
+    anim: Vec<(Vec<u8>, std::time::Duration)>,
+    cur: usize,
+    next_at: Option<std::time::Instant>,
+}
+
+fn load_gif(path: &std::path::Path) -> Option<(u32, u32, Vec<(Vec<u8>, std::time::Duration)>)> {
+    use image::AnimationDecoder;
+    let f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let dec = image::codecs::gif::GifDecoder::new(f).ok()?;
+    let frames = dec.into_frames().collect_frames().ok()?;
+    if frames.len() < 2 {
+        return None;
+    }
+    let (w, h) = frames[0].buffer().dimensions();
+    let out = frames
+        .into_iter()
+        .map(|fr| {
+            let (n, d) = fr.delay().numer_denom_ms();
+            // browsers/OBS treat very short delays as 100 ms
+            let ms = if d == 0 { 100 } else { (n / d).max(20) };
+            let ms = if ms <= 10 { 100 } else { ms };
+            (
+                fr.into_buffer().into_raw(),
+                std::time::Duration::from_millis(ms as u64),
+            )
+        })
+        .collect();
+    Some((w, h, out))
 }
 
 impl ImageSource {
     pub fn new(dev: &Device, settings: &Map<String, Value>) -> Self {
         let path = settings.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        let p = std::path::Path::new(path);
+        let is_gif = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let mut anim = Vec::new();
         let tex = if path.is_empty() {
             None
+        } else if let Some((w, h, frames)) = is_gif.then(|| load_gif(p)).flatten() {
+            let t = texture_from_rgba(dev, w, h, &frames[0].0);
+            anim = frames;
+            t
         } else {
-            load_image_texture(dev, std::path::Path::new(path))
+            load_image_texture(dev, p)
         };
         if tex.is_none() && !path.is_empty() {
             log::warn!("image source: cannot load {path}");
         }
-        Self { tex }
+        Self {
+            tex,
+            dev: dev.clone(),
+            anim,
+            cur: 0,
+            next_at: None,
+        }
     }
 }
 
 impl VideoInput for ImageSource {
     fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
+        if self.anim.len() > 1 {
+            let now = std::time::Instant::now();
+            let due = self.next_at.is_none_or(|t| now >= t);
+            if due {
+                if self.next_at.is_some() {
+                    self.cur = (self.cur + 1) % self.anim.len();
+                }
+                self.next_at = Some(now + self.anim[self.cur].1);
+                if let Some((t, w, _)) = &self.tex {
+                    unsafe {
+                        self.dev.context.UpdateSubresource(
+                            t,
+                            0,
+                            None,
+                            self.anim[self.cur].0.as_ptr() as _,
+                            w * 4,
+                            0,
+                        )
+                    };
+                }
+            }
+        }
         self.tex
             .as_ref()
             .map(|(t, w, h)| (t.clone(), *w, *h, AlphaMode::Straight))
