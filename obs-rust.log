@@ -1,18 +1,18 @@
-[2026-12-02T06:24:57.008Z INFO  obs_rust::app] OBS_Rust 0.1.0 starting
-[2026-12-02T06:24:57.185Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
-[2026-12-02T06:24:57.185Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
-[2026-12-02T06:24:57.185Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
-[2026-12-02T06:24:57.247Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:57.247Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:24:57.286Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
-[2026-12-02T06:24:57.286Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
-[2026-12-02T06:24:57.288Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
-[2026-12-02T06:25:00.757Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:00.758Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:04.193Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:04.194Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:07.257Z INFO  obsr_win::engine] audio heartbeat: tick 470, sources [デスクトップ音声:[], マイク:[]], outputs 0
-[2026-12-02T06:25:07.649Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:07.649Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:11.151Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
-[2026-12-02T06:25:11.151Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:26:54.408Z INFO  obs_rust::app] OBS_Rust 0.1.0 starting
+[2026-12-02T06:26:54.556Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
+[2026-12-02T06:26:54.556Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
+[2026-12-02T06:26:54.556Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
+[2026-12-02T06:26:54.693Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:26:54.698Z WARN  usvg::parser::svgtree] Failed to parse marker-start value: 'none'.
+[2026-12-02T06:26:54.698Z WARN  usvg::parser::svgtree] Failed to parse marker-mid value: 'none'.
+[2026-12-02T06:26:54.698Z WARN  usvg::parser::svgtree] Failed to parse marker-end value: 'none'.
+[2026-12-02T06:26:54.699Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:26:58.184Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:26:58.284Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:27:01.775Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:27:01.775Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:27:04.641Z INFO  obsr_win::engine] audio heartbeat: tick 470, sources [デスクトップ音声:[], マイク:[]], outputs 0
+[2026-12-02T06:27:05.283Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:27:05.283Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:27:08.784Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
+[2026-12-02T06:27:08.784Z WARN  obsr_win::wasapi] wasapi default: Element not found. (0x80070490)
