@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod collections;
 mod docks;
 mod projector;
+mod scripts;
 mod settings;
 mod tools;
 mod transform;
@@ -381,6 +382,7 @@ struct App {
     opened_dialogs: std::collections::HashSet<String>,
     tools: tools::Tools,
     scripts_open: bool,
+    scripts: scripts::Scripts,
     profile_name: String,
     transform_dialog: bool,
     prompt: Option<(collections::Prompt, String)>,
@@ -478,6 +480,7 @@ impl App {
             opened_dialogs: Default::default(),
             tools: Default::default(),
             scripts_open: false,
+            scripts: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
             prompt: None,
@@ -3065,6 +3068,8 @@ impl eframe::App for App {
             });
         self.tools_tick();
         self.tools_dialogs(&ctx);
+        self.scripts_tick();
+        self.scripts_dialog(&ctx);
         self.dialogs(&ctx);
         self.projectors(&ctx);
         self.transform_window(&ctx);
@@ -3079,6 +3084,10 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ws = None;
         self.engine.stop_virtualcam();
+        if !self.scripts.is_empty() {
+            self.store_scripts_now();
+            self.unload_scripts();
+        }
         self.save_now();
     }
 }

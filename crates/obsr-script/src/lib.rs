@@ -1,0 +1,1307 @@
+//! OBS-compatible Lua scripting (ツール → スクリプト).
+//!
+//! Each script runs in its own Lua 5.1 state (OBS uses LuaJIT, which is
+//! Lua 5.1 compatible) with an `obslua` module providing the commonly used
+//! part of OBS' scripting API: script_* callbacks, obs_data_*, properties,
+//! sources / scenes / scene items, frontend controls, events and timers.
+//! The application implements [`Host`] to connect it to the engine.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
+
+use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataRef, Value as LV};
+use serde_json::{Map, Value};
+
+pub const LOG_ERROR: i64 = 100;
+pub const LOG_WARNING: i64 = 200;
+pub const LOG_INFO: i64 = 300;
+pub const LOG_DEBUG: i64 = 400;
+
+/// Outputs scripts can control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    Streaming,
+    Recording,
+    ReplayBuffer,
+    VirtualCam,
+}
+
+/// What the scripts can see and do in the application.
+pub trait Host {
+    fn log(&self, level: i64, script: &str, msg: &str);
+    fn scene_names(&self) -> Vec<String>;
+    fn current_scene(&self) -> String;
+    fn set_current_scene(&self, name: &str);
+    fn preview_scene(&self) -> String;
+    fn set_preview_scene(&self, name: &str);
+    fn studio_mode(&self) -> bool;
+    fn set_studio_mode(&self, on: bool);
+    /// (name, id) of every input source (not scenes).
+    fn sources(&self) -> Vec<(String, String)>;
+    /// id of a source or scene ("scene" for scenes).
+    fn source_id(&self, name: &str) -> Option<String>;
+    fn source_settings(&self, name: &str) -> Value;
+    fn update_source(&self, name: &str, settings: &Map<String, Value>);
+    fn source_muted(&self, name: &str) -> bool;
+    fn set_source_muted(&self, name: &str, muted: bool);
+    fn source_volume(&self, name: &str) -> f64;
+    fn set_source_volume(&self, name: &str, vol: f64);
+    /// (item id, source name, visible)
+    fn scene_items(&self, scene: &str) -> Vec<(i64, String, bool)>;
+    fn set_item_visible(&self, scene: &str, id: i64, visible: bool);
+    fn output_active(&self, o: Output) -> bool;
+    fn output_control(&self, o: Output, start: bool);
+    fn recording_paused(&self) -> bool;
+    fn set_recording_paused(&self, pause: bool);
+    fn save_replay(&self);
+}
+
+// ------------------------------------------------------------------ data
+
+#[derive(Default, Debug)]
+pub struct DataInner {
+    pub values: Map<String, Value>,
+    pub defaults: Map<String, Value>,
+}
+
+/// obs_data_t
+#[derive(Clone, Default, Debug)]
+pub struct Data(pub Rc<RefCell<DataInner>>);
+
+impl Data {
+    pub fn from_map(m: Map<String, Value>) -> Self {
+        Data(Rc::new(RefCell::new(DataInner {
+            values: m,
+            defaults: Map::new(),
+        })))
+    }
+    pub fn get(&self, k: &str) -> Option<Value> {
+        let d = self.0.borrow();
+        d.values.get(k).or_else(|| d.defaults.get(k)).cloned()
+    }
+    pub fn set(&self, k: &str, v: Value) {
+        self.0.borrow_mut().values.insert(k.to_string(), v);
+    }
+    pub fn values(&self) -> Map<String, Value> {
+        self.0.borrow().values.clone()
+    }
+    /// values with defaults filled in (what a property UI shows)
+    pub fn merged(&self) -> Map<String, Value> {
+        let d = self.0.borrow();
+        let mut m = d.defaults.clone();
+        for (k, v) in &d.values {
+            m.insert(k.clone(), v.clone());
+        }
+        m
+    }
+}
+impl UserData for Data {}
+
+#[derive(Clone, Default)]
+struct DataArray(Rc<RefCell<Vec<Value>>>);
+impl UserData for DataArray {}
+
+#[derive(Clone)]
+struct Source(String);
+impl UserData for Source {}
+
+#[derive(Clone)]
+struct Scene(String);
+impl UserData for Scene {}
+
+#[derive(Clone)]
+struct SceneItem {
+    scene: String,
+    id: i64,
+    source: String,
+}
+impl UserData for SceneItem {}
+
+// ------------------------------------------------------------ properties
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PropKind {
+    Bool,
+    Int {
+        min: f64,
+        max: f64,
+        step: f64,
+        slider: bool,
+    },
+    Float {
+        min: f64,
+        max: f64,
+        step: f64,
+        slider: bool,
+    },
+    /// OBS_TEXT_DEFAULT / PASSWORD / MULTILINE / INFO
+    Text(i64),
+    /// OBS_PATH_FILE / FILE_SAVE / DIRECTORY
+    Path {
+        ptype: i64,
+        filter: String,
+        default: String,
+    },
+    /// combo type, format, items (label, value)
+    List {
+        ctype: i64,
+        format: i64,
+        items: Vec<(String, Value)>,
+    },
+    Color,
+    Font,
+    Button,
+    EditableList,
+    Group,
+}
+
+#[derive(Clone)]
+pub struct Prop {
+    pub name: String,
+    pub desc: String,
+    pub long_desc: String,
+    pub kind: PropKind,
+    pub visible: bool,
+    pub enabled: bool,
+    callback: Option<Function>,
+    modified: Option<Function>,
+}
+
+#[derive(Clone, Default)]
+struct Props(Rc<RefCell<Vec<Prop>>>);
+impl UserData for Props {}
+
+#[derive(Clone)]
+struct PropRef(Props, usize);
+impl UserData for PropRef {}
+
+// ---------------------------------------------------------------- state
+
+struct Timer {
+    f: Function,
+    interval: f64,
+    next: f64,
+    removed: bool,
+}
+
+struct State {
+    host: Rc<dyn Host>,
+    name: String,
+    path: PathBuf,
+    timers: RefCell<Vec<Timer>>,
+    events: RefCell<Vec<Function>>,
+    start: Instant,
+}
+
+impl State {
+    fn now_ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+fn host(lua: &Lua) -> Rc<dyn Host> {
+    lua.app_data_ref::<State>().expect("state").host.clone()
+}
+
+/// One loaded script file.
+pub struct Script {
+    pub path: PathBuf,
+    pub name: String,
+    lua: Lua,
+    pub settings: Data,
+    pub description: String,
+    pub props: Vec<Prop>,
+    pub error: Option<String>,
+}
+
+fn json_to_lua(lua: &Lua, v: &Value) -> mlua::Result<LV> {
+    Ok(match v {
+        Value::Null => LV::Nil,
+        Value::Bool(b) => LV::Boolean(*b),
+        Value::Number(n) => LV::Number(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => LV::String(lua.create_string(s)?),
+        Value::Array(a) => {
+            LV::UserData(lua.create_userdata(DataArray(Rc::new(RefCell::new(a.clone()))))?)
+        }
+        Value::Object(o) => LV::UserData(lua.create_userdata(Data::from_map(o.clone()))?),
+    })
+}
+
+fn num(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9e15 {
+        Value::from(n as i64)
+    } else {
+        serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn lua_to_json(v: &LV) -> Value {
+    match v {
+        LV::Nil => Value::Null,
+        LV::Boolean(b) => Value::Bool(*b),
+        LV::Integer(i) => Value::from(*i),
+        LV::Number(n) => num(*n),
+        LV::String(s) => Value::String(s.to_string_lossy()),
+        LV::UserData(u) => {
+            if let Ok(d) = u.borrow::<Data>() {
+                Value::Object(d.values())
+            } else if let Ok(a) = u.borrow::<DataArray>() {
+                Value::Array(a.0.borrow().clone())
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+fn install(lua: &Lua) -> mlua::Result<()> {
+    let m = lua.create_table()?;
+    let g = lua.globals();
+
+    macro_rules! f {
+        ($name:expr, $body:expr) => {
+            m.set($name, lua.create_function($body)?)?;
+        };
+    }
+
+    // ---- constants
+    for (k, v) in [
+        ("LOG_ERROR", LOG_ERROR),
+        ("LOG_WARNING", LOG_WARNING),
+        ("LOG_INFO", LOG_INFO),
+        ("LOG_DEBUG", LOG_DEBUG),
+        ("OBS_TEXT_DEFAULT", 0),
+        ("OBS_TEXT_PASSWORD", 1),
+        ("OBS_TEXT_MULTILINE", 2),
+        ("OBS_TEXT_INFO", 3),
+        ("OBS_COMBO_TYPE_INVALID", 0),
+        ("OBS_COMBO_TYPE_EDITABLE", 1),
+        ("OBS_COMBO_TYPE_LIST", 2),
+        ("OBS_COMBO_TYPE_RADIO", 3),
+        ("OBS_COMBO_FORMAT_INVALID", 0),
+        ("OBS_COMBO_FORMAT_INT", 1),
+        ("OBS_COMBO_FORMAT_FLOAT", 2),
+        ("OBS_COMBO_FORMAT_STRING", 3),
+        ("OBS_COMBO_FORMAT_BOOL", 4),
+        ("OBS_PATH_FILE", 0),
+        ("OBS_PATH_FILE_SAVE", 1),
+        ("OBS_PATH_DIRECTORY", 2),
+        ("OBS_EDITABLE_LIST_TYPE_STRINGS", 0),
+        ("OBS_EDITABLE_LIST_TYPE_FILES", 1),
+        ("OBS_EDITABLE_LIST_TYPE_FILES_AND_URLS", 2),
+        ("OBS_GROUP_NORMAL", 1),
+        ("OBS_GROUP_CHECKABLE", 2),
+        ("OBS_PROPERTY_BOOL", 1),
+        ("OBS_PROPERTY_INT", 2),
+        ("OBS_PROPERTY_FLOAT", 3),
+        ("OBS_PROPERTY_TEXT", 4),
+        ("OBS_PROPERTY_PATH", 5),
+        ("OBS_PROPERTY_LIST", 6),
+        ("OBS_PROPERTY_COLOR", 7),
+        ("OBS_PROPERTY_BUTTON", 8),
+    ] {
+        m.set(k, v)?;
+    }
+    for (i, e) in EVENTS.iter().enumerate() {
+        m.set(*e, i as i64)?;
+    }
+
+    // ---- logging / misc
+    let blog = lua.create_function(|lua, (level, msg): (i64, String)| {
+        let s = lua.app_data_ref::<State>().unwrap();
+        s.host.log(level, &s.name, &msg);
+        Ok(())
+    })?;
+    m.set("blog", blog.clone())?;
+    m.set("script_log", blog.clone())?;
+    g.set("script_log", blog)?;
+    let sp = lua.create_function(|lua, ()| {
+        let s = lua.app_data_ref::<State>().unwrap();
+        let mut p = s
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .replace('\\', "/");
+        p.push('/');
+        Ok(p)
+    })?;
+    g.set("script_path", sp.clone())?;
+    m.set("script_path", sp)?;
+    f!("os_gettime_ns", |lua, ()| {
+        let s = lua.app_data_ref::<State>().unwrap();
+        Ok(s.start.elapsed().as_nanos() as f64)
+    });
+
+    // ---- timers / events
+    f!("timer_add", |lua, (func, ms): (Function, f64)| {
+        let s = lua.app_data_ref::<State>().unwrap();
+        let now = s.now_ms();
+        s.timers.borrow_mut().push(Timer {
+            f: func,
+            interval: ms.max(1.0),
+            next: now + ms.max(1.0),
+            removed: false,
+        });
+        Ok(())
+    });
+    f!("timer_remove", |lua, func: Function| {
+        let s = lua.app_data_ref::<State>().unwrap();
+        for t in s.timers.borrow_mut().iter_mut() {
+            if t.f.to_pointer() == func.to_pointer() {
+                t.removed = true;
+            }
+        }
+        Ok(())
+    });
+    f!("obs_frontend_add_event_callback", |lua, func: Function| {
+        lua.app_data_ref::<State>()
+            .unwrap()
+            .events
+            .borrow_mut()
+            .push(func);
+        Ok(())
+    });
+    f!(
+        "obs_frontend_remove_event_callback",
+        |lua, func: Function| {
+            lua.app_data_ref::<State>()
+                .unwrap()
+                .events
+                .borrow_mut()
+                .retain(|f| f.to_pointer() != func.to_pointer());
+            Ok(())
+        }
+    );
+
+    // ---- release functions (reference counting is automatic here)
+    for n in [
+        "obs_source_release",
+        "obs_data_release",
+        "obs_data_array_release",
+        "source_list_release",
+        "sceneitem_list_release",
+        "obs_sceneitem_release",
+        "obs_scene_release",
+        "obs_properties_destroy",
+        "obs_weak_source_release",
+        "obs_source_addref",
+        "obs_sceneitem_addref",
+    ] {
+        m.set(n, lua.create_function(|_, _: MultiValue| Ok(()))?)?;
+    }
+
+    // ---- obs_data
+    f!("obs_data_create", |_, ()| Ok(Data::default()));
+    f!("obs_data_create_from_json", |_, s: String| {
+        Ok(match serde_json::from_str::<Value>(&s) {
+            Ok(Value::Object(m)) => Some(Data::from_map(m)),
+            _ => None,
+        })
+    });
+    f!("obs_data_create_from_json_file", |_, p: String| {
+        Ok(std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| match serde_json::from_str::<Value>(&s) {
+                Ok(Value::Object(m)) => Some(Data::from_map(m)),
+                _ => None,
+            }))
+    });
+    f!("obs_data_save_json", |_,
+                              (d, p): (
+        UserDataRef<Data>,
+        String
+    )| {
+        Ok(std::fs::write(
+            p,
+            serde_json::to_string_pretty(&Value::Object(d.values())).unwrap_or_default(),
+        )
+        .is_ok())
+    });
+    f!("obs_data_get_json", |_, d: UserDataRef<Data>| Ok(
+        Value::Object(d.values()).to_string()
+    ));
+    f!("obs_data_get_string", |_,
+                               (d, k): (
+        UserDataRef<Data>,
+        String
+    )| {
+        Ok(d.get(&k)
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default())
+    });
+    f!(
+        "obs_data_get_int",
+        |_, (d, k): (UserDataRef<Data>, String)| {
+            Ok(d.get(&k).and_then(|v| v.as_f64()).unwrap_or(0.0).trunc())
+        }
+    );
+    f!("obs_data_get_double", |_,
+                               (d, k): (
+        UserDataRef<Data>,
+        String
+    )| {
+        Ok(d.get(&k).and_then(|v| v.as_f64()).unwrap_or(0.0))
+    });
+    f!("obs_data_get_bool", |_,
+                             (d, k): (
+        UserDataRef<Data>,
+        String
+    )| {
+        Ok(d.get(&k).and_then(|v| v.as_bool()).unwrap_or(false))
+    });
+    f!(
+        "obs_data_get_obj",
+        |_, (d, k): (UserDataRef<Data>, String)| {
+            Ok(match d.get(&k) {
+                Some(Value::Object(m)) => Some(Data::from_map(m)),
+                _ => None,
+            })
+        }
+    );
+    f!("obs_data_get_array", |_,
+                              (d, k): (
+        UserDataRef<Data>,
+        String
+    )| {
+        Ok(match d.get(&k) {
+            Some(Value::Array(a)) => Some(DataArray(Rc::new(RefCell::new(a)))),
+            _ => None,
+        })
+    });
+    f!("obs_data_has_user_value", |_,
+                                   (d, k): (
+        UserDataRef<Data>,
+        String
+    )| Ok(d
+        .0
+        .borrow()
+        .values
+        .contains_key(&k)));
+    f!(
+        "obs_data_erase",
+        |_, (d, k): (UserDataRef<Data>, String)| {
+            d.0.borrow_mut().values.remove(&k);
+            Ok(())
+        }
+    );
+    f!("obs_data_clear", |_, d: UserDataRef<Data>| {
+        d.0.borrow_mut().values.clear();
+        Ok(())
+    });
+    for (set, def) in [
+        ("obs_data_set_string", "obs_data_set_default_string"),
+        ("obs_data_set_int", "obs_data_set_default_int"),
+        ("obs_data_set_double", "obs_data_set_default_double"),
+        ("obs_data_set_bool", "obs_data_set_default_bool"),
+        ("obs_data_set_obj", "obs_data_set_default_obj"),
+        ("obs_data_set_array", "obs_data_set_default_array"),
+    ] {
+        let int = set.ends_with("_int");
+        m.set(
+            set,
+            lua.create_function(move |_, (d, k, v): (UserDataRef<Data>, String, LV)| {
+                let mut j = lua_to_json(&v);
+                if int {
+                    j = j
+                        .as_f64()
+                        .map(|n| Value::from(n.trunc() as i64))
+                        .unwrap_or(j);
+                }
+                d.set(&k, j);
+                Ok(())
+            })?,
+        )?;
+        m.set(
+            def,
+            lua.create_function(move |_, (d, k, v): (UserDataRef<Data>, String, LV)| {
+                let mut j = lua_to_json(&v);
+                if int {
+                    j = j
+                        .as_f64()
+                        .map(|n| Value::from(n.trunc() as i64))
+                        .unwrap_or(j);
+                }
+                d.0.borrow_mut().defaults.insert(k, j);
+                Ok(())
+            })?,
+        )?;
+    }
+    f!("obs_data_array_create", |_, ()| Ok(DataArray::default()));
+    f!("obs_data_array_count", |_, a: UserDataRef<DataArray>| Ok(a
+        .0
+        .borrow()
+        .len()));
+    f!("obs_data_array_item", |lua,
+                               (a, i): (
+        UserDataRef<DataArray>,
+        usize
+    )| {
+        let v = a.0.borrow().get(i).cloned().unwrap_or(Value::Null);
+        json_to_lua(lua, &v)
+    });
+    f!("obs_data_array_push_back", |_,
+                                    (a, d): (
+        UserDataRef<DataArray>,
+        UserDataRef<Data>
+    )| {
+        let mut v = a.0.borrow_mut();
+        v.push(Value::Object(d.values()));
+        Ok(v.len() - 1)
+    });
+    f!("obs_data_array_erase", |_,
+                                (a, i): (
+        UserDataRef<DataArray>,
+        usize
+    )| {
+        let mut v = a.0.borrow_mut();
+        if i < v.len() {
+            v.remove(i);
+        }
+        Ok(())
+    });
+
+    // ---- sources
+    f!("obs_get_source_by_name", |lua, name: String| {
+        Ok(host(lua).source_id(&name).map(|_| Source(name)))
+    });
+    f!(
+        "obs_source_get_name",
+        |_, s: Option<UserDataRef<Source>>| Ok(s.map(|s| s.0.clone()))
+    );
+    let get_id =
+        lua.create_function(|lua, s: UserDataRef<Source>| Ok(host(lua).source_id(&s.0)))?;
+    m.set("obs_source_get_id", get_id.clone())?;
+    m.set("obs_source_get_unversioned_id", get_id)?;
+    f!("obs_source_get_settings", |lua, s: UserDataRef<Source>| {
+        Ok(match host(lua).source_settings(&s.0) {
+            Value::Object(m) => Data::from_map(m),
+            _ => Data::default(),
+        })
+    });
+    f!("obs_source_update", |lua,
+                             (s, d): (
+        UserDataRef<Source>,
+        UserDataRef<Data>
+    )| {
+        host(lua).update_source(&s.0, &d.values());
+        Ok(())
+    });
+    f!("obs_source_muted", |lua, s: UserDataRef<Source>| Ok(host(
+        lua
+    )
+    .source_muted(&s.0)));
+    f!("obs_source_set_muted", |lua,
+                                (s, b): (
+        UserDataRef<Source>,
+        bool
+    )| {
+        host(lua).set_source_muted(&s.0, b);
+        Ok(())
+    });
+    f!("obs_source_get_volume", |lua, s: UserDataRef<Source>| Ok(
+        host(lua).source_volume(&s.0)
+    ));
+    f!("obs_source_set_volume", |lua,
+                                 (s, v): (
+        UserDataRef<Source>,
+        f64
+    )| {
+        host(lua).set_source_volume(&s.0, v);
+        Ok(())
+    });
+    f!("obs_enum_sources", |lua, ()| {
+        let t = lua.create_table()?;
+        for (i, (n, _)) in host(lua).sources().into_iter().enumerate() {
+            t.set(i + 1, Source(n))?;
+        }
+        Ok(t)
+    });
+
+    // ---- scenes / scene items
+    f!("obs_scene_from_source", |lua, s: UserDataRef<Source>| {
+        Ok((host(lua).source_id(&s.0).as_deref() == Some("scene")).then(|| Scene(s.0.clone())))
+    });
+    f!("obs_scene_get_source", |_, s: UserDataRef<Scene>| Ok(
+        Source(s.0.clone())
+    ));
+    f!("obs_scene_find_source", |lua,
+                                 (s, name): (
+        UserDataRef<Scene>,
+        String
+    )| {
+        Ok(host(lua)
+            .scene_items(&s.0)
+            .into_iter()
+            .find(|i| i.1 == name)
+            .map(|(id, source, _)| SceneItem {
+                scene: s.0.clone(),
+                id,
+                source,
+            }))
+    });
+    f!("obs_scene_find_sceneitem_by_id", |lua,
+                                          (s, id): (
+        UserDataRef<Scene>,
+        i64
+    )| {
+        Ok(host(lua)
+            .scene_items(&s.0)
+            .into_iter()
+            .find(|i| i.0 == id)
+            .map(|(id, source, _)| SceneItem {
+                scene: s.0.clone(),
+                id,
+                source,
+            }))
+    });
+    f!("obs_scene_enum_items", |lua, s: UserDataRef<Scene>| {
+        let t = lua.create_table()?;
+        for (i, (id, source, _)) in host(lua).scene_items(&s.0).into_iter().enumerate() {
+            t.set(
+                i + 1,
+                SceneItem {
+                    scene: s.0.clone(),
+                    id,
+                    source,
+                },
+            )?;
+        }
+        Ok(t)
+    });
+    f!(
+        "obs_sceneitem_get_source",
+        |_, i: UserDataRef<SceneItem>| Ok(Source(i.source.clone()))
+    );
+    f!("obs_sceneitem_get_id", |_, i: UserDataRef<SceneItem>| Ok(
+        i.id
+    ));
+    f!(
+        "obs_sceneitem_get_scene",
+        |_, i: UserDataRef<SceneItem>| Ok(Scene(i.scene.clone()))
+    );
+    f!("obs_sceneitem_visible", |lua, i: UserDataRef<SceneItem>| {
+        Ok(host(lua)
+            .scene_items(&i.scene)
+            .iter()
+            .any(|x| x.0 == i.id && x.2))
+    });
+    f!("obs_sceneitem_set_visible", |lua,
+                                     (i, v): (
+        UserDataRef<SceneItem>,
+        bool
+    )| {
+        host(lua).set_item_visible(&i.scene, i.id, v);
+        Ok(())
+    });
+
+    // ---- frontend
+    let scenes = |lua: &Lua| -> mlua::Result<Table> {
+        let t = lua.create_table()?;
+        for (i, n) in host(lua).scene_names().into_iter().enumerate() {
+            t.set(i + 1, Source(n))?;
+        }
+        Ok(t)
+    };
+    f!("obs_frontend_get_scenes", move |lua, ()| scenes(lua));
+    f!("obs_frontend_get_scene_names", |lua, ()| {
+        let t = lua.create_table()?;
+        for (i, n) in host(lua).scene_names().into_iter().enumerate() {
+            t.set(i + 1, n)?;
+        }
+        Ok(t)
+    });
+    f!("obs_frontend_get_current_scene", |lua, ()| Ok(Source(
+        host(lua).current_scene()
+    )));
+    f!("obs_frontend_set_current_scene", |lua,
+                                          s: UserDataRef<
+        Source,
+    >| {
+        host(lua).set_current_scene(&s.0);
+        Ok(())
+    });
+    f!("obs_frontend_get_current_preview_scene", |lua, ()| {
+        let h = host(lua);
+        Ok(h.studio_mode().then(|| Source(h.preview_scene())))
+    });
+    f!(
+        "obs_frontend_set_current_preview_scene",
+        |lua, s: UserDataRef<Source>| {
+            host(lua).set_preview_scene(&s.0);
+            Ok(())
+        }
+    );
+    f!("obs_frontend_preview_program_mode_active", |lua, ()| Ok(
+        host(lua).studio_mode()
+    ));
+    f!("obs_frontend_set_preview_program_mode", |lua, b: bool| {
+        host(lua).set_studio_mode(b);
+        Ok(())
+    });
+    for (name, o) in [
+        ("streaming", Output::Streaming),
+        ("recording", Output::Recording),
+        ("replay_buffer", Output::ReplayBuffer),
+        ("virtualcam", Output::VirtualCam),
+    ] {
+        m.set(
+            format!("obs_frontend_{name}_start"),
+            lua.create_function(move |lua, ()| {
+                host(lua).output_control(o, true);
+                Ok(())
+            })?,
+        )?;
+        m.set(
+            format!("obs_frontend_{name}_stop"),
+            lua.create_function(move |lua, ()| {
+                host(lua).output_control(o, false);
+                Ok(())
+            })?,
+        )?;
+        m.set(
+            format!("obs_frontend_{name}_active"),
+            lua.create_function(move |lua, ()| Ok(host(lua).output_active(o)))?,
+        )?;
+    }
+    f!("obs_frontend_replay_buffer_save", |lua, ()| {
+        host(lua).save_replay();
+        Ok(())
+    });
+    f!("obs_frontend_recording_pause", |lua, b: bool| {
+        host(lua).set_recording_paused(b);
+        Ok(())
+    });
+    f!("obs_frontend_recording_paused", |lua, ()| Ok(
+        host(lua).recording_paused()
+    ));
+
+    // ---- properties
+    f!("obs_properties_create", |_, ()| Ok(Props::default()));
+    let add = |p: &Props, name: String, desc: String, kind: PropKind| -> PropRef {
+        let mut v = p.0.borrow_mut();
+        v.push(Prop {
+            name,
+            desc,
+            long_desc: String::new(),
+            kind,
+            visible: true,
+            enabled: true,
+            callback: None,
+            modified: None,
+        });
+        PropRef(p.clone(), v.len() - 1)
+    };
+    f!("obs_properties_add_bool", move |_,
+                                        (p, n, d): (
+        UserDataRef<Props>,
+        String,
+        String
+    )| Ok(add(
+        &p,
+        n,
+        d,
+        PropKind::Bool
+    )));
+    for (fname, float, slider) in [
+        ("obs_properties_add_int", false, false),
+        ("obs_properties_add_int_slider", false, true),
+        ("obs_properties_add_float", true, false),
+        ("obs_properties_add_float_slider", true, true),
+    ] {
+        m.set(
+            fname,
+            lua.create_function(
+                move |_,
+                      (p, n, d, min, max, step): (
+                    UserDataRef<Props>,
+                    String,
+                    String,
+                    f64,
+                    f64,
+                    f64,
+                )| {
+                    let k = if float {
+                        PropKind::Float {
+                            min,
+                            max,
+                            step,
+                            slider,
+                        }
+                    } else {
+                        PropKind::Int {
+                            min,
+                            max,
+                            step,
+                            slider,
+                        }
+                    };
+                    Ok(add(&p, n, d, k))
+                },
+            )?,
+        )?;
+    }
+    f!("obs_properties_add_text", move |_,
+                                        (p, n, d, t): (
+        UserDataRef<Props>,
+        String,
+        String,
+        i64
+    )| Ok(add(
+        &p,
+        n,
+        d,
+        PropKind::Text(t)
+    )));
+    f!("obs_properties_add_path", move |_,
+                                        (
+        p,
+        n,
+        d,
+        t,
+        filter,
+        def,
+    ): (
+        UserDataRef<Props>,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>
+    )| {
+        Ok(add(
+            &p,
+            n,
+            d,
+            PropKind::Path {
+                ptype: t,
+                filter: filter.unwrap_or_default(),
+                default: def.unwrap_or_default(),
+            },
+        ))
+    });
+    f!("obs_properties_add_list", move |_,
+                                        (p, n, d, ct, fmt): (
+        UserDataRef<Props>,
+        String,
+        String,
+        i64,
+        i64
+    )| {
+        Ok(add(
+            &p,
+            n,
+            d,
+            PropKind::List {
+                ctype: ct,
+                format: fmt,
+                items: Vec::new(),
+            },
+        ))
+    });
+    f!("obs_properties_add_color", move |_,
+                                         (p, n, d): (
+        UserDataRef<Props>,
+        String,
+        String
+    )| Ok(add(
+        &p,
+        n,
+        d,
+        PropKind::Color
+    )));
+    f!("obs_properties_add_color_alpha", move |_,
+                                               (p, n, d): (
+        UserDataRef<Props>,
+        String,
+        String
+    )| Ok(add(
+        &p,
+        n,
+        d,
+        PropKind::Color
+    )));
+    f!("obs_properties_add_font", move |_,
+                                        (p, n, d): (
+        UserDataRef<Props>,
+        String,
+        String
+    )| Ok(add(
+        &p,
+        n,
+        d,
+        PropKind::Font
+    )));
+    f!("obs_properties_add_editable_list", move |_,
+                                                 (
+        p,
+        n,
+        d,
+        _t,
+        _f,
+        _def,
+    ): (
+        UserDataRef<Props>,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>
+    )| {
+        Ok(add(&p, n, d, PropKind::EditableList))
+    });
+    f!("obs_properties_add_group", move |_,
+                                         (p, n, d, _t, _g): (
+        UserDataRef<Props>,
+        String,
+        String,
+        i64,
+        LV
+    )| Ok(add(
+        &p,
+        n,
+        d,
+        PropKind::Group
+    )));
+    f!("obs_properties_add_button", move |_,
+                                          (p, n, d, cb): (
+        UserDataRef<Props>,
+        String,
+        String,
+        Option<Function>
+    )| {
+        let r = add(&p, n, d, PropKind::Button);
+        r.0 .0.borrow_mut()[r.1].callback = cb;
+        Ok(r)
+    });
+    f!("obs_properties_get", |_,
+                              (p, n): (
+        UserDataRef<Props>,
+        String
+    )| {
+        let i = p.0.borrow().iter().position(|x| x.name == n);
+        Ok(i.map(|i| PropRef(p.clone(), i)))
+    });
+    let list_add = |r: &PropRef, label: String, v: Value| {
+        if let PropKind::List { items, .. } = &mut r.0 .0.borrow_mut()[r.1].kind {
+            items.push((label, v));
+        }
+    };
+    for n in [
+        "obs_property_list_add_string",
+        "obs_property_list_add_int",
+        "obs_property_list_add_float",
+        "obs_property_list_add_bool",
+    ] {
+        m.set(
+            n,
+            lua.create_function(move |_, (r, l, v): (UserDataRef<PropRef>, String, LV)| {
+                list_add(&r, l, lua_to_json(&v));
+                Ok(())
+            })?,
+        )?;
+    }
+    f!("obs_property_list_clear", |_, r: UserDataRef<PropRef>| {
+        if let PropKind::List { items, .. } = &mut r.0 .0.borrow_mut()[r.1].kind {
+            items.clear();
+        }
+        Ok(())
+    });
+    f!("obs_property_set_visible", |_,
+                                    (r, b): (
+        UserDataRef<PropRef>,
+        bool
+    )| {
+        r.0 .0.borrow_mut()[r.1].visible = b;
+        Ok(())
+    });
+    f!("obs_property_set_enabled", |_,
+                                    (r, b): (
+        UserDataRef<PropRef>,
+        bool
+    )| {
+        r.0 .0.borrow_mut()[r.1].enabled = b;
+        Ok(())
+    });
+    f!("obs_property_set_description", |_,
+                                        (r, s): (
+        UserDataRef<PropRef>,
+        String
+    )| {
+        r.0 .0.borrow_mut()[r.1].desc = s;
+        Ok(())
+    });
+    f!("obs_property_set_long_description", |_,
+                                             (r, s): (
+        UserDataRef<PropRef>,
+        String
+    )| {
+        r.0 .0.borrow_mut()[r.1].long_desc = s;
+        Ok(())
+    });
+    f!("obs_property_set_modified_callback", |_,
+                                              (r, f): (
+        UserDataRef<PropRef>,
+        Function
+    )| {
+        r.0 .0.borrow_mut()[r.1].modified = Some(f);
+        Ok(())
+    });
+    f!("obs_property_name", |_, r: UserDataRef<PropRef>| Ok(r
+        .0
+         .0
+        .borrow()[r.1]
+        .name
+        .clone()));
+
+    // OBS scripts use `obs = obslua`; Lua 5.1 also gets `package.loaded`.
+    g.set("obslua", m.clone())?;
+    let loaded: Table = lua.globals().get::<Table>("package")?.get("loaded")?;
+    loaded.set("obslua", m)?;
+    Ok(())
+}
+
+/// OBS_FRONTEND_EVENT_* in obs-frontend-api.h order.
+pub const EVENTS: [&str; 44] = [
+    "OBS_FRONTEND_EVENT_STREAMING_STARTING",
+    "OBS_FRONTEND_EVENT_STREAMING_STARTED",
+    "OBS_FRONTEND_EVENT_STREAMING_STOPPING",
+    "OBS_FRONTEND_EVENT_STREAMING_STOPPED",
+    "OBS_FRONTEND_EVENT_RECORDING_STARTING",
+    "OBS_FRONTEND_EVENT_RECORDING_STARTED",
+    "OBS_FRONTEND_EVENT_RECORDING_STOPPING",
+    "OBS_FRONTEND_EVENT_RECORDING_STOPPED",
+    "OBS_FRONTEND_EVENT_SCENE_CHANGED",
+    "OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED",
+    "OBS_FRONTEND_EVENT_TRANSITION_CHANGED",
+    "OBS_FRONTEND_EVENT_TRANSITION_STOPPED",
+    "OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED",
+    "OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED",
+    "OBS_FRONTEND_EVENT_SCENE_COLLECTION_LIST_CHANGED",
+    "OBS_FRONTEND_EVENT_PROFILE_CHANGED",
+    "OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED",
+    "OBS_FRONTEND_EVENT_EXIT",
+    "OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING",
+    "OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED",
+    "OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING",
+    "OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED",
+    "OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED",
+    "OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED",
+    "OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED",
+    "OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP",
+    "OBS_FRONTEND_EVENT_FINISHED_LOADING",
+    "OBS_FRONTEND_EVENT_RECORDING_PAUSED",
+    "OBS_FRONTEND_EVENT_RECORDING_UNPAUSED",
+    "OBS_FRONTEND_EVENT_TRANSITION_DURATION_CHANGED",
+    "OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED",
+    "OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED",
+    "OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED",
+    "OBS_FRONTEND_EVENT_TBAR_VALUE_CHANGED",
+    "OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING",
+    "OBS_FRONTEND_EVENT_PROFILE_CHANGING",
+    "OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN",
+    "OBS_FRONTEND_EVENT_PROFILE_RENAMED",
+    "OBS_FRONTEND_EVENT_SCENE_COLLECTION_RENAMED",
+    "OBS_FRONTEND_EVENT_THEME_CHANGED",
+    "OBS_FRONTEND_EVENT_SCREENSHOT_TAKEN",
+    "OBS_FRONTEND_EVENT_CANVAS_ADDED",
+    "OBS_FRONTEND_EVENT_CANVAS_REMOVED",
+    "OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVING",
+];
+
+pub fn event_id(name: &str) -> Option<i64> {
+    EVENTS
+        .iter()
+        .position(|e| e.ends_with(name))
+        .map(|i| i as i64)
+}
+
+impl Script {
+    /// Loads and starts a script (OBS order: defaults → description → load → update).
+    pub fn load(path: &Path, saved: Map<String, Value>, host: Rc<dyn Host>) -> Script {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lua = Lua::new();
+        lua.set_app_data(State {
+            host: host.clone(),
+            name: name.clone(),
+            path: path.to_path_buf(),
+            timers: RefCell::new(Vec::new()),
+            events: RefCell::new(Vec::new()),
+            start: Instant::now(),
+        });
+        let mut s = Script {
+            path: path.to_path_buf(),
+            name,
+            lua,
+            settings: Data::from_map(saved),
+            description: String::new(),
+            props: Vec::new(),
+            error: None,
+        };
+        if let Err(e) = s.start() {
+            let msg = e.to_string();
+            host.log(LOG_WARNING, &s.name, &msg);
+            s.error = Some(msg);
+        }
+        s
+    }
+
+    fn start(&mut self) -> mlua::Result<()> {
+        install(&self.lua)?;
+        let code = std::fs::read(&self.path).map_err(mlua::Error::external)?;
+        self.lua
+            .load(&code[..])
+            .set_name(format!("@{}", self.name))
+            .exec()?;
+        self.call("script_defaults", self.settings.clone())?;
+        if let Some(d) = self.global_fn("script_description") {
+            self.description = d.call::<Option<String>>(())?.unwrap_or_default();
+        }
+        self.call("script_load", self.settings.clone())?;
+        self.call("script_update", self.settings.clone())?;
+        self.refresh_props();
+        Ok(())
+    }
+
+    fn global_fn(&self, name: &str) -> Option<Function> {
+        self.lua
+            .globals()
+            .get::<Option<Function>>(name)
+            .ok()
+            .flatten()
+    }
+
+    fn call(&self, name: &str, d: Data) -> mlua::Result<()> {
+        if let Some(f) = self.global_fn(name) {
+            f.call::<()>(d)?;
+        }
+        Ok(())
+    }
+
+    fn report(&self, r: mlua::Result<()>) {
+        if let Err(e) = r {
+            if let Some(s) = self.lua.app_data_ref::<State>() {
+                s.host.log(LOG_WARNING, &self.name, &e.to_string());
+            }
+        }
+    }
+
+    /// Re-runs script_properties() (OBS does it whenever the panel is shown
+    /// or a callback asks for a refresh).
+    pub fn refresh_props(&mut self) {
+        self.props.clear();
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(f) = self.global_fn("script_properties") {
+            match f.call::<Option<mlua::AnyUserData>>(()) {
+                Ok(Some(u)) => {
+                    if let Ok(p) = u.borrow::<Props>() {
+                        self.props = p.0.borrow().clone();
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => self.report(Err(e)),
+            }
+        }
+    }
+
+    /// The property panel changed a setting.
+    pub fn set_setting(&mut self, key: &str, v: Value) {
+        self.settings.set(key, v);
+        let modified = self
+            .props
+            .iter()
+            .find(|p| p.name == key)
+            .and_then(|p| p.modified.clone());
+        let mut refresh = false;
+        if let Some(f) = modified {
+            match f.call::<Option<bool>>((LV::Nil, LV::Nil, self.settings.clone())) {
+                Ok(r) => refresh = r.unwrap_or(false),
+                Err(e) => self.report(Err(e)),
+            }
+        }
+        self.report(self.call("script_update", self.settings.clone()));
+        if refresh {
+            self.refresh_props();
+        }
+    }
+
+    /// A property button was clicked.
+    pub fn click(&mut self, idx: usize) {
+        let Some(cb) = self.props.get(idx).and_then(|p| p.callback.clone()) else {
+            return;
+        };
+        match cb.call::<Option<bool>>((LV::Nil, LV::Nil)) {
+            Ok(Some(true)) => self.refresh_props(),
+            Ok(_) => {}
+            Err(e) => self.report(Err(e)),
+        }
+    }
+
+    /// script_tick + timers; `dt` in seconds.
+    pub fn tick(&mut self, dt: f64) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(f) = self.global_fn("script_tick") {
+            self.report(f.call::<()>(dt));
+        }
+        let due: Vec<Function> = {
+            let s = self.lua.app_data_ref::<State>().unwrap();
+            let now = s.now_ms();
+            let mut t = s.timers.borrow_mut();
+            t.retain(|x| !x.removed);
+            let mut due = Vec::new();
+            for x in t.iter_mut() {
+                if now >= x.next {
+                    x.next = (x.next + x.interval).max(now);
+                    due.push(x.f.clone());
+                }
+            }
+            due
+        };
+        for f in due {
+            self.report(f.call::<()>(()));
+        }
+    }
+
+    pub fn fire(&mut self, event: i64) {
+        let cbs: Vec<Function> = self
+            .lua
+            .app_data_ref::<State>()
+            .unwrap()
+            .events
+            .borrow()
+            .clone();
+        for f in cbs {
+            self.report(f.call::<()>(event));
+        }
+    }
+
+    /// script_save, then the settings to store.
+    pub fn save(&self) -> Map<String, Value> {
+        self.report(self.call("script_save", self.settings.clone()));
+        self.settings.values()
+    }
+
+    pub fn unload(&mut self) {
+        self.report(self.call("script_unload", self.settings.clone()));
+        if let Some(s) = self.lua.app_data_ref::<State>() {
+            s.timers.borrow_mut().clear();
+            s.events.borrow_mut().clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

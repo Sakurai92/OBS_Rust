@@ -17,6 +17,8 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-p
 
 [target.'cfg(windows)'.dependencies]
 obsr-win = { path = "../obsr-win" }
+obsr-script = { path = "../obsr-script" }
+parking_lot.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 raw-window-handle = "0.6"
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
