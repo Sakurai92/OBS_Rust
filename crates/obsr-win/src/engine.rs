@@ -1718,6 +1718,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 crate::compositor::ColorSpace::from_obs(&p.color_space),
                 p.full_range,
             );
+            comp.set_scale_type(&p.scale_type);
         }
         comp.convert_output();
         // ---- NVENC texture encoding (one session per output)

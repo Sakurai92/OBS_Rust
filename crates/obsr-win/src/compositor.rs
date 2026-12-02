@@ -76,6 +76,53 @@ float4 ps_copy(VOut i) : SV_Target { return float4(tex.Sample(samp, i.uv).rgb, 1
 float4 ps_copy_a(VOut i) : SV_Target { return tex.Sample(samp, i.uv); }
 float4 ps_copy_wrap(VOut i) : SV_Target { return tex.Sample(sampwrap, i.uv); }
 
+// Output downscale (OBS "縮小フィルタ"): fp0 = (src w, src h, mode, 0)
+// mode 1 bicubic (16 taps), 2 lanczos (36 taps), 3 area; fp1 = (dst w, dst h)
+float cubic_w(float x) {
+    x = abs(x);
+    // Catmull-Rom style (a = -0.5), like OBS' bicubic_scale.effect
+    if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
+    if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    return 0.0;
+}
+float lanczos_w(float x) {
+    x = abs(x);
+    if (x < 1e-5) return 1.0;
+    if (x >= 3.0) return 0.0;
+    float px = 3.14159265 * x;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+float4 ps_resample(VOut i) : SV_Target {
+    float2 src = fp0.xy;
+    float2 texel = 1.0 / src;
+    float2 pos = i.uv * src - 0.5;
+    float2 base = floor(pos);
+    float2 f = pos - base;
+    float4 acc = 0;
+    float wsum = 0;
+    if (fp0.z > 2.5) {
+        // area: average of the source texels the output pixel covers
+        float2 ratio = max(src / fp1.xy, 1.0);
+        float2 start = i.uv * src - ratio * 0.5;
+        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+            float2 p = start + (float2(x, y) + 0.5) * ratio / 4.0;
+            acc += tex.SampleLevel(samp, p * texel, 0);
+        }
+        return acc / 16.0;
+    }
+    int r = fp0.z > 1.5 ? 3 : 2;
+    for (int y = -r + 1; y <= r; y++) {
+        for (int x = -r + 1; x <= r; x++) {
+            float wx = r == 3 ? lanczos_w(x - f.x) : cubic_w(x - f.x);
+            float wy = r == 3 ? lanczos_w(y - f.y) : cubic_w(y - f.y);
+            float w = wx * wy;
+            acc += tex.SampleLevel(samp, (base + float2(x, y) + 0.5) * texel, 0) * w;
+            wsum += w;
+        }
+    }
+    return saturate(acc / max(wsum, 1e-5));
+}
+
 // RGB → YUV (OBS' color space / range): fp0 = Y coeffs + y scale,
 // fp1 = U coeffs + uv scale, fp2 = V coeffs + y offset
 float ps_y(VOut i) : SV_Target {
@@ -533,6 +580,7 @@ struct Shaders {
     ps_lut: ID3D11PixelShader,
     ps_deinterlace: ID3D11PixelShader,
     ps_matte: ID3D11PixelShader,
+    ps_resample: ID3D11PixelShader,
     ps_sharp: ID3D11PixelShader,
     ps_mask: ID3D11PixelShader,
     ps_transition: ID3D11PixelShader,
@@ -587,6 +635,9 @@ fn yuv_params(cs: ColorSpace, full: bool) -> PassCb {
 
 pub struct Compositor {
     color: PassCb,
+    /// 0 bilinear, 1 bicubic, 2 lanczos, 3 area (output downscale)
+    scale_mode: u32,
+    scaled: Option<Target>,
     dev: Device,
     sh: Shaders,
     cb: ID3D11Buffer,
@@ -699,6 +750,7 @@ impl Compositor {
             ps_lut: ps("ps_lut")?,
             ps_deinterlace: ps("ps_deinterlace")?,
             ps_matte: ps("ps_matte")?,
+            ps_resample: ps("ps_resample")?,
             ps_sharp: ps("ps_sharp")?,
             ps_mask: ps("ps_mask")?,
             ps_transition: ps("ps_transition")?,
@@ -710,6 +762,8 @@ impl Compositor {
             .unwrap_or_else(|| "data".into());
         Ok(Self {
             color: yuv_params(ColorSpace::Rec709, false),
+            scale_mode: 1,
+            scaled: None,
             sh,
             cb: buffer(std::mem::size_of::<ItemCb>())?,
             pass_cb: buffer(std::mem::size_of::<PassCb>())?,
@@ -1330,13 +1384,68 @@ impl Compositor {
         Ok(())
     }
 
+    /// OBS [Video] ScaleType for the canvas → output scaling.
+    pub fn set_scale_type(&mut self, t: &str) {
+        self.scale_mode = match t {
+            "bilinear" => 0,
+            "lanczos" => 2,
+            "area" => 3,
+            _ => 1,
+        };
+    }
+
+    /// The program canvas, resampled to the output size when it differs and a
+    /// filter other than bilinear is chosen (else the canvas itself).
+    fn output_source(&mut self) -> ID3D11ShaderResourceView {
+        let (ow, oh) = self.output;
+        if self.scale_mode == 0 || (ow, oh) == self.canvas {
+            self.scaled = None;
+            return self.program.srv.clone();
+        }
+        if self
+            .scaled
+            .as_ref()
+            .map(|t| (t.w, t.h) != (ow, oh))
+            .unwrap_or(true)
+        {
+            match Target::new(&self.dev, ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM) {
+                Ok(t) => self.scaled = Some(t),
+                Err(_) => return self.program.srv.clone(),
+            }
+        }
+        let (rtv, srv) = {
+            let t = self.scaled.as_ref().unwrap();
+            (t.rtv.clone(), t.srv.clone())
+        };
+        let mut cb = PassCb::default();
+        cb.fp[0] = [
+            self.canvas.0 as f32,
+            self.canvas.1 as f32,
+            self.scale_mode as f32,
+            0.0,
+        ];
+        cb.fp[1] = [ow as f32, oh as f32, 0.0, 0.0];
+        let vs = self.sh.vs_full.clone();
+        let src = self.program.srv.clone();
+        self.pass(
+            &vs,
+            &self.sh.ps_resample.clone(),
+            &[Some(src)],
+            &rtv,
+            ow,
+            oh,
+            Some(&cb),
+        );
+        srv
+    }
+
     pub fn set_color(&mut self, cs: ColorSpace, full_range: bool) {
         self.color = yuv_params(cs, full_range);
     }
 
     /// render_convert_texture: scale the program canvas to output size and convert to NV12 planes.
     pub fn convert_output(&mut self) {
-        let src = self.program.srv.clone();
+        let src = self.output_source();
         let vs = self.sh.vs_full.clone();
         let (y, uv) = (self.out_y.rtv.clone(), self.out_uv.rtv.clone());
         let cb = self.color;
@@ -1397,7 +1506,7 @@ impl Compositor {
             self.nv12 = Some((tex, y, uv));
         }
         let (tex, y, uv) = self.nv12.clone().unwrap();
-        let src = self.program.srv.clone();
+        let src = self.output_source();
         let vs = self.sh.vs_full.clone();
         let (w, h) = self.output;
         let cb = self.color;
