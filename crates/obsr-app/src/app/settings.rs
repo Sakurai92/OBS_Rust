@@ -237,6 +237,7 @@ impl App {
         obsr_win::d3d::ADAPTER_IDX.store(d.adapter.max(0) as u32, Ordering::Relaxed);
         self.paths.save_adapter(d.adapter.max(0) as u32);
         self.paths.save_hotkeys(&d.hotkeys);
+        self.general.hotkey_focus = d.general.hotkey_focus.clone();
         self.apply_hotkeys(&d.hotkeys);
         self.paths.save_websocket(&d.websocket);
         self.paths.save_general(&d.general);
@@ -244,6 +245,8 @@ impl App {
             crate::theme::request(&d.general.theme);
         }
         crate::theme::set_appearance(d.general.font_scale, d.general.density);
+        obsr_win::wasapi::DISABLE_DUCKING.store(d.general.disable_ducking, Ordering::Relaxed);
+        obsr_win::browser::HW_ACCEL.store(d.general.browser_hwaccel, Ordering::Relaxed);
         if self.general.priority != d.general.priority {
             obsr_win::engine::set_process_priority(&d.general.priority);
         }

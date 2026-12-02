@@ -161,6 +161,53 @@ pub fn ns_to_frames(sample_rate: u32, ns: u64) -> usize {
 pub struct Levels {
     pub peak_db: Vec<f32>,
     pub rms_db: Vec<f32>,
+    /// True peak (4x oversampled, OBS' "True Peak" meter type)
+    pub true_peak_db: Vec<f32>,
+}
+
+/// Inter-sample peak estimate: 4x oversampling with a Lanczos-windowed sinc
+/// (16 taps per phase), like OBS' true-peak meter.
+pub fn true_peak(x: &[f32], _prev: f32) -> f32 {
+    const A: isize = 8;
+    static TAPS: std::sync::OnceLock<[[f32; 16]; 3]> = std::sync::OnceLock::new();
+    let taps = TAPS.get_or_init(|| {
+        let mut t = [[0f32; 16]; 3];
+        for (k, ph) in [0.25f64, 0.5, 0.75].iter().enumerate() {
+            let mut sum = 0.0;
+            for j in 0..16 {
+                let d = (j as isize - (A - 1)) as f64 - ph; // tap at i + j - 7
+                let sinc = |v: f64| {
+                    if v.abs() < 1e-9 {
+                        1.0
+                    } else {
+                        (std::f64::consts::PI * v).sin() / (std::f64::consts::PI * v)
+                    }
+                };
+                let w = sinc(d) * sinc(d / A as f64);
+                t[k][j] = w as f32;
+                sum += w;
+            }
+            for j in 0..16 {
+                t[k][j] /= sum as f32;
+            }
+        }
+        t
+    });
+    let mut peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let n = x.len() as isize;
+    for i in 0..n - 1 {
+        for ph in taps {
+            let mut v = 0f32;
+            for (j, c) in ph.iter().enumerate() {
+                let k = i + j as isize - (A - 1);
+                if (0..n).contains(&k) {
+                    v += c * x[k as usize];
+                }
+            }
+            peak = peak.max(v.abs());
+        }
+    }
+    peak
 }
 
 /// Audio state of one source. Samples are planar f32 at the mixer's sample rate.
@@ -320,6 +367,9 @@ impl SourceAudio {
         let (bl, br) = balance_gains(self.balance);
         self.levels.peak_db.resize(self.channels, f32::NEG_INFINITY);
         self.levels.rms_db.resize(self.channels, f32::NEG_INFINITY);
+        self.levels
+            .true_peak_db
+            .resize(self.channels, f32::NEG_INFINITY);
         for ch in 0..self.channels {
             let g = vol
                 * if self.channels == 2 {
@@ -344,6 +394,7 @@ impl SourceAudio {
                 sum += (v * v) as f64;
             }
             self.levels.peak_db[ch] = mul_to_db(peak);
+            self.levels.true_peak_db[ch] = mul_to_db(true_peak(&out[start_point..], 0.0));
             self.levels.rms_db[ch] = mul_to_db(((sum / want as f64).sqrt()) as f32);
         }
         self.input_ts = Some(in_ts + frames_to_ns(sample_rate, want));
@@ -593,6 +644,17 @@ mod tests {
             }
         }
         assert!((db_to_mul(-6.0206) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn true_peak_finds_inter_sample_peaks() {
+        // a sine at fs/4 sampled at 45°: samples are ±0.707, the true peak is 1
+        let x: Vec<f32> = (0..64)
+            .map(|i| (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin())
+            .collect();
+        let sp = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let tp = true_peak(&x, 0.0);
+        assert!(sp < 0.72 && tp > 0.9, "sample {sp} true {tp}");
     }
 
     #[test]

@@ -2140,16 +2140,24 @@ fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
     out
 }
 
+/// Settings → Audio → low latency buffering mode (LowLatencyAudioBuffering; takes effect at start).
+pub static LOW_LATENCY_AUDIO: AtomicBool = AtomicBool::new(false);
+
 fn audio_thread(shared: &Arc<Shared>) {
     crate::wasapi::com_init();
     let p = shared.profile.lock().clone();
     let mut mixer = AudioMixer::new(p.sample_rate, p.channels);
     // ~3 ticks of buffering so device packets arrive before we mix them
-    const LATENCY_NS: u64 = 64_000_000;
-    mixer.set_start_time(now_ns().saturating_sub(LATENCY_NS));
+    // (about half of that in low latency mode, which may crackle with some devices)
+    let latency_ns: u64 = if LOW_LATENCY_AUDIO.load(Ordering::Relaxed) {
+        32_000_000
+    } else {
+        64_000_000
+    };
+    mixer.set_start_time(now_ns().saturating_sub(latency_ns));
     *shared.mixer.lock() = Some(mixer);
     let tick = shared.mixer.lock().as_ref().unwrap().tick_duration_ns();
-    let mut tick_end = now_ns().saturating_sub(LATENCY_NS) + tick;
+    let mut tick_end = now_ns().saturating_sub(latency_ns) + tick;
     let mut caps: HashMap<String, (String, WasapiCapture)> = HashMap::new();
     // media sources: audio session generation already connected to the mixer
     let mut media_sinks: HashMap<String, u64> = HashMap::new();
@@ -2158,7 +2166,7 @@ fn audio_thread(shared: &Arc<Shared>) {
     let rate = p.sample_rate;
 
     while !shared.stop.load(Ordering::Relaxed) {
-        sleep_until_ns(tick_end + LATENCY_NS);
+        sleep_until_ns(tick_end + latency_ns);
         tick_end += tick;
 
         // every ~100 ms: sync capture set and per-source settings
@@ -2386,8 +2394,16 @@ fn audio_thread(shared: &Arc<Shared>) {
                 }
                 None => monitor = None, // MEMORY: close the device when nothing is monitored
             }
+            let true_peak = shared.profile.lock().peak_meter == 1;
             for s in &m.sources {
-                levels.insert(s.name.clone(), s.levels.peak_db.clone());
+                levels.insert(
+                    s.name.clone(),
+                    if true_peak {
+                        s.levels.true_peak_db.clone()
+                    } else {
+                        s.levels.peak_db.clone()
+                    },
+                );
             }
         }
         *shared.levels.lock() = levels;

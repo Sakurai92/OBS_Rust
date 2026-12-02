@@ -44,6 +44,108 @@ pub struct BrowserSettings {
     pub css: String,
     /// "reroute_audio": own browser process so its audio can be captured alone
     pub reroute: bool,
+    /// "webpage_control_level" (0 none, 1 read OBS status, 2 read user info,
+    /// 3 basic, 4 advanced, 5 all)
+    pub control_level: u32,
+}
+
+// ------------------------------------------------------------ window.obsstudio
+
+/// The page API (obs-browser's window.obsstudio): calls go to the host
+/// through `chrome.webview.postMessage`, answers and events come back as
+/// web messages / injected events.
+pub const OBSSTUDIO_JS: &str = r#"(function(){
+if (window.obsstudio) return;
+var level = __LEVEL__, seq = 0, cbs = {};
+function call(fn, args, cb){ var id = ++seq; if (cb) cbs[id] = cb;
+  window.chrome.webview.postMessage({id:id, fn:fn, args:args||[]}); }
+window.chrome.webview.addEventListener('message', function(e){
+  var m = e.data; if (m && m.id && cbs[m.id]) { var f = cbs[m.id]; delete cbs[m.id]; try { f(m.result); } catch(x){} } });
+window.obsstudio = {
+  pluginVersion: '2.24.0',
+  getControlLevel: function(cb){ cb(level); },
+  getStatus: function(cb){ call('getStatus', [], cb); },
+  getScenes: function(cb){ call('getScenes', [], cb); },
+  getCurrentScene: function(cb){ call('getCurrentScene', [], cb); },
+  getTransitions: function(cb){ call('getTransitions', [], cb); },
+  getCurrentTransition: function(cb){ call('getCurrentTransition', [], cb); },
+  saveReplayBuffer: function(){ call('saveReplayBuffer'); },
+  startReplayBuffer: function(){ call('startReplayBuffer'); },
+  stopReplayBuffer: function(){ call('stopReplayBuffer'); },
+  setCurrentScene: function(n){ call('setCurrentScene', [n]); },
+  setCurrentTransition: function(n){ call('setCurrentTransition', [n]); },
+  startStreaming: function(){ call('startStreaming'); },
+  stopStreaming: function(){ call('stopStreaming'); },
+  startRecording: function(){ call('startRecording'); },
+  stopRecording: function(){ call('stopRecording'); },
+  pauseRecording: function(){ call('pauseRecording'); },
+  unpauseRecording: function(){ call('unpauseRecording'); },
+  startVirtualcam: function(){ call('startVirtualcam'); },
+  stopVirtualcam: function(){ call('stopVirtualcam'); },
+  onActiveChange: null,
+  onVisibilityChange: null
+};
+window.addEventListener('obsSourceActiveChanged', function(e){ if (window.obsstudio.onActiveChange) window.obsstudio.onActiveChange(e.detail.active); });
+window.addEventListener('obsSourceVisibleChanged', function(e){ if (window.obsstudio.onVisibilityChange) window.obsstudio.onVisibilityChange(e.detail.visible); });
+})();"#;
+
+/// Minimum control level of each API function (obs-browser browser-client.cpp).
+pub fn required_level(f: &str) -> u32 {
+    match f {
+        "getStatus" => 1,
+        "getScenes" | "getCurrentScene" | "getTransitions" | "getCurrentTransition" => 2,
+        "saveReplayBuffer" => 3,
+        "startReplayBuffer"
+        | "stopReplayBuffer"
+        | "setCurrentScene"
+        | "setCurrentTransition"
+        | "startRecording"
+        | "stopRecording"
+        | "pauseRecording"
+        | "unpauseRecording"
+        | "startVirtualcam"
+        | "stopVirtualcam" => 4,
+        "startStreaming" | "stopStreaming" => 5,
+        _ => 99,
+    }
+}
+
+type ApiFn = std::sync::Arc<dyn Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync>;
+
+fn api() -> &'static std::sync::Mutex<Option<ApiFn>> {
+    static A: std::sync::OnceLock<std::sync::Mutex<Option<ApiFn>>> = std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+/// The host side of window.obsstudio (set by the app): (function, args) → result.
+pub fn set_api(f: ApiFn) {
+    *api().lock().unwrap() = Some(f);
+}
+
+/// Pages to receive events: (thread id, queued scripts).
+#[allow(clippy::type_complexity)]
+fn pages() -> &'static std::sync::Mutex<Vec<(u32, std::sync::Arc<std::sync::Mutex<Vec<String>>>)>> {
+    static P: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(u32, std::sync::Arc<std::sync::Mutex<Vec<String>>>)>>,
+    > = std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+const WM_RUN_SCRIPTS: u32 = WM_APP + 21;
+
+/// Fire an obs-browser event (obsSceneChanged, obsStreamingStarted, ...) in every page.
+pub fn dispatch_event(name: &str, detail: serde_json::Value) {
+    let js = format!(
+        "window.dispatchEvent(new CustomEvent({}, {{detail: {}}}));",
+        serde_json::to_string(name).unwrap_or_default(),
+        detail
+    );
+    for (tid, q) in pages().lock().unwrap().iter() {
+        q.lock().unwrap().push(js.clone());
+        unsafe {
+            let _ = PostThreadMessageW(*tid, WM_RUN_SCRIPTS, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 impl BrowserSettings {
@@ -73,6 +175,11 @@ impl BrowserSettings {
                 .get("reroute_audio")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            control_level: s
+                .get("webpage_control_level")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .min(5) as u32,
         }
     }
 }
@@ -173,6 +280,17 @@ impl VideoInput for BrowserSource {
     }
 }
 
+/// Settings → Advanced → Sources → browser hardware acceleration (BrowserHWAccel).
+pub static HW_ACCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn env_options() -> webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions {
+    let o = webview2_com::CoreWebView2EnvironmentOptions::default();
+    if !HW_ACCEL.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe { o.set_additional_browser_arguments("--disable-gpu".to_string()) };
+    }
+    o.into()
+}
+
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     DefWindowProcW(h, m, w, l)
 }
@@ -236,8 +354,13 @@ unsafe fn run(
     let (etx, erx) = mpsc::channel();
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| {
-            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &data, None, &handler)
-                .map_err(webview2_com::Error::WindowsError)
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &data,
+                &env_options(),
+                &handler,
+            )
+            .map_err(webview2_com::Error::WindowsError)
         }),
         Box::new(move |err, env| {
             err?;
@@ -297,6 +420,56 @@ unsafe fn run(
         let _ =
             webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(css_script(&cfg.css)), None);
     }
+    // window.obsstudio
+    let _ = webview.AddScriptToExecuteOnDocumentCreated(
+        &HSTRING::from(OBSSTUDIO_JS.replace("__LEVEL__", &cfg.control_level.to_string())),
+        None,
+    );
+    let level = cfg.control_level;
+    let handler = webview2_com::WebMessageReceivedEventHandler::create(Box::new(
+        move |wv: Option<ICoreWebView2>, args: Option<ICoreWebView2WebMessageReceivedEventArgs>| {
+            let (Some(wv), Some(args)) = (wv, args) else {
+                return Ok(());
+            };
+            let mut p = windows::core::PWSTR::null();
+            args.WebMessageAsJson(&mut p)?;
+            let text = webview2_com::take_pwstr(p);
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Ok(());
+            };
+            let f = msg
+                .get("fn")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let fargs = msg.get("args").cloned().unwrap_or(serde_json::Value::Null);
+            if level < required_level(&f) {
+                log::warn!("browser page: {f} needs a higher control level");
+                return Ok(());
+            }
+            let host = api().lock().unwrap().clone();
+            let result = match host {
+                Some(h) if f.starts_with("get") => h(&f, &fargs),
+                Some(h) => {
+                    // actions may take a while (starting outputs): not on the page thread
+                    std::thread::spawn(move || {
+                        h(&f, &fargs);
+                    });
+                    serde_json::Value::Null
+                }
+                None => serde_json::Value::Null,
+            };
+            let reply = serde_json::json!({"id": id, "result": result}).to_string();
+            let _ = wv.PostWebMessageAsJson(&HSTRING::from(reply));
+            Ok(())
+        },
+    ));
+    let mut token = windows::Win32::System::WinRT::EventRegistrationToken::default();
+    let _ = webview.add_WebMessageReceived(&handler, &mut token);
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let tid = GetCurrentThreadId();
+    pages().lock().unwrap().push((tid, queue.clone()));
     if !cfg.url.is_empty() {
         webview
             .Navigate(&HSTRING::from(cfg.url.as_str()))
@@ -307,9 +480,16 @@ unsafe fn run(
 
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if msg.hwnd.0.is_null() && msg.message == WM_RUN_SCRIPTS {
+            for js in std::mem::take(&mut *queue.lock().unwrap()) {
+                let _ = webview.ExecuteScript(&HSTRING::from(js), None);
+            }
+            continue;
+        }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    pages().lock().unwrap().retain(|(t, _)| *t != tid);
     let _ = controller.Close();
     let _ = DestroyWindow(hwnd);
     Ok(())
@@ -431,8 +611,13 @@ unsafe fn run_window(title: &str, url: &str) -> Result<(), String> {
     let (etx, erx) = mpsc::channel();
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| {
-            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &data, None, &handler)
-                .map_err(webview2_com::Error::WindowsError)
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &data,
+                &env_options(),
+                &handler,
+            )
+            .map_err(webview2_com::Error::WindowsError)
         }),
         Box::new(move |err, env| {
             err?;

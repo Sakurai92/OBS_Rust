@@ -803,7 +803,9 @@ impl App {
                 7 => self.with_coll(|c| move_in(&mut c.scene_order, &name, -1)),
                 8 => self.with_coll(|c| move_in(&mut c.scene_order, &name, 1)),
                 0 if name != current => self.select_scene(&name),
-                1 if studio => self.engine.transition_to(&name),
+                1 if studio && self.general.transition_on_dblclick => {
+                    self.engine.transition_to(&name)
+                }
                 2 => self.rename = Some((name.clone(), name)),
                 3 => self.remove_scene(&name),
                 4 => {
@@ -1231,7 +1233,37 @@ impl App {
             }
             v
         };
-        let levels = self.engine.shared.levels.lock().clone();
+        let raw_levels = self.engine.shared.levels.lock().clone();
+        // VolumeMeter: decay at MeterDecayRate dB/s, peak hold for 20 s
+        let decay = self.engine.shared.profile.lock().meter_decay as f32;
+        let now = Instant::now();
+        let dt = self
+            .meter_time
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.0)
+            .min(0.5);
+        self.meter_time = Some(now);
+        let mut levels: std::collections::HashMap<String, Vec<(f32, f32)>> =
+            std::collections::HashMap::new();
+        for (name, pk) in &raw_levels {
+            let st = self.meter_state.entry(name.clone()).or_default();
+            st.resize(pk.len(), (f32::NEG_INFINITY, f32::NEG_INFINITY, now));
+            let mut out = Vec::new();
+            for (c, v) in pk.iter().enumerate() {
+                let (disp, hold, at) = &mut st[c];
+                *disp = if *v >= *disp {
+                    *v
+                } else {
+                    (*disp - decay * dt).max(*v)
+                };
+                if *v >= *hold || now.duration_since(*at).as_secs_f32() > 20.0 {
+                    *hold = *v;
+                    *at = now;
+                }
+                out.push((*disp, *hold));
+            }
+            levels.insert(name.clone(), out);
+        }
         let fader = self.fader;
         let mut changes: Vec<(String, Option<f32>, Option<bool>, Option<i64>)> = Vec::new();
         let mut menu: Vec<(String, u8)> = Vec::new();
@@ -1259,6 +1291,7 @@ impl App {
                         ui.horizontal_top(|ui| {
                             for (s, global) in &list {
                                 let peaks = levels.get(&s.name).cloned().unwrap_or_default();
+                                let colors = mixer_colors(&self.general);
                                 let h = ui.available_height().max(200.0);
                                 let (r, _) =
                                     ui.allocate_exact_size(EVec2::new(91.0, h), Sense::hover());
@@ -1268,6 +1301,7 @@ impl App {
                                     s,
                                     *global,
                                     &peaks,
+                                    colors,
                                     fader,
                                     &mut changes,
                                     &mut menu,
@@ -1356,7 +1390,8 @@ impl App {
         r: Rect,
         s: &Source,
         global: bool,
-        peaks: &[f32],
+        peaks: &[(f32, f32)],
+        colors: [Color32; 6],
         fader: FaderType,
         changes: &mut Vec<(String, Option<f32>, Option<bool>, Option<i64>)>,
         menu: &mut Vec<(String, u8)>,
@@ -1523,7 +1558,9 @@ impl App {
                 WHITE4,
             )
         } else {
-            (GREEN5, YELLOW5, RED5, GREEN2, YELLOW2, RED2)
+            (
+                colors[0], colors[1], colors[2], colors[3], colors[4], colors[5],
+            )
         };
         for c in 0..ch {
             let bx = x0 + 37.0 + c as f32 * 7.0;
@@ -1537,7 +1574,25 @@ impl App {
             seg(-60.0, -20.0, bg_n);
             seg(-20.0, -9.0, bg_w);
             seg(-9.0, 0.0, bg_e);
-            let pk = peaks.get(c).copied().unwrap_or(f32::NEG_INFINITY);
+            let (pk, hold) = peaks
+                .get(c)
+                .copied()
+                .unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
+            if hold > -60.0 {
+                // peak hold indicator
+                let hy = y_of(hold.min(0.0));
+                let col = if hold > -9.0 {
+                    fg_e
+                } else if hold > -20.0 {
+                    fg_w
+                } else {
+                    fg_n
+                };
+                p.line_segment(
+                    [Pos2::new(bx, hy), Pos2::new(bx + 6.0, hy)],
+                    Stroke::new(1.0, col),
+                );
+            }
             if pk > -60.0 {
                 seg(-60.0, pk.min(-20.0), fg_n);
                 if pk > -20.0 {
@@ -2589,4 +2644,21 @@ pub(super) fn spin_box(
         icons::img(icon, 10.0).paint_at(ui, Rect::from_center_size(r.center(), EVec2::splat(10.0)));
     }
     changed
+}
+
+/// Mixer meter colours (background green/yellow/red, active green/yellow/red),
+/// with Settings → Accessibility overrides.
+pub(super) fn mixer_colors(g: &crate::paths::GeneralSettings) -> [Color32; 6] {
+    if !g.a11y_override {
+        return [GREEN5, YELLOW5, RED5, GREEN2, YELLOW2, RED2];
+    }
+    let c = |i: usize| {
+        let v = g.a11y_colors[i];
+        Color32::from_rgb(
+            (v & 0xff) as u8,
+            (v >> 8 & 0xff) as u8,
+            (v >> 16 & 0xff) as u8,
+        )
+    };
+    [c(3), c(4), c(5), c(6), c(7), c(8)]
 }

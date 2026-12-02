@@ -42,6 +42,8 @@ pub mod nvfx;
 #[cfg(windows)]
 pub mod sources;
 #[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
 pub mod virtualcam;
 #[cfg(windows)]
 pub mod vst;

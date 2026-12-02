@@ -453,7 +453,17 @@ struct App {
     general: crate::paths::GeneralSettings,
     /// Pending confirmation (OBS' "配信開始？" etc.): (output, starting).
     confirm: Option<(OutputKind, bool)>,
+    exit_confirm: bool,
+    exit_confirmed: bool,
+    /// mixer meters: per source/channel (shown dB, held peak, hold start)
+    meter_state: std::collections::HashMap<String, Vec<(f32, f32, Instant)>>,
+    meter_time: Option<Instant>,
+    page_state: Option<PageState>,
     hidden_from_capture: Option<bool>,
+    /// Settings → General → System tray
+    tray: Option<obsr_win::tray::Tray>,
+    tray_menu_at: Option<Instant>,
+    tray_first_frame: bool,
     /// Outputs started automatically with the stream.
     auto_started: Vec<OutputKind>,
     /// Source as it was when its properties opened (キャンセル restores it).
@@ -483,6 +493,12 @@ impl App {
             collection.current_transition = "Fade".into();
         }
         obsr_win::d3d::ADAPTER_IDX.store(paths.load_adapter(), Ordering::Relaxed);
+        {
+            let g = paths.load_general();
+            obsr_win::engine::LOW_LATENCY_AUDIO.store(g.low_latency_audio, Ordering::Relaxed);
+            obsr_win::wasapi::DISABLE_DUCKING.store(g.disable_ducking, Ordering::Relaxed);
+            obsr_win::browser::HW_ACCEL.store(g.browser_hwaccel, Ordering::Relaxed);
+        }
         let engine = Arc::new(Engine::start(collection, profile));
         let mut app = Self {
             engine,
@@ -560,12 +576,22 @@ impl App {
             general: Default::default(),
             confirm: None,
             hidden_from_capture: None,
+            exit_confirm: false,
+            exit_confirmed: false,
+            meter_state: std::collections::HashMap::new(),
+            meter_time: None,
+            page_state: None,
+            tray: None,
+            tray_menu_at: None,
+            tray_first_frame: true,
             auto_started: Vec::new(),
             props_orig: None,
         };
         app.profile_name = app.paths.profile_name();
         app.general = app.paths.load_general();
         crate::theme::set_appearance(app.general.font_scale, app.general.density);
+        app.open_saved_projectors();
+        app.install_browser_api();
         crate::theme::request(&app.general.theme);
         if app.general.priority != "Normal" {
             obsr_win::engine::set_process_priority(&app.general.priority);
@@ -624,9 +650,17 @@ impl App {
         let rx = std::mem::replace(&mut hk.events, std::sync::mpsc::channel().1);
         let weak: Weak<Engine> = Arc::downgrade(&self.engine);
         let actions: Vec<String> = binds.iter().map(|(a, _)| a.clone()).collect();
+        let focus_mode = self.general.hotkey_focus.clone();
         std::thread::spawn(move || {
             while let Ok((i, pressed)) = rx.recv() {
                 let Some(engine) = weak.upgrade() else { break };
+                // Advanced → hotkey focus behaviour
+                if focus_mode != "NeverDisableHotkeys" {
+                    let focused = app_focused();
+                    if (focus_mode == "DisableHotkeysInFocus") == focused {
+                        continue;
+                    }
+                }
                 let Some(action) = actions.get(i) else {
                     continue;
                 };
@@ -966,11 +1000,38 @@ impl App {
 
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         if self.studio() {
+            use crate::locale::tr;
             let w = ui.available_width();
             let h = ui.available_height();
+            let labels = self.general.studio_labels;
+            if self.general.portrait_layout {
+                // Settings → General → Studio mode → portrait (vertical) layout
+                ui.vertical(|ui| {
+                    ui.allocate_ui(EVec2::new(w, h / 2.0 - 40.0), |ui| {
+                        if labels {
+                            ui.vertical_centered(|ui| ui.strong(tr("StudioMode.Preview")));
+                        }
+                        let t = self.studio_tex.clone();
+                        self.canvas_view(ui, t.as_ref(), true);
+                    });
+                    ui.allocate_ui(EVec2::new(w, 80.0), |ui| {
+                        ui.horizontal_centered(|ui| self.studio_controls(ui));
+                    });
+                    ui.allocate_ui(EVec2::new(w, ui.available_height()), |ui| {
+                        if labels {
+                            ui.vertical_centered(|ui| ui.strong(tr("StudioMode.Program")));
+                        }
+                        let t = self.preview.clone();
+                        self.canvas_view(ui, t.as_ref(), false);
+                    });
+                });
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.allocate_ui(EVec2::new(w / 2.0 - 45.0, h), |ui| {
-                    ui.vertical_centered(|ui| ui.strong("プレビュー"));
+                    if labels {
+                        ui.vertical_centered(|ui| ui.strong(tr("StudioMode.Preview")));
+                    }
                     let t = self.studio_tex.clone();
                     self.canvas_view(ui, t.as_ref(), true);
                 });
@@ -980,7 +1041,9 @@ impl App {
                     self.studio_controls(ui);
                 });
                 ui.allocate_ui(EVec2::new(ui.available_width(), h), |ui| {
-                    ui.vertical_centered(|ui| ui.strong("番組"));
+                    if labels {
+                        ui.vertical_centered(|ui| ui.strong(tr("StudioMode.Program")));
+                    }
                     let t = self.preview.clone();
                     self.canvas_view(ui, t.as_ref(), false);
                 });
@@ -1259,6 +1322,30 @@ impl App {
         );
         let painter = ui.painter_at(outer);
         painter.rect_filled(outer, 0.0, crate::theme::BG_PREVIEW());
+        let preview_on = self.engine.shared.preview_enabled.load(Ordering::Relaxed);
+        if editable && !preview_on {
+            // OBS: "プレビューは現在無効です" (enable it from the context menu)
+            painter.text(
+                outer.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::locale::tr("Basic.Main.PreviewDisabled"),
+                egui::FontId::proportional(crate::theme::FONT_BASE()),
+                crate::theme::TEXT(),
+            );
+            resp.context_menu(|ui| {
+                if ui
+                    .button(crate::locale::tr("Basic.Main.PreviewConextMenu.Enable"))
+                    .clicked()
+                {
+                    self.engine
+                        .shared
+                        .preview_enabled
+                        .store(true, Ordering::Relaxed);
+                    ui.close();
+                }
+            });
+            return;
+        }
         match tex {
             Some(t) => {
                 painter.image(
@@ -1286,6 +1373,121 @@ impl App {
         }
         let to_canvas = |p: Pos2| Vec2::new((p.x - rect.min.x) / scale, (p.y - rect.min.y) / scale);
         let to_screen = |v: Vec2| Pos2::new(rect.min.x + v.x * scale, rect.min.y + v.y * scale);
+        // accessibility colour overrides: selection (red), crop (green), hover/bounds (blue)
+        let (sel_red, sel_green, sel_blue) = {
+            let g = &self.general;
+            let c = |i: usize, d: Color32| {
+                if g.a11y_override {
+                    let v = g.a11y_colors[i];
+                    Color32::from_rgb(
+                        (v & 0xff) as u8,
+                        (v >> 8 & 0xff) as u8,
+                        (v >> 16 & 0xff) as u8,
+                    )
+                } else {
+                    d
+                }
+            };
+            (
+                c(0, Color32::from_rgb(255, 64, 64)),
+                c(1, Color32::from_rgb(0, 200, 0)),
+                c(2, Color32::from_rgb(0, 127, 255)),
+            )
+        };
+        // safe areas (EBU R 95: action safe 3.5 %, graphics safe 5 %, 4:3 safe, centre marks)
+        if self.general.safe_areas {
+            let st = Stroke::new(1.0, Color32::from_gray(200));
+            let inset = |fx: f32, fy: f32| {
+                Rect::from_min_max(
+                    to_screen(Vec2::new(cw * fx, ch * fy)),
+                    to_screen(Vec2::new(cw * (1.0 - fx), ch * (1.0 - fy))),
+                )
+            };
+            painter.rect_stroke(inset(0.035, 0.035), 0.0, st, egui::StrokeKind::Inside);
+            painter.rect_stroke(inset(0.05, 0.05), 0.0, st, egui::StrokeKind::Inside);
+            let w43 = ch * 4.0 / 3.0 * 0.9;
+            let x0 = (cw - w43) / 2.0;
+            painter.rect_stroke(
+                Rect::from_min_max(
+                    to_screen(Vec2::new(x0, ch * 0.05)),
+                    to_screen(Vec2::new(x0 + w43, ch * 0.95)),
+                ),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            let c = to_screen(Vec2::new(cw / 2.0, ch / 2.0));
+            let l = 0.02 * ch * scale;
+            for (a, b) in [
+                (
+                    to_screen(Vec2::new(0.0, ch / 2.0)),
+                    to_screen(Vec2::new(cw * 0.035, ch / 2.0)),
+                ),
+                (
+                    to_screen(Vec2::new(cw * 0.965, ch / 2.0)),
+                    to_screen(Vec2::new(cw, ch / 2.0)),
+                ),
+                (
+                    to_screen(Vec2::new(cw / 2.0, 0.0)),
+                    to_screen(Vec2::new(cw / 2.0, ch * 0.035)),
+                ),
+                (
+                    to_screen(Vec2::new(cw / 2.0, ch * 0.965)),
+                    to_screen(Vec2::new(cw / 2.0, ch)),
+                ),
+                (c - EVec2::new(l, 0.0), c + EVec2::new(l, 0.0)),
+                (c - EVec2::new(0.0, l), c + EVec2::new(0.0, l)),
+            ] {
+                painter.line_segment([a, b], st);
+            }
+        }
+        // overflow: outline the parts of items outside the canvas (OverflowAlwaysVisible,
+        // or the selected item unless OverflowSelectionHidden), never with OverflowHidden
+        if !self.general.overflow_hidden {
+            let c = self.engine.shared.collection.lock();
+            if let Some(sc) = c.scene(&c.current_scene) {
+                for it in sc.items.iter().filter(|i| i.visible) {
+                    let sel = Some(it.id) == self.selected_item;
+                    if !(self.general.overflow_always
+                        || (sel && !self.general.overflow_selection_hidden))
+                    {
+                        continue;
+                    }
+                    let (lo, hi) = item_box(it);
+                    if lo.x >= 0.0 && lo.y >= 0.0 && hi.x <= cw && hi.y <= ch {
+                        continue;
+                    }
+                    let r = Rect::from_min_max(to_screen(lo), to_screen(hi));
+                    painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(128, 128, 128, 24));
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        Stroke::new(1.0, Color32::from_gray(140)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        // hover box (blue) like OBS
+        if let Some(hp) = resp.hover_pos().filter(|_| self.drag.is_none()) {
+            let cp = to_canvas(hp);
+            let c = self.engine.shared.collection.lock();
+            if let Some(it) = c
+                .scene(&c.current_scene)
+                .and_then(|s| s.items.iter().rev().find(|i| i.visible && i.contains(cp)))
+            {
+                if Some(it.id) != self.selected_item {
+                    let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+                        .iter()
+                        .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
+                        .collect();
+                    for i in 0..4 {
+                        painter
+                            .line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.0, sel_blue));
+                    }
+                }
+            }
+        }
 
         // handle under the pointer (selected item only)
         let handle_at = |app: &Self, p: Pos2| -> Option<DragMode> {
@@ -1527,7 +1729,32 @@ impl App {
                         .iter()
                         .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
                         .collect();
-                    let red = Color32::from_rgb(255, 64, 64);
+                    let red = sel_red;
+                    // spacing helpers: distance from the box to the canvas edges
+                    if self.general.spacing_helpers && it.rot == 0.0 {
+                        let (lo, hi) = item_box(it);
+                        let mid = Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+                        let col = sel_red.gamma_multiply(0.8);
+                        let font = egui::FontId::proportional(crate::theme::FONT_SMALL());
+                        let mut guide = |a: Vec2, b: Vec2, d: f32| {
+                            if d <= 0.0 {
+                                return;
+                            }
+                            let (pa, pb) = (to_screen(a), to_screen(b));
+                            painter.line_segment([pa, pb], Stroke::new(1.0, col));
+                            painter.text(
+                                pa + (pb - pa) / 2.0 + EVec2::new(4.0, -4.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("{}px", d.round()),
+                                font.clone(),
+                                col,
+                            );
+                        };
+                        guide(Vec2::new(0.0, mid.y), Vec2::new(lo.x, mid.y), lo.x);
+                        guide(Vec2::new(hi.x, mid.y), Vec2::new(cw, mid.y), cw - hi.x);
+                        guide(Vec2::new(mid.x, 0.0), Vec2::new(mid.x, lo.y), lo.y);
+                        guide(Vec2::new(mid.x, hi.y), Vec2::new(mid.x, ch), ch - hi.y);
+                    }
                     for i in 0..4 {
                         painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, red));
                     }
@@ -1550,7 +1777,7 @@ impl App {
                     }
                     // crop edges are drawn green, like OBS
                     if it.crop != Crop::default() {
-                        let g = Color32::from_rgb(0, 200, 0);
+                        let g = sel_green;
                         let sides = [
                             (it.crop.top > 0, 0, 1),
                             (it.crop.right > 0, 1, 2),
@@ -1573,6 +1800,13 @@ impl App {
                 let scene = self.engine.shared.collection.lock().current_scene.clone();
                 ui.menu_button(tr("Add"), |ui| self.add_source_menu(ui, &scene));
                 ui.separator();
+                if ui.button(tr("Basic.Main.Preview.Disable")).clicked() {
+                    self.engine
+                        .shared
+                        .preview_enabled
+                        .store(false, Ordering::Relaxed);
+                    ui.close();
+                }
                 if ui
                     .checkbox(
                         &mut self.preview_locked,
@@ -2236,6 +2470,54 @@ impl App {
                 self.confirm = None;
                 if a {
                     self.toggle_output_now(kind);
+                }
+            }
+        }
+        // Advanced → "終了時に確認する" while outputs are active (ConfirmExit)
+        if ctx.input(|i| i.viewport().close_requested()) && !self.exit_confirmed {
+            let active = [
+                OutputKind::Streaming,
+                OutputKind::Recording,
+                OutputKind::ReplayBuffer,
+            ]
+            .iter()
+            .any(|k| self.engine.is_active(*k))
+                || self.engine.virtualcam_active();
+            if active && self.general.confirm_exit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_confirm = true;
+                obsr_win::tray::set_main_visible(true);
+            }
+        }
+        if self.exit_confirm {
+            use crate::locale::tr;
+            let mut answer = None;
+            egui::Modal::new(egui::Id::new("obs-confirm-exit")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(egui::RichText::new(tr("ConfirmExit.Title")).strong());
+                ui.add_space(6.0);
+                ui.label(tr("ConfirmExit.Text"));
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(tr("No")).min_size(EVec2::new(80.0, 26.0)))
+                        .clicked()
+                    {
+                        answer = Some(false);
+                    }
+                    if ui
+                        .add(egui::Button::new(tr("Yes")).min_size(EVec2::new(80.0, 26.0)))
+                        .clicked()
+                    {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                self.exit_confirm = false;
+                if a {
+                    self.exit_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -3581,6 +3863,352 @@ fn item_box(it: &obsr_core::SceneItem) -> (Vec2, Vec2) {
 
 /// "スクリーンキャプチャからOBSウィンドウを非表示にする":
 /// SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE), as OBS does.
+/// Is one of this process' windows in the foreground?
+fn app_focused() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// Output/scene state as seen by browser pages (obs-browser events).
+#[derive(Clone, Default, PartialEq)]
+struct PageState {
+    streaming: bool,
+    recording: bool,
+    paused: bool,
+    replay: bool,
+    vcam: bool,
+    scene: String,
+    transition: String,
+}
+
+impl App {
+    /// window.obsstudio for browser sources (obs-browser's JS API).
+    fn install_browser_api(&mut self) {
+        let weak = Arc::downgrade(&self.engine);
+        obsr_win::browser::set_api(Arc::new(move |f, args| {
+            use serde_json::json;
+            let Some(e) = weak.upgrade() else {
+                return serde_json::Value::Null;
+            };
+            let arg0 = args
+                .get(0)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match f {
+                "getStatus" => json!({
+                    "recording": e.is_active(OutputKind::Recording),
+                    "recordingPaused": e.recording_paused(),
+                    "replaybuffer": e.is_active(OutputKind::ReplayBuffer),
+                    "streaming": e.is_active(OutputKind::Streaming),
+                    "virtualcam": e.virtualcam_active(),
+                }),
+                "getScenes" => json!(e.shared.collection.lock().scene_order.clone()),
+                "getCurrentScene" => {
+                    let name = e.shared.collection.lock().current_program_scene.clone();
+                    let p = e.shared.profile.lock();
+                    json!({"name": name, "width": p.base_width, "height": p.base_height})
+                }
+                "getTransitions" => json!(e
+                    .shared
+                    .collection
+                    .lock()
+                    .transitions
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>()),
+                "getCurrentTransition" => {
+                    json!(e.shared.collection.lock().current_transition.clone())
+                }
+                "saveReplayBuffer" => {
+                    run_action(&e, "replay_save");
+                    serde_json::Value::Null
+                }
+                "startReplayBuffer" => {
+                    run_action(&e, "replay_start");
+                    serde_json::Value::Null
+                }
+                "stopReplayBuffer" => {
+                    run_action(&e, "replay_stop");
+                    serde_json::Value::Null
+                }
+                "startStreaming" => {
+                    run_action(&e, "stream_start");
+                    serde_json::Value::Null
+                }
+                "stopStreaming" => {
+                    run_action(&e, "stream_stop");
+                    serde_json::Value::Null
+                }
+                "startRecording" => {
+                    run_action(&e, "record_start");
+                    serde_json::Value::Null
+                }
+                "stopRecording" => {
+                    run_action(&e, "record_stop");
+                    serde_json::Value::Null
+                }
+                "pauseRecording" => {
+                    run_action(&e, "pause");
+                    serde_json::Value::Null
+                }
+                "unpauseRecording" => {
+                    run_action(&e, "unpause");
+                    serde_json::Value::Null
+                }
+                "startVirtualcam" => {
+                    run_action(&e, "vcam_start");
+                    serde_json::Value::Null
+                }
+                "stopVirtualcam" => {
+                    run_action(&e, "vcam_stop");
+                    serde_json::Value::Null
+                }
+                "setCurrentScene" => {
+                    if e.shared.collection.lock().scene(&arg0).is_some() {
+                        run_action(&e, &format!("scene:{arg0}"));
+                    }
+                    serde_json::Value::Null
+                }
+                "setCurrentTransition" => {
+                    let mut c = e.shared.collection.lock();
+                    if c.transitions.iter().any(|t| t.name == arg0) {
+                        c.current_transition = arg0;
+                    }
+                    serde_json::Value::Null
+                }
+                _ => serde_json::Value::Null,
+            }
+        }));
+    }
+
+    /// Fire obs-browser's page events when outputs / the scene change.
+    fn browser_events(&mut self) {
+        use serde_json::json;
+        let e = &self.engine;
+        let (scene, transition) = {
+            let c = e.shared.collection.lock();
+            (
+                c.current_program_scene.clone(),
+                c.current_transition.clone(),
+            )
+        };
+        let now = PageState {
+            streaming: e.is_active(OutputKind::Streaming),
+            recording: e.is_active(OutputKind::Recording),
+            paused: e.recording_paused(),
+            replay: e.is_active(OutputKind::ReplayBuffer),
+            vcam: e.virtualcam_active(),
+            scene,
+            transition,
+        };
+        let Some(prev) = self.page_state.replace(now.clone()) else {
+            return;
+        };
+        if prev == now {
+            return;
+        }
+        let ev = |name: &str, d: serde_json::Value| obsr_win::browser::dispatch_event(name, d);
+        let onoff = |a: bool, b: bool, on: &str, off: &str| {
+            if !a && b {
+                ev(on, serde_json::Value::Null);
+            } else if a && !b {
+                ev(off, serde_json::Value::Null);
+            }
+        };
+        onoff(
+            prev.streaming,
+            now.streaming,
+            "obsStreamingStarted",
+            "obsStreamingStopped",
+        );
+        onoff(
+            prev.recording,
+            now.recording,
+            "obsRecordingStarted",
+            "obsRecordingStopped",
+        );
+        onoff(
+            prev.paused,
+            now.paused,
+            "obsRecordingPaused",
+            "obsRecordingUnpaused",
+        );
+        onoff(
+            prev.replay,
+            now.replay,
+            "obsReplaybufferStarted",
+            "obsReplaybufferStopped",
+        );
+        onoff(
+            prev.vcam,
+            now.vcam,
+            "obsVirtualcamStarted",
+            "obsVirtualcamStopped",
+        );
+        if prev.scene != now.scene {
+            let p = e.shared.profile.lock();
+            ev(
+                "obsSceneChanged",
+                json!({"name": now.scene, "width": p.base_width, "height": p.base_height}),
+            );
+        }
+        if prev.transition != now.transition {
+            ev("obsTransitionChanged", json!({"name": now.transition}));
+        }
+    }
+}
+
+fn main_hwnd(frame: &eframe::Frame) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get() as isize,
+        _ => 0,
+    }
+}
+
+impl App {
+    /// OBSBasic::SystemTray: icon, menu, minimize to tray, start minimized.
+    fn update_tray(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        use crate::locale::tr;
+        use obsr_win::tray::{MenuItem, Tray};
+        if !self.general.sys_tray {
+            if self.tray.take().is_some() {
+                self.tray_menu_at = None;
+            }
+            self.tray_first_frame = false;
+            return;
+        }
+        if self.tray.is_none() {
+            let weak = Arc::downgrade(&self.engine);
+            let on_cmd: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |id| {
+                let Some(e) = weak.upgrade() else { return };
+                match id {
+                    2 => run_action(&e, "stream"),
+                    3 => run_action(&e, "record"),
+                    4 => run_action(&e, "replay"),
+                    5 => {
+                        if e.virtualcam_active() {
+                            e.stop_virtualcam();
+                        } else if let Err(m) = e.start_virtualcam() {
+                            e.shared.messages.lock().push(m);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            self.tray = Some(Tray::start("OBS_Rust", main_hwnd(frame), on_cmd));
+        }
+        let Some(tray) = &self.tray else { return };
+        if self
+            .tray_menu_at
+            .map(|t| t.elapsed().as_millis() > 500)
+            .unwrap_or(true)
+        {
+            self.tray_menu_at = Some(Instant::now());
+            let e = &self.engine;
+            let item = |id: u32, label: &str| MenuItem {
+                id,
+                label: label.to_string(),
+                checked: false,
+                enabled: true,
+            };
+            let sep = MenuItem {
+                id: 0,
+                label: String::new(),
+                checked: false,
+                enabled: true,
+            };
+            let visible = obsr_win::tray::main_visible();
+            let streaming = e.is_active(OutputKind::Streaming);
+            let recording = e.is_active(OutputKind::Recording);
+            let replay = e.is_active(OutputKind::ReplayBuffer);
+            let mut menu = vec![
+                item(
+                    obsr_win::tray::SHOW_HIDE,
+                    tr(if visible {
+                        "Basic.SystemTray.Hide"
+                    } else {
+                        "Basic.SystemTray.Show"
+                    }),
+                ),
+                sep.clone(),
+                item(
+                    2,
+                    tr(if streaming {
+                        "Basic.Main.StopStreaming"
+                    } else {
+                        "Basic.Main.StartStreaming"
+                    }),
+                ),
+                item(
+                    3,
+                    tr(if recording {
+                        "Basic.Main.StopRecording"
+                    } else {
+                        "Basic.Main.StartRecording"
+                    }),
+                ),
+            ];
+            if self.engine.shared.profile.lock().replay_buffer_enabled {
+                menu.push(item(
+                    4,
+                    tr(if replay {
+                        "Basic.Main.StopReplayBuffer"
+                    } else {
+                        "Basic.Main.StartReplayBuffer"
+                    }),
+                ));
+            }
+            menu.push(item(
+                5,
+                tr(if e.virtualcam_active() {
+                    "Basic.Main.StopVirtualCam"
+                } else {
+                    "Basic.Main.StartVirtualCam"
+                }),
+            ));
+            menu.push(sep);
+            menu.push(item(obsr_win::tray::EXIT, tr("Exit")));
+            tray.set_menu(menu);
+            let tip = if streaming || recording {
+                format!(
+                    "OBS_Rust - {}",
+                    [
+                        streaming.then(|| tr("Basic.Main.StopStreaming").replace("終了", "中")),
+                        recording.then(|| tr("Basic.Main.StopRecording").replace("終了", "中")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+                )
+            } else {
+                "OBS_Rust".to_string()
+            };
+            tray.set_tip(&tip);
+        }
+        while tray.events.try_recv().is_ok() {
+            ctx.request_repaint();
+        }
+        if self.tray_first_frame {
+            self.tray_first_frame = false;
+            if self.general.sys_tray_when_started {
+                obsr_win::tray::set_main_visible(false);
+            }
+        }
+        // minimize to tray instead of the task bar
+        if self.general.sys_tray_minimize && ctx.input(|i| i.viewport().minimized) == Some(true) {
+            obsr_win::tray::set_main_visible(false);
+        }
+    }
+}
+
 fn set_capture_exclusion(frame: &eframe::Frame, hide: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3739,6 +4367,32 @@ fn browser_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::
     if ui.checkbox(&mut reroute, "OBS経由で音声を制御").changed() {
         s.insert("reroute_audio".into(), reroute.into());
     }
+    // obs-browser "ページの権限" (webpage_control_level, window.obsstudio)
+    let mut level = s
+        .get("webpage_control_level")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1);
+    let levels = [
+        "OBSへのアクセス権なし",
+        "OBSのステータス情報への読み取りアクセス",
+        "ユーザー情報への読み取りアクセス (シーンコレクション、トランジション)",
+        "OBSへの基本アクセス (リプレイバッファの保存など)",
+        "OBSへの高度なアクセス (シーン切替、リプレイバッファの開始/停止など)",
+        "OBSへのフルアクセス (警告なしの配信開始/停止など)",
+    ];
+    ui.horizontal(|ui| {
+        ui.label("ページの権限");
+        egui::ComboBox::from_id_salt("webpage_control_level")
+            .width(380.0)
+            .selected_text(levels[level.clamp(0, 5) as usize])
+            .show_ui(ui, |ui| {
+                for (i, l) in levels.iter().enumerate() {
+                    if ui.selectable_value(&mut level, i as i64, *l).changed() {
+                        s.insert("webpage_control_level".into(), level.into());
+                    }
+                }
+            });
+    });
     ui.label("カスタム CSS");
     let mut css = s
         .get("css")
@@ -3860,6 +4514,8 @@ impl eframe::App for App {
         }
         use crate::theme::{BG_WINDOW, BORDER};
         let ctx = ui.ctx().clone();
+        self.update_tray(frame, &ctx);
+        self.browser_events();
         let msgs: Vec<String> = std::mem::take(&mut *self.engine.shared.messages.lock());
         if let Some(m) = msgs.into_iter().last() {
             self.msg(m);
@@ -4042,6 +4698,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ws = None;
         self.engine.stop_virtualcam();
+        self.store_saved_projectors();
         if !self.scripts.is_empty() {
             self.store_scripts_now();
             self.unload_scripts();

@@ -366,6 +366,10 @@ pub struct WasapiRender {
     shared: Arc<RenderShared>,
 }
 
+/// DisableAudioDucking (default on in OBS).
+pub static DISABLE_DUCKING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 impl WasapiRender {
     /// `device_id`: "default" or an endpoint id (OBS' MonitoringDeviceId).
     pub fn start(device_id: String) -> Self {
@@ -471,6 +475,17 @@ fn render_loop(device_id: &str, stop: &AtomicBool, sh: &RenderShared) -> Result<
     let event = unsafe { CreateEventW(None, false, false, None)? };
     unsafe { client.SetEventHandle(event)? };
     let render: IAudioRenderClient = unsafe { client.GetService()? };
+    // Settings → Audio → "Windows のオーディオダッキングを無効にする" (DisableAudioDucking):
+    // opt this session out of communications ducking, like OBS
+    if DISABLE_DUCKING.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe {
+            if let Ok(ctl) = client.GetService::<IAudioSessionControl>() {
+                if let Ok(c2) = ctl.cast::<IAudioSessionControl2>() {
+                    let _ = c2.SetDuckingPreference(true);
+                }
+            }
+        }
+    }
     let size = unsafe { client.GetBufferSize()? };
     *sh.format.lock() = Some((channels, rate));
     unsafe { client.Start()? };
