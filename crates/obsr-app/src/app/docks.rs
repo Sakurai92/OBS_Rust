@@ -284,6 +284,11 @@ impl App {
                 self.collection_menu(ui)
             });
             ui.menu_button(tr("Basic.MainMenu.Tools"), |ui| {
+                if ui.button(tr("Basic.AutoConfig")).clicked() {
+                    self.wizard.open = true;
+                    ui.close();
+                }
+                ui.separator();
                 self.tools_menu(ui);
                 ui.separator();
                 if ui.button("WebSocket サーバー設定").clicked() {
@@ -313,6 +318,13 @@ impl App {
                     }
                 });
                 ui.separator();
+                if ui
+                    .button(tr("Basic.MainMenu.Help.CheckForUpdates"))
+                    .clicked()
+                {
+                    self.check_updates();
+                    ui.close();
+                }
                 if ui.button("OBS_Rust について").clicked() {
                     self.about = true;
                     ui.close();
@@ -2370,7 +2382,7 @@ fn icon_square_button(
     resp.clicked()
 }
 
-fn open_url(url: &str) -> std::io::Result<std::process::Child> {
+pub(super) fn open_url(url: &str) -> std::io::Result<std::process::Child> {
     std::process::Command::new("explorer").arg(url).spawn()
 }
 

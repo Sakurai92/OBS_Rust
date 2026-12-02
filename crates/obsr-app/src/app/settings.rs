@@ -164,7 +164,7 @@ impl App {
         self.settings = Some(d);
     }
 
-    fn apply_settings(&mut self, d: &SettingsDraft) {
+    pub(super) fn apply_settings(&mut self, d: &SettingsDraft) {
         let cur = self.engine.shared.profile.lock().clone();
         let mut live = d.profile.clone();
         // video changes need a restart (same as OBS while outputs are active)

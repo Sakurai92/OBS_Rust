@@ -8,6 +8,8 @@ pub struct Service {
     pub common: bool,
     pub servers: Vec<(String, String)>,
     pub stream_key_link: Option<String>,
+    /// recommended "max video bitrate" (kbps)
+    pub max_video_bitrate: Option<u32>,
 }
 
 pub fn all() -> &'static [Service] {
@@ -43,6 +45,9 @@ pub fn all() -> &'static [Service] {
                             common: s["common"].as_bool().unwrap_or(false),
                             servers,
                             stream_key_link: s["stream_key_link"].as_str().map(String::from),
+                            max_video_bitrate: s["recommended"]["max video bitrate"]
+                                .as_u64()
+                                .map(|v| v as u32),
                         })
                     })
                     .collect()

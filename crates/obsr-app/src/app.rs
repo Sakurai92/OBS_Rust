@@ -29,6 +29,7 @@ mod scripts;
 mod settings;
 mod tools;
 mod transform;
+mod wizard;
 
 /// Log to %APPDATA%\obs-rust\logs\obs-rust.log (previous run kept as .prev.log)
 /// and show a dialog on crash, so problems on real machines can be diagnosed.
@@ -383,6 +384,8 @@ struct App {
     tools: tools::Tools,
     scripts_open: bool,
     scripts: scripts::Scripts,
+    wizard: wizard::Wizard,
+    update_result: Arc<std::sync::Mutex<Option<String>>>,
     profile_name: String,
     transform_dialog: bool,
     prompt: Option<(collections::Prompt, String)>,
@@ -481,6 +484,8 @@ impl App {
             tools: Default::default(),
             scripts_open: false,
             scripts: Default::default(),
+            wizard: Default::default(),
+            update_result: Default::default(),
             profile_name: String::new(),
             transform_dialog: false,
             prompt: None,
@@ -3166,6 +3171,11 @@ impl eframe::App for App {
         self.tools_dialogs(&ctx);
         self.scripts_tick();
         self.scripts_dialog(&ctx);
+        self.wizard_dialog(&ctx);
+        let upd = self.update_result.lock().unwrap().take();
+        if let Some(m) = upd {
+            self.msg(m);
+        }
         self.dialogs(&ctx);
         self.projectors(&ctx);
         self.transform_window(&ctx);
