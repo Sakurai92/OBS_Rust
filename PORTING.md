@@ -126,3 +126,8 @@
 - 編集メニュー/ソースメニューの不足分（複製貼り付け、変換コピー、ブレンド方法、ミキサーから非表示など）
 
 未対応・近似: 動的ビットレート/バインドIP/新ネットワークコード（ffmpeg では不可、設定値の保存のみ）、ブレンド方法の sRGB 差異（保存のみ）、2x インターレース解除はソースが2フレームごとに更新される前提、プロファイルのインポート/エクスポート・不足ファイル・クラッシュレポート・セーフモード・シーンのグリッド表示・フルハイトドックは実装済み（第3弾）
+
+## Round 4 (2026-12-03)
+- HEVC HDR: mastering display (SEI 137) + content light level (SEI 144) on keyframes
+- Linear (sRGB-aware) blending per item, `blend_method` = default / srgb_off
+- Still open: DXGI duplication HDR, adaptive audio buffering, script API breadth, HDR preview spacing labels
