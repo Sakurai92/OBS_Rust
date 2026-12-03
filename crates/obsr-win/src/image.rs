@@ -235,6 +235,41 @@ pub fn slideshow_files(settings: &serde_json::Map<String, serde_json::Value>) ->
 
 /// Which file a source shows at time `now_ms` (image_source: "file";
 /// slideshow: cycles every "slide_time" ms, "loop" default true).
+/// Slideshow transition in progress (obs-slideshow.c): previous file,
+/// progress 0..1 and kind (0 fade, 1 swipe, 2 slide). None = cut or idle.
+pub fn slideshow_transition(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    now_ms: u64,
+) -> Option<(PathBuf, f32, u8)> {
+    let files = slideshow_files(settings);
+    if files.len() < 2 {
+        return None;
+    }
+    let kind = match settings.get("transition").and_then(|x| x.as_str()).unwrap_or("fade") {
+        "cut" => return None,
+        "swipe" => 1,
+        "slide" => 2,
+        _ => 0,
+    };
+    let slide = settings.get("slide_time").and_then(|x| x.as_u64()).unwrap_or(8000).max(50);
+    let tr = settings.get("transition_speed").and_then(|x| x.as_u64()).unwrap_or(700);
+    if tr == 0 {
+        return None;
+    }
+    let period = slide + tr;
+    let idx = (now_ms / period) as usize;
+    let t = now_ms % period;
+    if idx == 0 || t >= tr {
+        return None;
+    }
+    let looped = settings.get("loop").and_then(|x| x.as_bool()).unwrap_or(true);
+    if !looped && idx >= files.len() {
+        return None;
+    }
+    let prev = files[(idx - 1) % files.len()].clone();
+    Some((prev, t as f32 / tr as f32, kind))
+}
+
 pub fn current_file(
     id: &str,
     settings: &serde_json::Map<String, serde_json::Value>,

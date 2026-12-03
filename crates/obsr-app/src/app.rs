@@ -2628,6 +2628,24 @@ impl App {
                     if ui.checkbox(&mut lp, "ループ").changed() {
                         s.insert("loop".into(), lp.into());
                     }
+                    let tr = s.get("transition").and_then(|v| v.as_str()).unwrap_or("fade").to_string();
+                    let trs = [("cut", "カット"), ("fade", "フェード"), ("swipe", "スワイプ"), ("slide", "スライド")];
+                    egui::ComboBox::from_label("トランジション")
+                        .selected_text(trs.iter().find(|t| t.0 == tr).map(|t| t.1).unwrap_or("フェード"))
+                        .show_ui(ui, |ui| {
+                            for (id, l) in trs {
+                                if ui.selectable_label(tr == id, l).clicked() {
+                                    s.insert("transition".into(), id.into());
+                                }
+                            }
+                        });
+                    let mut sp = s.get("transition_speed").and_then(|v| v.as_i64()).unwrap_or(700);
+                    ui.horizontal(|ui| {
+                        ui.label("トランジション速度");
+                        if ui.add(egui::DragValue::new(&mut sp).range(0..=3_600_000).suffix(" ms")).changed() {
+                            s.insert("transition_speed".into(), sp.into());
+                        }
+                    });
                 }
                 other => {
                     ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' はまだ移植されていません。設定は保持されます。"));

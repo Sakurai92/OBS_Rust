@@ -618,6 +618,7 @@ fn to_items<'a>(
     image_frames: &'a HashMap<String, (TexT, u32, u32)>,
     luma_tex: Option<&'a TexT>,
     aux: &'a HashMap<String, Option<TexT>>,
+    slide: &'a HashMap<String, (TexT, u32, u32, f32, u8)>,
 ) -> Vec<DrawItem<'a>> {
     let get = |p: &str| aux.get(p).and_then(|t| t.as_ref());
     let time = now_ns() as f64 / 1e9;
@@ -640,7 +641,7 @@ fn to_items<'a>(
                     height: *h,
                 }
             };
-            Some(DrawItem {
+            let item = DrawItem {
                 source,
                 transform: f.transform,
                 crop: f.crop,
@@ -663,8 +664,47 @@ fn to_items<'a>(
                     .as_ref()
                     .and_then(|e| e.clut.as_ref())
                     .and_then(|(p, a)| get(p).map(|t| (t, *a))),
-            })
+            };
+            // slideshow transition: draw the previous image too
+            let Some((pt, pw, ph, p, kind)) = slide.get(&f.source) else {
+                return Some(vec![item]);
+            };
+            let prev_src = DrawSource::Texture {
+                texture: pt,
+                width: *pw,
+                height: *ph,
+            };
+            let mut prev = DrawItem {
+                source: prev_src,
+                mask: item.mask,
+                clut: item.clut,
+                luma: item.luma,
+                ..item
+            };
+            let mut cur = item;
+            match kind {
+                0 => cur.opacity *= p,
+                _ => {
+                    // clip by cropping: previous leaves to the left (slide) or stays
+                    // (swipe); the new image enters from the right
+                    let d = (*pw as f32 * p).round() as u32;
+                    if *kind == 2 {
+                        prev.crop.left += d.min(pw.saturating_sub(1));
+                    }
+                    let (cw, _) = match cur.source {
+                        DrawSource::Texture { width, height, .. } => (width, height),
+                        DrawSource::Color { width, height, .. } => (width, height),
+                    };
+                    let shown = ((cw as f32 * p).round() as u32).clamp(1, cw);
+                    cur.crop.right += cw - shown;
+                    cur.transform = Affine2::IDENTITY
+                        .translate((cw - shown) as f32, 0.0)
+                        .then(cur.transform);
+                }
+            }
+            Some(vec![prev, cur])
         })
+        .flatten()
         .collect()
 }
 
@@ -677,6 +717,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let mut comp = Compositor::new(&dev, canvas, output)?;
     let mut aux_tex: HashMap<String, Option<TexT>> = HashMap::new();
     let mut mv_index = 0usize;
+    let mut slide_fx: HashMap<String, (TexT, u32, u32, f32, u8)> = HashMap::new();
     // Render Delay (gpu_delay filter): per source queue of (time, copy) plus spare textures
     let mut delay_bufs: HashMap<
         String,
@@ -744,6 +785,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         let t0 = now_ns();
 
         // ---- image sources: resolve current file, decode on first use
+        slide_fx.clear();
         let mut image_frames: HashMap<String, (Tex, u32, u32)> = {
             let c = shared.collection.lock();
             let ms = (now_ns() - t_start) / 1_000_000;
@@ -764,6 +806,15 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 });
                 if let Some(i) = img.as_ref().and_then(|f| crate::image::anim_frame(f, ms)) {
                     out.insert(src.name.clone(), i);
+                }
+                if let Some((prev, p, kind)) =
+                    crate::image::slideshow_transition(&src.settings, ms).filter(|_| src.id.starts_with("slideshow"))
+                {
+                    let pi = images.entry(prev.clone()).or_insert_with(|| crate::image::load_anim(&dev, &prev).ok());
+                    if let Some((t, w, h)) = pi.as_ref().and_then(|f| crate::image::anim_frame(f, ms)) {
+                        slide_fx.insert(src.name.clone(), (t, w, h, p, kind));
+                    }
+                    used.push(prev);
                 }
                 used.push(path);
             }
@@ -1198,6 +1249,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             &image_frames,
             luma_tex.as_ref().map(|(_, t)| t),
             &aux_tex,
+            &slide_fx,
         );
         comp.render_scene(&items)?;
         drop(items);
@@ -1245,7 +1297,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         &mut pf,
                     );
                 }
-                let items = to_items(&pf, &frames, &image_frames, None, &aux_tex);
+                let items = to_items(&pf, &frames, &image_frames, None, &aux_tex, &slide_fx);
                 comp.render_scene(&items)?;
                 drop(items);
                 let (w, h, rgba) = comp.preview(960)?;
@@ -1281,7 +1333,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     }
                 };
                 if let Some(s) = scene {
-                    let items = to_items(&pf, &frames, &image_frames, None, &aux_tex);
+                    let items = to_items(&pf, &frames, &image_frames, None, &aux_tex, &slide_fx);
                     comp.render_scene(&items)?;
                     drop(items);
                     let (w, h, rgba) = comp.thumbnail(320)?;
