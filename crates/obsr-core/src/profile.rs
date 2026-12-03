@@ -87,6 +87,23 @@ pub struct Profile {
     /// [Output] DelayEnable / DelaySec (Settings > Advanced > Stream Delay)
     pub delay_enable: bool,
     pub delay_sec: u32,
+    /// [Output] FilenameFormatting
+    pub filename_format: String,
+    /// [Output] OverwriteIfExists
+    pub overwrite_if_exists: bool,
+    /// [SimpleOutput] RecRBPrefix / RecRBSuffix
+    pub replay_prefix: String,
+    pub replay_suffix: String,
+    /// [Output] Reconnect / RetryDelay / MaxRetries
+    pub reconnect: bool,
+    pub retry_delay: u32,
+    pub max_retries: u32,
+    /// [Video] ColorFormat / ColorSpace / ColorRange
+    pub color_format: String,
+    pub color_space: String,
+    pub color_range: String,
+    /// [Video] ScaleType (bicubic, bilinear, lanczos, area)
+    pub scale_type: String,
 }
 
 impl Default for Profile {
@@ -110,11 +127,125 @@ impl Default for Profile {
             replay_buffer_seconds: 20,
             stream_server: String::new(),
             stream_key: String::new(),
+            filename_format: DEFAULT_FILENAME_FORMAT.into(),
+            overwrite_if_exists: false,
+            replay_prefix: "Replay".into(),
+            replay_suffix: String::new(),
+            reconnect: true,
+            retry_delay: 2,
+            max_retries: 25,
+            color_format: "NV12".into(),
+            color_space: "709".into(),
+            color_range: "Partial".into(),
+            scale_type: "bicubic".into(),
             stream_service_type: "rtmp_custom".into(),
             hotkeys: BTreeMap::new(),
             delay_enable: false,
             delay_sec: 20,
         }
+    }
+}
+
+pub const DEFAULT_FILENAME_FORMAT: &str = "%CCYY-%MM-%DD %hh-%mm-%ss";
+
+/// Local date/time parts for [`format_filename`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DateTime {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// 0 = Sunday
+    pub weekday: u32,
+}
+
+/// Port of os_generate_formatted_filename (without the extension).
+/// `space` = false replaces spaces with underscores like OBS' "no spaces" option.
+pub fn format_filename(
+    fmt: &str,
+    t: DateTime,
+    space: bool,
+    fps: f64,
+    cres: (u32, u32),
+    ores: (u32, u32),
+) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let subs: Vec<(&str, String)> = vec![
+        ("%CCYY", format!("{:04}", t.year)),
+        ("%YY", format!("{:02}", t.year % 100)),
+        ("%MM", format!("{:02}", t.month)),
+        ("%DD", format!("{:02}", t.day)),
+        ("%hh", format!("{:02}", t.hour)),
+        ("%mm", format!("{:02}", t.minute)),
+        ("%ss", format!("{:02}", t.second)),
+        ("%FPS", format!("{}", fps.round() as i64)),
+        ("%CRES", format!("{}x{}", cres.0, cres.1)),
+        ("%ORES", format!("{}x{}", ores.0, ores.1)),
+        ("%VF", "nv12".into()),
+        ("%%", "%".into()),
+        ("%a", DAYS[t.weekday as usize % 7][..3].into()),
+        ("%A", DAYS[t.weekday as usize % 7].into()),
+        ("%b", MONTHS[(t.month.max(1) - 1) as usize % 12][..3].into()),
+        ("%B", MONTHS[(t.month.max(1) - 1) as usize % 12].into()),
+        ("%d", format!("{:02}", t.day)),
+        ("%H", format!("{:02}", t.hour)),
+        (
+            "%I",
+            format!("{:02}", if t.hour % 12 == 0 { 12 } else { t.hour % 12 }),
+        ),
+        ("%m", format!("{:02}", t.month)),
+        ("%M", format!("{:02}", t.minute)),
+        ("%p", (if t.hour < 12 { "AM" } else { "PM" }).into()),
+        ("%S", format!("{:02}", t.second)),
+        ("%y", format!("{:02}", t.year % 100)),
+        ("%Y", format!("{:04}", t.year)),
+    ];
+    let mut out = String::new();
+    let mut rest = fmt;
+    'outer: while !rest.is_empty() {
+        for (k, v) in &subs {
+            if let Some(r) = rest.strip_prefix(k) {
+                out.push_str(v);
+                rest = r;
+                continue 'outer;
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    let out: String = out
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    if space {
+        out
+    } else {
+        out.replace(' ', "_")
     }
 }
 
@@ -127,6 +258,39 @@ impl Profile {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         p.delay_sec = ini.get_u32("Output", "DelaySec").unwrap_or(20);
+        let o = "Output";
+        p.filename_format = ini
+            .get(o, "FilenameFormatting")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FILENAME_FORMAT)
+            .to_string();
+        let b =
+            |s: &str, k: &str, d: bool| ini.get(s, k).map(|v| v == "true" || v == "1").unwrap_or(d);
+        p.overwrite_if_exists = b(o, "OverwriteIfExists", false);
+        p.reconnect = b(o, "Reconnect", true);
+        p.retry_delay = ini.get_u32(o, "RetryDelay").unwrap_or(2);
+        p.max_retries = ini.get_u32(o, "MaxRetries").unwrap_or(25);
+        p.replay_prefix = ini
+            .get("SimpleOutput", "RecRBPrefix")
+            .unwrap_or("Replay")
+            .to_string();
+        p.replay_suffix = ini
+            .get("SimpleOutput", "RecRBSuffix")
+            .unwrap_or("")
+            .to_string();
+        p.color_format = ini
+            .get("Video", "ColorFormat")
+            .unwrap_or("NV12")
+            .to_string();
+        p.color_space = ini.get("Video", "ColorSpace").unwrap_or("709").to_string();
+        p.color_range = ini
+            .get("Video", "ColorRange")
+            .unwrap_or("Partial")
+            .to_string();
+        p.scale_type = ini
+            .get("Video", "ScaleType")
+            .unwrap_or("bicubic")
+            .to_string();
         if let Some(h) = ini.sections.get("Hotkeys") {
             p.hotkeys = h.clone();
         }
@@ -256,6 +420,30 @@ impl Profile {
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
         ini.set("Output", "DelayEnable", self.delay_enable);
+        ini.set("Output", "FilenameFormatting", &self.filename_format);
+        ini.set("Output", "OverwriteIfExists", self.overwrite_if_exists);
+        ini.set("Output", "Reconnect", self.reconnect);
+        ini.set("Output", "RetryDelay", self.retry_delay);
+        ini.set("Output", "MaxRetries", self.max_retries);
+        ini.set("SimpleOutput", "RecRBPrefix", &self.replay_prefix);
+        ini.set("SimpleOutput", "RecRBSuffix", &self.replay_suffix);
+        ini.set("Video", "ColorFormat", &self.color_format);
+        ini.set("Video", "ColorSpace", &self.color_space);
+        ini.set("Video", "ColorRange", &self.color_range);
+        ini.set("Video", "ScaleType", &self.scale_type);
+        ini.set(
+            "Audio",
+            "ChannelSetup",
+            match self.channels {
+                1 => "Mono",
+                3 => "2.1",
+                4 => "4.0",
+                5 => "4.1",
+                6 => "5.1",
+                8 => "7.1",
+                _ => "Stereo",
+            },
+        );
         ini.set("Output", "DelaySec", self.delay_sec);
         for (k, v) in &self.hotkeys {
             ini.set("Hotkeys", k, v);
@@ -277,6 +465,37 @@ mod tests {
         assert_eq!((p.fps_num, p.fps_den), (60000, 1001));
         assert_eq!(p.video_bitrate_kbps, 8000);
         assert_eq!(p.stream_key, "k");
+        let t = DateTime {
+            year: 2026,
+            month: 12,
+            day: 3,
+            hour: 9,
+            minute: 5,
+            second: 7,
+            weekday: 4,
+        };
+        assert_eq!(
+            format_filename(
+                DEFAULT_FILENAME_FORMAT,
+                t,
+                true,
+                60.0,
+                (1920, 1080),
+                (1280, 720)
+            ),
+            "2026-12-03 09-05-07"
+        );
+        assert_eq!(
+            format_filename(
+                "%A %B %I%p %CRES/%FPS %%",
+                t,
+                false,
+                59.94,
+                (1920, 1080),
+                (1, 1)
+            ),
+            "Thursday_December_09AM_1920x1080_60_%"
+        );
         let w = serde_json::json!({"type":"whip_custom","settings":{"server":"https://x/whip","bearer_token":"t"}});
         let p = Profile::from_ini(&Ini::default(), Some(&w));
         assert_eq!(p.stream_service_type, "whip_custom");

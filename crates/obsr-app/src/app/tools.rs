@@ -68,6 +68,69 @@ fn foreground_title() -> String {
     }
 }
 
+impl Tools {
+    /// Load the switcher settings OBS' frontend-tools saves in the scene
+    /// collection (modules → auto-scene-switcher).
+    pub fn load_switcher(&mut self, c: &obsr_core::SceneCollection) {
+        let Some(m) = c
+            .extra
+            .get("modules")
+            .and_then(|m| m.get("auto-scene-switcher"))
+        else {
+            return;
+        };
+        self.switcher_enabled = m.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        let use_nm = m
+            .get("switch_if_not_matching")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.no_match_scene = m
+            .get("non_matching_scene")
+            .and_then(|v| v.as_str())
+            .filter(|s| use_nm && !s.is_empty())
+            .map(String::from);
+        self.switches = m
+            .get("switches")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        Some((
+                            e.get("window_title")?.as_str()?.to_string(),
+                            e.get("scene")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    pub fn store_switcher(&self, c: &mut obsr_core::SceneCollection) {
+        let modules = c
+            .extra
+            .entry("modules")
+            .or_insert_with(|| serde_json::json!({}));
+        if !modules.is_object() {
+            *modules = serde_json::json!({});
+        }
+        let switches: Vec<_> = self
+            .switches
+            .iter()
+            .map(|(t, s)| serde_json::json!({"window_title": t, "scene": s}))
+            .collect();
+        modules.as_object_mut().unwrap().insert(
+            "auto-scene-switcher".into(),
+            serde_json::json!({
+                "interval": 300,
+                "non_matching_scene": self.no_match_scene.clone().unwrap_or_default(),
+                "switch_if_not_matching": self.no_match_scene.is_some(),
+                "active": self.switcher_enabled,
+                "switches": switches,
+            }),
+        );
+    }
+}
+
 impl App {
     /// Called every frame: timers and the scene switcher.
     pub(super) fn tools_tick(&mut self) {

@@ -10,7 +10,7 @@ pub struct Paths {
     pub profile_dir: PathBuf,
 }
 
-fn rust_root() -> PathBuf {
+pub fn rust_root() -> PathBuf {
     appdata().join("obs-rust")
 }
 

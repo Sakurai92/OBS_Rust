@@ -1,0 +1,267 @@
+//! Settings → General (OBSBasicSettings general page). OBS keeps these in
+//! user.ini ([BasicWindow] / [General]); same keys here, in obs-rust's user.ini.
+
+use obsr_core::profile::Ini;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneralSettings {
+    pub warn_before_start_stream: bool,
+    pub warn_before_stop_stream: bool,
+    pub warn_before_stop_record: bool,
+    pub record_when_streaming: bool,
+    pub keep_recording_when_stream_stops: bool,
+    pub replay_when_streaming: bool,
+    pub keep_replay_when_stream_stops: bool,
+    pub snapping_enabled: bool,
+    pub screen_snapping: bool,
+    pub center_snapping: bool,
+    pub source_snapping: bool,
+    pub snap_distance: f32,
+    pub confirm_on_exit: bool,
+    pub studio_portrait_layout: bool,
+    pub transition_on_double_click: bool,
+    pub projector_always_on_top: bool,
+    /// [Audio] PeakMeterType 0 = sample peak, 1 = true peak; MeterDecayRate
+    pub meter_decay_rate: f32,
+    /// [Video] RenderDelay? (not OBS: OBS has none) -> General "ShowMultiviewMouseOver"
+    pub multiview_layout: u32,
+    pub multiview_draw_names: bool,
+    pub multiview_draw_areas: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            warn_before_start_stream: false,
+            warn_before_stop_stream: false,
+            warn_before_stop_record: false,
+            record_when_streaming: false,
+            keep_recording_when_stream_stops: false,
+            replay_when_streaming: false,
+            keep_replay_when_stream_stops: false,
+            snapping_enabled: true,
+            screen_snapping: true,
+            center_snapping: false,
+            source_snapping: true,
+            snap_distance: 10.0,
+            confirm_on_exit: true,
+            studio_portrait_layout: false,
+            transition_on_double_click: false,
+            projector_always_on_top: false,
+            meter_decay_rate: 23.53,
+            multiview_layout: 0,
+            multiview_draw_names: true,
+            multiview_draw_areas: true,
+        }
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    crate::paths::rust_root().join("user.ini")
+}
+
+impl GeneralSettings {
+    pub fn from_ini(ini: &Ini) -> Self {
+        let d = Self::default();
+        let b = |s: &str, k: &str, def: bool| {
+            ini.get(s, k)
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(def)
+        };
+        let f =
+            |s: &str, k: &str, def: f32| ini.get(s, k).and_then(|v| v.parse().ok()).unwrap_or(def);
+        let w = "BasicWindow";
+        Self {
+            warn_before_start_stream: b(w, "WarnBeforeStartingStream", d.warn_before_start_stream),
+            warn_before_stop_stream: b(w, "WarnBeforeStoppingStream", d.warn_before_stop_stream),
+            warn_before_stop_record: b(w, "WarnBeforeStoppingRecord", d.warn_before_stop_record),
+            record_when_streaming: b(w, "RecordWhenStreaming", d.record_when_streaming),
+            keep_recording_when_stream_stops: b(
+                w,
+                "KeepRecordingWhenStreamStops",
+                d.keep_recording_when_stream_stops,
+            ),
+            replay_when_streaming: b(w, "ReplayBufferWhileStreaming", d.replay_when_streaming),
+            keep_replay_when_stream_stops: b(
+                w,
+                "KeepReplayBufferStreamStops",
+                d.keep_replay_when_stream_stops,
+            ),
+            snapping_enabled: b(w, "SnappingEnabled", d.snapping_enabled),
+            screen_snapping: b(w, "ScreenSnapping", d.screen_snapping),
+            center_snapping: b(w, "CenterSnapping", d.center_snapping),
+            source_snapping: b(w, "SourceSnapping", d.source_snapping),
+            snap_distance: f(w, "SnapDistance", d.snap_distance),
+            confirm_on_exit: b("General", "ConfirmOnExit", d.confirm_on_exit),
+            studio_portrait_layout: b(w, "StudioPortraitLayout", d.studio_portrait_layout),
+            transition_on_double_click: b(
+                w,
+                "TransitionOnDoubleClick",
+                d.transition_on_double_click,
+            ),
+            projector_always_on_top: b(w, "ProjectorAlwaysOnTop", d.projector_always_on_top),
+            meter_decay_rate: f("Audio", "MeterDecayRate", d.meter_decay_rate),
+            multiview_layout: ini.get_u32(w, "MultiviewLayout").unwrap_or(0),
+            multiview_draw_names: b(w, "MultiviewDrawNames", d.multiview_draw_names),
+            multiview_draw_areas: b(w, "MultiviewDrawAreas", d.multiview_draw_areas),
+        }
+    }
+
+    pub fn write_ini(&self, ini: &mut Ini) {
+        let w = "BasicWindow";
+        ini.set(w, "WarnBeforeStartingStream", self.warn_before_start_stream);
+        ini.set(w, "WarnBeforeStoppingStream", self.warn_before_stop_stream);
+        ini.set(w, "WarnBeforeStoppingRecord", self.warn_before_stop_record);
+        ini.set(w, "RecordWhenStreaming", self.record_when_streaming);
+        ini.set(
+            w,
+            "KeepRecordingWhenStreamStops",
+            self.keep_recording_when_stream_stops,
+        );
+        ini.set(w, "ReplayBufferWhileStreaming", self.replay_when_streaming);
+        ini.set(
+            w,
+            "KeepReplayBufferStreamStops",
+            self.keep_replay_when_stream_stops,
+        );
+        ini.set(w, "SnappingEnabled", self.snapping_enabled);
+        ini.set(w, "ScreenSnapping", self.screen_snapping);
+        ini.set(w, "CenterSnapping", self.center_snapping);
+        ini.set(w, "SourceSnapping", self.source_snapping);
+        ini.set(w, "SnapDistance", self.snap_distance);
+        ini.set("General", "ConfirmOnExit", self.confirm_on_exit);
+        ini.set(w, "StudioPortraitLayout", self.studio_portrait_layout);
+        ini.set(
+            w,
+            "TransitionOnDoubleClick",
+            self.transition_on_double_click,
+        );
+        ini.set(w, "ProjectorAlwaysOnTop", self.projector_always_on_top);
+        ini.set("Audio", "MeterDecayRate", self.meter_decay_rate);
+        ini.set(w, "MultiviewLayout", self.multiview_layout);
+        ini.set(w, "MultiviewDrawNames", self.multiview_draw_names);
+        ini.set(w, "MultiviewDrawAreas", self.multiview_draw_areas);
+    }
+
+    pub fn load() -> Self {
+        Ini::load(&path())
+            .map(|i| Self::from_ini(&i))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let p = path();
+        let mut ini = Ini::load(&p).unwrap_or_default();
+        self.write_ini(&mut ini);
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, ini.to_string());
+    }
+}
+
+/// OBSBasicPreview::SnapItemMovement: offset to add to a moved box
+/// (min, max in canvas coords) so its edges/center stick to the canvas
+/// edges/center or to other items' edges within `dist`.
+pub fn snap_offset(
+    g: &GeneralSettings,
+    bmin: (f32, f32),
+    bmax: (f32, f32),
+    canvas: (f32, f32),
+    others: &[((f32, f32), (f32, f32))],
+    dist: f32,
+) -> (f32, f32) {
+    if !g.snapping_enabled {
+        return (0.0, 0.0);
+    }
+    let axis = |lo: f32, hi: f32, size: f32, others: &mut dyn Iterator<Item = (f32, f32)>| -> f32 {
+        let mut best: Option<f32> = None;
+        let mut try_snap = |cur: f32, target: f32| {
+            let d = target - cur;
+            if d.abs() < dist && best.map(|b| d.abs() < b.abs()).unwrap_or(true) {
+                best = Some(d);
+            }
+        };
+        if g.screen_snapping {
+            try_snap(lo, 0.0);
+            try_snap(hi, size);
+        }
+        if g.center_snapping {
+            try_snap((lo + hi) / 2.0, size / 2.0);
+        }
+        if g.source_snapping {
+            for (olo, ohi) in others {
+                try_snap(lo, ohi);
+                try_snap(hi, olo);
+                try_snap(lo, olo);
+                try_snap(hi, ohi);
+            }
+        }
+        best.unwrap_or(0.0)
+    };
+    let dx = axis(
+        bmin.0,
+        bmax.0,
+        canvas.0,
+        &mut others.iter().map(|(a, b)| (a.0, b.0)),
+    );
+    let dy = axis(
+        bmin.1,
+        bmax.1,
+        canvas.1,
+        &mut others.iter().map(|(a, b)| (a.1, b.1)),
+    );
+    (dx, dy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snaps_to_edges_and_sources() {
+        let g = GeneralSettings::default();
+        assert_eq!(
+            snap_offset(&g, (4.0, 3.0), (104.0, 103.0), (1920.0, 1080.0), &[], 10.0),
+            (-4.0, -3.0)
+        );
+        assert_eq!(
+            snap_offset(
+                &g,
+                (1815.0, 500.0),
+                (1915.0, 600.0),
+                (1920.0, 1080.0),
+                &[],
+                10.0
+            ),
+            (5.0, 0.0)
+        );
+        let others = [((200.0, 0.0), (300.0, 100.0))];
+        assert_eq!(
+            snap_offset(
+                &g,
+                (305.0, 500.0),
+                (405.0, 600.0),
+                (1920.0, 1080.0),
+                &others,
+                10.0
+            ),
+            (-5.0, 0.0)
+        );
+        let off = GeneralSettings {
+            snapping_enabled: false,
+            ..g
+        };
+        assert_eq!(
+            snap_offset(
+                &off,
+                (4.0, 3.0),
+                (104.0, 103.0),
+                (1920.0, 1080.0),
+                &[],
+                10.0
+            ),
+            (0.0, 0.0)
+        );
+    }
+}

@@ -41,6 +41,8 @@ pub struct EngineStats {
     pub streaming_since: Option<u64>,
     pub replay_since: Option<u64>,
     pub recording_paused: bool,
+    /// Stream reconnect pending: (attempt, retry at ns). Driven by the frontend.
+    pub reconnect: Option<(u32, u64)>,
     pub last_error: Option<String>,
     /// Bytes allocated by the core for frames/audio (for the memory display).
     pub core_bytes: usize,
@@ -86,6 +88,10 @@ pub struct Shared {
     /// Studio mode on: the graphics thread also renders `current_scene`.
     pub studio_mode: AtomicBool,
     pub studio_preview: Mutex<PreviewFrame>,
+    /// Multiview open: the graphics thread renders scene thumbnails
+    /// (round-robin, one scene per preview tick) into `multiview`.
+    pub multiview_on: AtomicBool,
+    pub multiview: Mutex<HashMap<String, PreviewFrame>>,
 }
 
 pub struct Engine {
@@ -124,6 +130,8 @@ impl Engine {
             hotkey_events: Mutex::new(Vec::new()),
             studio_mode: AtomicBool::new(false),
             studio_preview: Mutex::new(PreviewFrame::default()),
+            multiview_on: AtomicBool::new(false),
+            multiview: Mutex::new(HashMap::new()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -184,11 +192,13 @@ impl EngineHandle {
                 };
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
-                let path = dir.join(format!(
-                    "{}.{}",
-                    local_timestamp(),
-                    OutputConfig::file_extension(&p.rec_format)
-                ));
+                let path = output_path(
+                    &p,
+                    &dir,
+                    "",
+                    "",
+                    OutputConfig::file_extension(&p.rec_format),
+                );
                 (
                     Target::File {
                         path: path.clone(),
@@ -310,7 +320,7 @@ impl EngineHandle {
         } else {
             PathBuf::from(&p.rec_path)
         };
-        let out = dir.join(format!("Replay {}.mkv", local_timestamp()));
+        let out = output_path(&p, &dir, &p.replay_prefix, &p.replay_suffix, "mkv");
         let o2 = out.clone();
         let secs = p.replay_buffer_seconds.max(1);
         let sh = self.shared.clone();
@@ -403,12 +413,52 @@ fn default_video_dir() -> PathBuf {
 }
 
 /// OBS default filename format "%CCYY-%MM-%DD %hh-%mm-%ss".
-fn local_timestamp() -> String {
+fn local_datetime() -> obsr_core::profile::DateTime {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    format!(
-        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    )
+    obsr_core::profile::DateTime {
+        year: t.wYear as u32,
+        month: t.wMonth as u32,
+        day: t.wDay as u32,
+        hour: t.wHour as u32,
+        minute: t.wMinute as u32,
+        second: t.wSecond as u32,
+        weekday: t.wDayOfWeek as u32,
+    }
+}
+
+/// File name from the profile's FilenameFormatting; adds " (n)" when the
+/// file exists and overwriting is off (OBS: GetOutputFilename / FindBestFilename).
+fn output_path(
+    p: &obsr_core::profile::Profile,
+    dir: &std::path::Path,
+    prefix: &str,
+    suffix: &str,
+    ext: &str,
+) -> PathBuf {
+    let fps = p.fps_num as f64 / p.fps_den.max(1) as f64;
+    let mut base = obsr_core::profile::format_filename(
+        &p.filename_format,
+        local_datetime(),
+        true,
+        fps,
+        (p.base_width, p.base_height),
+        (p.output_width, p.output_height),
+    );
+    if !prefix.is_empty() {
+        base = format!("{prefix} {base}");
+    }
+    if !suffix.is_empty() {
+        base = format!("{base} {suffix}");
+    }
+    let mut path = dir.join(format!("{base}.{ext}"));
+    if !p.overwrite_if_exists {
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{base} ({n}).{ext}"));
+            n += 1;
+        }
+    }
+    path
 }
 
 // ------------------------------------------------------------------ graphics
@@ -625,6 +675,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let output = (p.output_width, p.output_height);
     let mut comp = Compositor::new(&dev, canvas, output)?;
     let mut aux_tex: HashMap<String, Option<TexT>> = HashMap::new();
+    let mut mv_index = 0usize;
     let video = Arc::new(VideoOutput::open(VideoOutputInfo {
         name: "main".into(),
         format: VideoFormat::Nv12,
@@ -1116,6 +1167,51 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     serial: preview_serial,
                 };
             }
+            // multiview: one scene thumbnail per preview tick
+            if shared.multiview_on.load(Ordering::Relaxed) {
+                let mut pf = Vec::new();
+                let scene = {
+                    let mut c = shared.collection.lock();
+                    let order = c.scene_order.clone();
+                    if order.is_empty() {
+                        None
+                    } else {
+                        mv_index = (mv_index + 1) % order.len();
+                        let s = order[mv_index].clone();
+                        flatten(
+                            &mut c,
+                            &s,
+                            Affine2::IDENTITY,
+                            1.0,
+                            &sizes,
+                            canvas,
+                            0,
+                            &mut pf,
+                        );
+                        Some(s)
+                    }
+                };
+                if let Some(s) = scene {
+                    let items = to_items(&pf, &frames, &image_frames, None, &aux_tex);
+                    comp.render_scene(&items)?;
+                    drop(items);
+                    let (w, h, rgba) = comp.thumbnail(320)?;
+                    let mut mv = shared.multiview.lock();
+                    let order = shared.collection.lock().scene_order.clone();
+                    mv.retain(|k, _| order.contains(k));
+                    mv.insert(
+                        s,
+                        PreviewFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            serial: preview_serial,
+                        },
+                    );
+                }
+            } else if !shared.multiview.lock().is_empty() {
+                shared.multiview.lock().clear(); // MEMORY: free thumbnails when closed
+            }
         }
 
         // ---- stats
@@ -1148,6 +1244,20 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .collect();
         for k in dead {
             stop_output(shared, k);
+            if k == OutputKind::Streaming {
+                let p = shared.profile.lock().clone();
+                let mut st = shared.stats.lock();
+                let attempt = st.reconnect.map(|r| r.0).unwrap_or(0) + 1;
+                if p.reconnect && attempt <= p.max_retries {
+                    st.reconnect = Some((attempt, now_ns() + p.retry_delay as u64 * 1_000_000_000));
+                    st.last_error = Some(format!(
+                        "配信が切断されました。再接続中... ({attempt}/{})",
+                        p.max_retries
+                    ));
+                    continue;
+                }
+                st.reconnect = None;
+            }
             shared.stats.lock().last_error = Some(match k {
                 OutputKind::Recording => "録画が停止しました（ffmpegが終了）".into(),
                 OutputKind::Streaming => "配信が切断されました（ffmpegが終了）".into(),

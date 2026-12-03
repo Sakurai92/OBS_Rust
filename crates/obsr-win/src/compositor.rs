@@ -260,6 +260,10 @@ pub struct Compositor {
     readback: Option<Readback>,
     preview_rt: Option<Target>,
     preview_stage: Option<ID3D11Texture2D>,
+    /// Multiview thumbnails use their own (small) target so the preview
+    /// target is not re-created every frame.
+    thumb_rt: Option<Target>,
+    thumb_stage: Option<ID3D11Texture2D>,
 }
 
 impl Compositor {
@@ -347,6 +351,8 @@ impl Compositor {
             readback: None,
             preview_rt: None,
             preview_stage: None,
+            thumb_rt: None,
+            thumb_stage: None,
             dev: dev.clone(),
         })
     }
@@ -593,6 +599,16 @@ impl Compositor {
     }
 
     /// Downscaled RGBA preview of the canvas, `max_w` wide.
+    /// Small read-back of the canvas for multiview.
+    pub fn thumbnail(&mut self, max_w: u32) -> Result<(u32, u32, Vec<u8>)> {
+        std::mem::swap(&mut self.preview_rt, &mut self.thumb_rt);
+        std::mem::swap(&mut self.preview_stage, &mut self.thumb_stage);
+        let r = self.preview(max_w);
+        std::mem::swap(&mut self.preview_rt, &mut self.thumb_rt);
+        std::mem::swap(&mut self.preview_stage, &mut self.thumb_stage);
+        r
+    }
+
     pub fn preview(&mut self, max_w: u32) -> Result<(u32, u32, Vec<u8>)> {
         let pw = max_w.min(self.canvas.0).max(16);
         let ph = ((pw as u64 * self.canvas.1 as u64) / self.canvas.0 as u64).max(9) as u32;
