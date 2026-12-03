@@ -50,7 +50,18 @@ pub enum TransitionKind {
         color: [f32; 4],
         switch_point: f32,
     },
-    /// Not yet renderable (luma wipe, stinger): falls back to fade.
+    /// transition-luma-wipe.c: `image` is the OBS luma file name (e.g. "linear-h.png").
+    LumaWipe {
+        image: String,
+        invert: bool,
+        softness: f32,
+    },
+    /// transition-stinger.c: media played on top, scenes cut at `point_ms`.
+    Stinger {
+        path: String,
+        point_ms: u64,
+    },
+    /// Unknown transition id: falls back to fade.
     Unsupported(String),
 }
 
@@ -90,6 +101,24 @@ impl TransitionKind {
                     .unwrap_or(50.0) as f32
                     / 100.0,
             },
+            "wipe_transition" => TransitionKind::LumaWipe {
+                image: st("luma_image", "linear-h.png"),
+                invert: s
+                    .get("luma_invert")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                softness: s
+                    .get("luma_softness")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.03) as f32,
+            },
+            "obs_stinger_transition" => TransitionKind::Stinger {
+                path: st("path", ""),
+                point_ms: s
+                    .get("transition_point")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            },
             other => TransitionKind::Unsupported(other.to_string()),
         }
     }
@@ -110,6 +139,9 @@ impl TransitionKind {
 pub struct Placement {
     pub transform: Affine2,
     pub opacity: f32,
+    /// Luma wipe: the wipe "time" (0..1+softness); pixels with luma < time
+    /// show this layer (see luma_alpha).
+    pub luma: Option<f32>,
 }
 
 /// One frame of a transition, in draw order (bottom first).
@@ -143,6 +175,7 @@ fn place(x: f32, y: f32, opacity: f32) -> Placement {
     Placement {
         transform: translate(x, y),
         opacity,
+        luma: None,
     }
 }
 
@@ -157,6 +190,19 @@ impl TransitionKind {
         match self {
             TransitionKind::Cut => TransitionFrame {
                 layers: vec![(true, place(0.0, 0.0, 1.0))],
+                overlay: None,
+            },
+            TransitionKind::LumaWipe { softness, .. } => {
+                let mut to = place(0.0, 0.0, 1.0);
+                to.luma = Some(t * (1.0 + softness));
+                TransitionFrame {
+                    layers: vec![(false, place(0.0, 0.0, 1.0)), (true, to)],
+                    overlay: None,
+                }
+            }
+            TransitionKind::Stinger { .. } => TransitionFrame {
+                // the engine maps time so that 0.5 is the transition point
+                layers: vec![(t >= 0.5, place(0.0, 0.0, 1.0))],
                 overlay: None,
             },
             TransitionKind::Fade | TransitionKind::Unsupported(_) => TransitionFrame {
@@ -223,6 +269,48 @@ impl TransitionKind {
     }
 }
 
+/// Alpha of the incoming scene for a luma value (luma_wipe_transition.effect).
+pub fn luma_alpha(luma: f32, time: f32, softness: f32, invert: bool) -> f32 {
+    let l = if invert { 1.0 - luma } else { luma };
+    if l <= time - softness {
+        1.0
+    } else if l >= time {
+        0.0
+    } else {
+        (time - l) / softness.max(1e-4)
+    }
+}
+
+/// Procedural versions of OBS' bundled luma wipe images, used when the OBS
+/// installation's data/obs-plugins/obs-transitions/luma_wipes is not found.
+pub fn luma_pattern(name: &str, w: u32, h: u32) -> Vec<u8> {
+    let stem = name.trim_end_matches(".png");
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (
+                x as f32 / (w - 1).max(1) as f32,
+                y as f32 / (h - 1).max(1) as f32,
+            );
+            let (cx, cy) = (u - 0.5, v - 0.5);
+            let l = match stem {
+                "linear-v" => v,
+                "linear-topleft" => (u + v) / 2.0,
+                "linear-topright" => (1.0 - u + v) / 2.0,
+                "barndoor-h" => cx.abs() * 2.0,
+                "barndoor-v" => cy.abs() * 2.0,
+                "box" | "square" => cx.abs().max(cy.abs()) * 2.0,
+                "radial" | "circle" | "spiral" => ((cx * cx + cy * cy).sqrt() / 0.7071).min(1.0),
+                "clock" | "fan" => (cy.atan2(cx) / std::f32::consts::TAU + 0.75).fract(),
+                "diamond" => (cx.abs() + cy.abs()).min(1.0),
+                _ => u, // linear-h and unknown
+            };
+            out.push((l.clamp(0.0, 1.0) * 255.0) as u8);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +338,18 @@ mod tests {
         assert!(!a.layers[0].0 && b.layers[0].0);
         assert!(a.overlay.unwrap()[3] > 0.9 && b.overlay.unwrap()[3] > 0.9);
         assert_eq!(k.frame(1.0, 1.0, 1.0).overlay.unwrap()[3], 0.0);
+    }
+
+    #[test]
+    fn luma_wipe() {
+        assert_eq!(luma_alpha(0.2, 0.5, 0.1, false), 1.0);
+        assert_eq!(luma_alpha(0.8, 0.5, 0.1, false), 0.0);
+        assert!((luma_alpha(0.45, 0.5, 0.1, false) - 0.5).abs() < 1e-5);
+        let p = luma_pattern("linear-h.png", 3, 1);
+        assert_eq!(p, vec![0, 127, 255]);
+        let k = TransitionKind::from_obs("wipe_transition", &Map::new());
+        let f = k.frame(1.0, 10.0, 10.0);
+        assert!((f.layers[1].1.luma.unwrap() - 1.03).abs() < 1e-5);
     }
 
     #[test]

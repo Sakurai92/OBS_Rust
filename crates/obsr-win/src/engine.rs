@@ -328,7 +328,11 @@ impl EngineHandle {
             .map(|t| (t.id.clone(), t.name.clone(), t.settings.clone()))
             .collect();
         let kind = obsr_core::transition::TransitionKind::from_name(&c.current_transition, &list);
-        let dur = c.transition_duration_ms as u64 * 1_000_000;
+        let dur = if matches!(kind, obsr_core::transition::TransitionKind::Stinger { .. }) {
+            60_000_000_000 // ends when the stinger media ends
+        } else {
+            c.transition_duration_ms as u64 * 1_000_000
+        };
         drop(c);
         *self.shared.transition.lock() = Some(Transition {
             from,
@@ -413,6 +417,8 @@ struct Flat {
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
     effect: Option<obsr_core::video_filters::VideoEffect>,
+    /// luma wipe (time, softness, invert)
+    luma: Option<(f32, f32, bool)>,
 }
 
 /// Color from OBS' 0xAABBGGRR integer.
@@ -509,6 +515,7 @@ fn flatten(
                     opacity,
                     color,
                     effect,
+                    luma: None,
                 });
             }
         }
@@ -517,10 +524,33 @@ fn flatten(
 
 type TexT = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
+/// Luma wipe image: OBS' bundled file if OBS is installed, else procedural.
+fn load_luma(dev: &Device, name: &str, canvas: (u32, u32)) -> Option<TexT> {
+    for base in [
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        Some(PathBuf::from("C:\\Program Files")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let p = base
+            .join("obs-studio/data/obs-plugins/obs-transitions/luma_wipes")
+            .join(name);
+        if let Ok((t, _, _)) = crate::image::load(dev, &p) {
+            return Some(t);
+        }
+    }
+    let (w, h) = ((canvas.0 / 4).max(16), (canvas.1 / 4).max(16));
+    let gray = obsr_core::transition::luma_pattern(name, w, h);
+    let bgra: Vec<u8> = gray.iter().flat_map(|&g| [g, g, g, 255]).collect();
+    crate::text::upload(dev, w, h, &bgra).ok()
+}
+
 fn to_items<'a>(
     flat: &'a [Flat],
     frames: &'a HashMap<&str, (TexT, u32, u32)>,
     image_frames: &'a HashMap<String, (TexT, u32, u32)>,
+    luma_tex: Option<&'a TexT>,
 ) -> Vec<DrawItem<'a>> {
     let time = now_ns() as f64 / 1e9;
     flat.iter()
@@ -551,6 +581,10 @@ fn to_items<'a>(
                 opacity: f.opacity,
                 effect: f.effect.as_ref(),
                 time,
+                luma: match (f.luma, luma_tex) {
+                    (Some((t, s, i)), Some(lt)) => Some((lt, t, s, i)),
+                    _ => None,
+                },
             })
         })
         .collect()
@@ -590,6 +624,14 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         ),
     > = HashMap::new();
     let mut media_check = 0u32;
+    // luma wipe image (name, texture) and the running stinger video
+    let mut luma_tex: Option<(String, Tex)> = None;
+    let mut stinger: Option<(
+        u64,
+        crate::ffmpeg_in::FfmpegVideoIn,
+        Option<(Tex, u32, u32)>,
+        u64,
+    )> = None;
     // rendered text by source name: (style, texture)
     let mut texts: HashMap<String, (crate::text::TextStyle, Option<(Tex, u32, u32)>)> =
         HashMap::new();
@@ -613,7 +655,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         let t0 = now_ns();
 
         // ---- image sources: resolve current file, decode on first use
-        let image_frames: HashMap<String, (Tex, u32, u32)> = {
+        let mut image_frames: HashMap<String, (Tex, u32, u32)> = {
             let c = shared.collection.lock();
             let ms = (now_ns() - t_start) / 1_000_000;
             let mut out = HashMap::new();
@@ -780,12 +822,54 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     &mut flat,
                 );
             } else {
-                let t = tr.as_ref().unwrap();
-                let p = ((now - t.start) as f64 / t.duration as f64) as f32;
+                use obsr_core::transition::TransitionKind;
+                let t = tr.as_mut().unwrap();
+                let mut p = ((now - t.start) as f64 / t.duration as f64) as f32;
+                // luma wipe: make sure the luma texture is loaded
+                let mut luma_params = None;
+                if let TransitionKind::LumaWipe {
+                    image,
+                    invert,
+                    softness,
+                } = &t.kind
+                {
+                    if luma_tex.as_ref().map(|(n, _)| n != image).unwrap_or(true) {
+                        luma_tex = load_luma(&dev, image, canvas).map(|tx| (image.clone(), tx));
+                    }
+                    luma_params = Some((*softness, *invert));
+                }
+                // stinger: play the media; cut at the transition point
+                if let TransitionKind::Stinger { path, point_ms } = &t.kind {
+                    if stinger.as_ref().map(|s| s.0 != t.start).unwrap_or(true) {
+                        let args: Vec<String> = vec!["-re".into(), "-i".into(), path.clone()];
+                        stinger = crate::ffmpeg_in::FfmpegVideoIn::start(&find_ffmpeg(), &args)
+                            .ok()
+                            .map(|v| (t.start, v, None, 0));
+                    }
+                    let el = (now - t.start) / 1_000_000;
+                    let ended = stinger.as_mut().map(|s| s.1.finished()).unwrap_or(true);
+                    p = if el < *point_ms { 0.25 } else { 0.75 };
+                    if (ended && el >= *point_ms) || el > 60_000 {
+                        t.duration = 0; // finish next frame
+                        stinger = None;
+                    }
+                    if let Some((_, dec, tex, last)) = stinger.as_mut() {
+                        let ser = dec.serial();
+                        if ser != *last {
+                            *last = ser;
+                            dec.with_frame(|f| {
+                                *tex = crate::text::upload(&dev, f.width, f.height, &f.bgra)
+                                    .ok()
+                                    .map(|x| (x, f.width, f.height));
+                            });
+                        }
+                    }
+                }
                 let (from, to) = (t.from.clone(), t.to.clone());
-                let fr = t.kind.frame(p, canvas.0 as f32, canvas.1 as f32);
+                let fr = t.kind.frame(p.min(1.0), canvas.0 as f32, canvas.1 as f32);
                 for (is_to, pl) in fr.layers {
                     let scene = if is_to { &to } else { &from };
+                    let first = flat.len();
                     flatten(
                         &mut c,
                         scene,
@@ -796,6 +880,33 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         0,
                         &mut flat,
                     );
+                    if let (Some(time), Some((soft, inv))) = (pl.luma, luma_params) {
+                        for f in &mut flat[first..] {
+                            f.luma = Some((time, soft, inv));
+                        }
+                    }
+                }
+                if let Some((_, _, Some((tx, w, h)), _)) = &stinger {
+                    image_frames.insert("\u{1}stinger".into(), (tx.clone(), *w, *h));
+                    let sx = canvas.0 as f32 / *w as f32;
+                    let sy = canvas.1 as f32 / *h as f32;
+                    flat.push(Flat {
+                        source: "\u{1}stinger".into(),
+                        source_id: "ffmpeg_source".into(),
+                        settings_key: String::new(),
+                        transform: Affine2 {
+                            a: sx,
+                            d: sy,
+                            ..Affine2::IDENTITY
+                        },
+                        crop: Crop::default(),
+                        filter: ScaleFilter::Bilinear,
+                        blend: BlendType::Normal,
+                        opacity: 1.0,
+                        color: None,
+                        effect: None,
+                        luma: None,
+                    });
                 }
                 if let Some(col) = fr.overlay {
                     flat.push(Flat {
@@ -809,6 +920,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         opacity: col[3],
                         color: Some(([col[0], col[1], col[2], 1.0], canvas.0, canvas.1)),
                         effect: None,
+                        luma: None,
                     });
                 }
             }
@@ -896,7 +1008,12 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .iter()
             .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
             .collect();
-        let items = to_items(&flat, &frames, &image_frames);
+        let items = to_items(
+            &flat,
+            &frames,
+            &image_frames,
+            luma_tex.as_ref().map(|(_, t)| t),
+        );
         comp.render_scene(&items)?;
         drop(items);
         let live: Vec<_> = frames.values().map(|(t, _, _)| t.clone()).collect();
@@ -943,7 +1060,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         &mut pf,
                     );
                 }
-                let items = to_items(&pf, &frames, &image_frames);
+                let items = to_items(&pf, &frames, &image_frames, None);
                 comp.render_scene(&items)?;
                 drop(items);
                 let (w, h, rgba) = comp.preview(960)?;

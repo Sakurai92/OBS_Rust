@@ -1748,6 +1748,8 @@ impl App {
                 ("swipe_transition", "スワイプ"),
                 ("slide_transition", "スライド"),
                 ("fade_to_color_transition", "色へフェード"),
+                ("wipe_transition", "ルマワイプ"),
+                ("obs_stinger_transition", "スティンガー"),
             ] {
                 if ui.button(l).clicked() {
                     let mut name = l.to_string();

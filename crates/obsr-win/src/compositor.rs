@@ -30,8 +30,10 @@ cbuffer Item : register(b0) {
     float4 keyc;     // chroma: CbCr in xy / color key: rgb
     float4 luma;     // min, max, min smooth, max smooth
     float4 scroll;   // uv offset xy, texel size zw
+    float4 lumap;    // luma wipe: enabled, time, softness, invert
 };
 Texture2D tex : register(t0);
+Texture2D lumatex : register(t1);
 SamplerState samp : register(s0);
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -95,6 +97,12 @@ float4 ps_item(VOut i) : SV_Target {
     float4 c = textured ? tex.Sample(samp, uv) : color;
     if (fx1.w > 0.5)
         c = apply_fx(c, uv, textured);
+    if (lumap.x > 0.5) {
+        float l = lumatex.Sample(samp, i.pos.xy / canvas.xy).r;
+        if (lumap.w > 0.5) l = 1.0 - l;
+        float t = lumap.y, soft = max(lumap.z, 0.0001);
+        c.a *= l <= t - soft ? 1.0 : (l >= t ? 0.0 : (t - l) / soft);
+    }
     c.a *= canvas.w;
     return c;
 }
@@ -136,6 +144,7 @@ struct ItemCb {
     keyc: [f32; 4],
     luma: [f32; 4],
     scroll: [f32; 4],
+    lumap: [f32; 4],
 }
 
 /// What to draw for one scene item.
@@ -163,6 +172,8 @@ pub struct DrawItem<'a> {
     pub effect: Option<&'a obsr_core::video_filters::VideoEffect>,
     /// Seconds since start, for animated filters (scroll).
     pub time: f64,
+    /// Luma wipe mask: (luma texture, time, softness, invert).
+    pub luma: Option<(&'a ID3D11Texture2D, f32, f32, bool)>,
 }
 
 struct Target {
@@ -428,6 +439,13 @@ impl Compositor {
                 let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
                 cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
             }
+            let luma_srv = match it.luma {
+                Some((lt, time, soft, inv)) => {
+                    cbd.lumap = [1.0, time, soft, inv as i32 as f32];
+                    Some(self.srv_for(lt)?)
+                }
+                None => None,
+            };
             let blend = self.blend_state(it.blend)?;
             let samp = if it.filter == ScaleFilter::Point {
                 &self.point
@@ -436,13 +454,13 @@ impl Compositor {
             };
             unsafe {
                 ctx.UpdateSubresource(&self.cb, 0, None, &cbd as *const _ as _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[srv]));
+                ctx.PSSetShaderResources(0, Some(&[srv, luma_srv]));
                 ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
                 ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
                 ctx.Draw(4, 0);
             }
         }
-        unsafe { ctx.PSSetShaderResources(0, Some(&[None])) };
+        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None])) };
         Ok(())
     }
 
@@ -647,6 +665,7 @@ mod tests {
             opacity: 1.0,
             effect: None,
             time: 0.0,
+            luma: None,
         };
         let mut got = None;
         for _ in 0..2 {
