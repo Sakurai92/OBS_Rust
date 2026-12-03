@@ -61,7 +61,7 @@ struct Transition {
     to: String,
     start: u64,
     duration: u64,
-    fade: bool,
+    kind: obsr_core::transition::TransitionKind,
 }
 
 pub struct Shared {
@@ -226,7 +226,12 @@ impl Engine {
             return;
         }
         let from = std::mem::replace(&mut c.current_program_scene, scene.to_string());
-        let fade = c.current_transition != "Cut" && c.transition_duration_ms > 0;
+        let list: Vec<_> = c
+            .transitions
+            .iter()
+            .map(|t| (t.id.clone(), t.name.clone(), t.settings.clone()))
+            .collect();
+        let kind = obsr_core::transition::TransitionKind::from_name(&c.current_transition, &list);
         let dur = c.transition_duration_ms as u64 * 1_000_000;
         drop(c);
         *self.shared.transition.lock() = Some(Transition {
@@ -234,7 +239,7 @@ impl Engine {
             to: scene.to_string(),
             start: now_ns(),
             duration: dur,
-            fade,
+            kind,
         });
     }
 }
@@ -302,6 +307,7 @@ struct Flat {
     blend: BlendType,
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
+    effect: Option<obsr_core::video_filters::VideoEffect>,
 }
 
 /// Color from OBS' 0xAABBGGRR integer.
@@ -357,7 +363,13 @@ fn flatten(
             continue;
         }
         let transform = it.draw_transform.then(parent);
-        let crop = it.total_crop();
+        let mut crop = it.total_crop();
+        let effect = obsr_core::video_filters::build_effect(&src.filters, w, h);
+        crop.left += effect.extra_crop.left;
+        crop.top += effect.extra_crop.top;
+        crop.right += effect.extra_crop.right;
+        crop.bottom += effect.extra_crop.bottom;
+        let effect = effect.has_shader_work().then_some(effect);
         let (filter, blend) = (it.scale_filter, it.blend);
         match src.kind {
             SourceKind::Scene | SourceKind::Group => {
@@ -391,6 +403,7 @@ fn flatten(
                     blend,
                     opacity,
                     color,
+                    effect,
                 });
             }
         }
@@ -449,44 +462,13 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             let mut c = shared.collection.lock();
             let program = c.current_program_scene.clone();
             let mut tr = shared.transition.lock();
-            if let Some(t) = tr.as_ref() {
-                let p = ((now_ns() - t.start) as f64 / t.duration.max(1) as f64).min(1.0) as f32;
-                if !t.fade || p >= 1.0 {
-                    *tr = None;
-                    flatten(
-                        &mut c,
-                        &program,
-                        Affine2::IDENTITY,
-                        1.0,
-                        &sizes,
-                        canvas,
-                        0,
-                        &mut flat,
-                    );
-                } else {
-                    let (from, to) = (t.from.clone(), t.to.clone());
-                    flatten(
-                        &mut c,
-                        &from,
-                        Affine2::IDENTITY,
-                        1.0,
-                        &sizes,
-                        canvas,
-                        0,
-                        &mut flat,
-                    );
-                    flatten(
-                        &mut c,
-                        &to,
-                        Affine2::IDENTITY,
-                        p,
-                        &sizes,
-                        canvas,
-                        0,
-                        &mut flat,
-                    );
-                }
-            } else {
+            let now = now_ns();
+            let done = tr
+                .as_ref()
+                .map(|t| t.kind.is_instant() || t.duration == 0 || now >= t.start + t.duration)
+                .unwrap_or(true);
+            if done {
+                *tr = None;
                 flatten(
                     &mut c,
                     &program,
@@ -497,6 +479,38 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     0,
                     &mut flat,
                 );
+            } else {
+                let t = tr.as_ref().unwrap();
+                let p = ((now - t.start) as f64 / t.duration as f64) as f32;
+                let (from, to) = (t.from.clone(), t.to.clone());
+                let fr = t.kind.frame(p, canvas.0 as f32, canvas.1 as f32);
+                for (is_to, pl) in fr.layers {
+                    let scene = if is_to { &to } else { &from };
+                    flatten(
+                        &mut c,
+                        scene,
+                        pl.transform,
+                        pl.opacity,
+                        &sizes,
+                        canvas,
+                        0,
+                        &mut flat,
+                    );
+                }
+                if let Some(col) = fr.overlay {
+                    flat.push(Flat {
+                        source: "\u{1}transition-overlay".into(),
+                        source_id: "color_source".into(),
+                        settings_key: String::new(),
+                        transform: Affine2::IDENTITY,
+                        crop: Crop::default(),
+                        filter: ScaleFilter::Disable,
+                        blend: BlendType::Normal,
+                        opacity: col[3],
+                        color: Some(([col[0], col[1], col[2], 1.0], canvas.0, canvas.1)),
+                        effect: None,
+                    });
+                }
             }
             // also keep captures alive for the studio-mode preview scene
             if c.current_scene != program {
@@ -607,6 +621,8 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     filter: f.filter,
                     blend: f.blend,
                     opacity: f.opacity,
+                    effect: f.effect.as_ref(),
+                    time: now_ns() as f64 / 1e9,
                 })
             })
             .collect();

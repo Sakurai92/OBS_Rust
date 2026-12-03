@@ -23,6 +23,13 @@ cbuffer Item : register(b0) {
     float4 uvrect;   // u0, v0, u1, v1
     float4 canvas;   // canvas_w, canvas_h, mode, opacity
     float4 color;    // solid color (mode 1)
+    // video filter effect (obsr_core::video_filters::VideoEffect)
+    float4 m0; float4 m1; float4 m2; float4 m3;
+    float4 fx0;      // gamma, key mode, similarity, smoothness
+    float4 fx1;      // spill, key opacity, sharpness, enabled
+    float4 keyc;     // chroma: CbCr in xy / color key: rgb
+    float4 luma;     // min, max, min smooth, max smooth
+    float4 scroll;   // uv offset xy, texel size zw
 };
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
@@ -40,8 +47,54 @@ VOut vs_item(uint id : SV_VertexID) {
     return o;
 }
 
+float2 cbcr(float3 c) {
+    return float2(dot(c, float3(-0.100644, -0.338572, 0.439216)) + 0.501961,
+                  dot(c, float3(0.439216, -0.398942, -0.040274)) + 0.501961);
+}
+
+// Port of color_correction / chroma_key / color_key / luma_key / sharpness
+// shaders from obs-filters, applied in one pass.
+float4 apply_fx(float4 c, float2 uv, bool textured) {
+    if (textured && fx1.z != 0.0) {
+        float2 t = scroll.zw;
+        float3 n = tex.Sample(samp, uv + float2(0, -t.y)).rgb + tex.Sample(samp, uv + float2(0, t.y)).rgb
+                 + tex.Sample(samp, uv + float2(-t.x, 0)).rgb + tex.Sample(samp, uv + float2(t.x, 0)).rgb;
+        c.rgb = c.rgb + (c.rgb * 4.0 - n) * fx1.z;
+    }
+    c.rgb = pow(max(c.rgb, 0.0), fx0.x);
+    float a = c.a;
+    float4 v = float4(c.rgb, 1.0);
+    c = float4(dot(m0, v), dot(m1, v), dot(m2, v), m3.w * a);
+    if (fx0.y > 0.5 && fx0.y < 1.5) {
+        float2 k = cbcr(c.rgb);
+        float base = distance(k, keyc.xy) - fx0.z;
+        float full = pow(saturate(base / max(fx0.w, 0.0001)), 1.5);
+        float spill = pow(saturate(base / max(fx1.x, 0.0001)), 1.5);
+        c.a *= full * fx1.y;
+        float grey = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+        c.rgb = grey + (c.rgb - grey) * spill;
+    } else if (fx0.y > 1.5 && fx0.y < 2.5) {
+        float d = distance(c.rgb, keyc.rgb);
+        c.a *= saturate((d - fx0.z) / max(fx0.w, 0.0001)) * fx1.y;
+    } else if (fx0.y > 2.5) {
+        float l = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+        float lo = luma.z > 0.0 ? smoothstep(luma.x - luma.z, luma.x, l) : step(luma.x, l);
+        float hi = luma.w > 0.0 ? 1.0 - smoothstep(luma.y, luma.y + luma.w, l) : step(l, luma.y);
+        c.a *= lo * hi;
+    }
+    return c;
+}
+
 float4 ps_item(VOut i) : SV_Target {
-    float4 c = canvas.z > 0.5 ? color : tex.Sample(samp, i.uv);
+    bool textured = canvas.z < 0.5;
+    float2 uv = i.uv;
+    if (textured && any(scroll.xy != 0.0)) {
+        float2 size = uvrect.zw - uvrect.xy;
+        uv = uvrect.xy + frac((uv - uvrect.xy) / size + scroll.xy) * size;
+    }
+    float4 c = textured ? tex.Sample(samp, uv) : color;
+    if (fx1.w > 0.5)
+        c = apply_fx(c, uv, textured);
     c.a *= canvas.w;
     return c;
 }
@@ -77,6 +130,12 @@ struct ItemCb {
     uvrect: [f32; 4],
     canvas: [f32; 4],
     color: [f32; 4],
+    m: [[f32; 4]; 4],
+    fx0: [f32; 4],
+    fx1: [f32; 4],
+    keyc: [f32; 4],
+    luma: [f32; 4],
+    scroll: [f32; 4],
 }
 
 /// What to draw for one scene item.
@@ -100,6 +159,10 @@ pub struct DrawItem<'a> {
     pub filter: ScaleFilter,
     pub blend: BlendType,
     pub opacity: f32,
+    /// Filter chain effect (None = no shader work).
+    pub effect: Option<&'a obsr_core::video_filters::VideoEffect>,
+    /// Seconds since start, for animated filters (scroll).
+    pub time: f64,
 }
 
 struct Target {
@@ -346,7 +409,25 @@ impl Compositor {
                 ],
                 canvas: [self.canvas.0 as f32, self.canvas.1 as f32, mode, it.opacity],
                 color,
+                ..Default::default()
             };
+            let mut cbd = cbd;
+            if let Some(e) = it.effect {
+                use obsr_core::video_filters::KeyMode;
+                cbd.m = e.matrix;
+                let km = match e.key {
+                    KeyMode::None => 0.0,
+                    KeyMode::Chroma => 1.0,
+                    KeyMode::Color => 2.0,
+                    KeyMode::Luma => 3.0,
+                };
+                cbd.fx0 = [e.gamma, km, e.similarity, e.smoothness];
+                cbd.fx1 = [e.spill, e.key_opacity, e.sharpness, 1.0];
+                cbd.keyc = e.key_color;
+                cbd.luma = e.luma;
+                let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
+                cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
+            }
             let blend = self.blend_state(it.blend)?;
             let samp = if it.filter == ScaleFilter::Point {
                 &self.point
@@ -564,6 +645,8 @@ mod tests {
             filter: ScaleFilter::Disable,
             blend: BlendType::Normal,
             opacity: 1.0,
+            effect: None,
+            time: 0.0,
         };
         let mut got = None;
         for _ in 0..2 {

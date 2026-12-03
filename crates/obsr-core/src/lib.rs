@@ -14,6 +14,8 @@ pub mod math;
 pub mod profile;
 pub mod scene;
 pub mod source;
+pub mod transition;
+pub mod video_filters;
 pub mod video_io;
 
 pub use audio::{AudioMixer, SourceAudio};
