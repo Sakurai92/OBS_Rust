@@ -291,6 +291,8 @@ struct State {
     path: PathBuf,
     timers: RefCell<Vec<Timer>>,
     events: RefCell<Vec<Function>>,
+    /// obs_hotkey_register_frontend callbacks (name, callback)
+    hotkeys: RefCell<Vec<(String, Function)>>,
     start: Instant,
 }
 
@@ -439,6 +441,28 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     });
 
     // ---- timers / events
+    // ---- hotkeys (bindings live in the app's hotkey settings, like OBS'
+    // frontend hotkeys; obs_hotkey_save/load keep scripts working unchanged)
+    m.set("OBS_INVALID_HOTKEY_ID", -1i64)?;
+    f!("obs_hotkey_register_frontend", |lua,
+                                        (name, desc, func): (
+        String,
+        String,
+        Function
+    )| {
+        let s = lua.app_data_ref::<State>().unwrap();
+        s.hotkeys.borrow_mut().retain(|h| h.0 != name);
+        s.hotkeys.borrow_mut().push((name.clone(), func));
+        Ok(s
+            .host
+            .call("hotkey_register", &[name.into(), desc.into()])
+            .as_i64()
+            .unwrap_or(0))
+    });
+    f!("obs_hotkey_unregister", |_, _id: LV| Ok(()));
+    f!("obs_hotkey_save", |_, _id: LV| Ok(DataArray::default()));
+    f!("obs_hotkey_load", |_, _a: mlua::MultiValue| Ok(()));
+    f!("obs_hotkey_get_id", |_, _a: LV| Ok(0i64));
     f!("timer_add", |lua, (func, ms): (Function, f64)| {
         let s = lua.app_data_ref::<State>().unwrap();
         let now = s.now_ms();
@@ -672,7 +696,10 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     });
     f!(
         "obs_source_get_name",
-        |_, s: Option<UserDataRef<Source>>| Ok(s.map(|s| s.0.clone()))
+        |_, s: Option<UserDataRef<Source>>| Ok(s.map(|s| {
+            // filter handles are "<source>\u{1f}<filter>"
+            s.0.rsplit('\u{1f}').next().unwrap_or(&s.0).to_string()
+        }))
     );
     let get_id =
         lua.create_function(|lua, s: UserDataRef<Source>| Ok(host(lua).source_id(&s.0)))?;
@@ -1335,6 +1362,7 @@ impl Script {
             path: path.to_path_buf(),
             timers: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
+            hotkeys: RefCell::new(Vec::new()),
             start: Instant::now(),
         });
         let mut s = Script {
@@ -1487,6 +1515,23 @@ impl Script {
         }
     }
 
+    /// A registered frontend hotkey was pressed / released.
+    pub fn hotkey(&mut self, name: &str, pressed: bool) {
+        let cbs: Vec<Function> = self
+            .lua
+            .app_data_ref::<State>()
+            .unwrap()
+            .hotkeys
+            .borrow()
+            .iter()
+            .filter(|h| h.0 == name)
+            .map(|h| h.1.clone())
+            .collect();
+        for f in cbs {
+            self.report(f.call::<()>(pressed));
+        }
+    }
+
     /// script_save, then the settings to store.
     pub fn save(&self) -> Map<String, Value> {
         self.report(self.call("script_save", self.settings.clone()));
@@ -1586,6 +1631,12 @@ impl AnyScript {
         match self {
             Self::Lua(s) => s.fire(e),
             Self::Python(s) => s.fire(e),
+        }
+    }
+    pub fn hotkey(&mut self, name: &str, pressed: bool) {
+        match self {
+            Self::Lua(s) => s.hotkey(name, pressed),
+            Self::Python(s) => s.hotkey(name, pressed),
         }
     }
     pub fn refresh_props(&mut self) {

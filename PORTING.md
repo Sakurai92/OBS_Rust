@@ -135,3 +135,7 @@
 - Adaptive audio buffering like libobs (late data adds buffering in ticks, max 45 ticks; fixed in low latency mode)
 - HDR preview: spacing/size labels drawn with a pixel font
 - Script API: ~90 more obspython/obslua functions (scene item transform/order/lock/blend, source create/remove/rename/size/active/sync/mixers/monitoring/balance/media, transitions, profiles, scene collections, screenshots, projectors, split file, frame stats, vec2)
+- Script hotkeys: obs_hotkey_register_frontend (bindings in Settings → Hotkeys, callbacks get pressed/released), obs_hotkey_save/load accepted
+- Script filter handles: obs_source_get_filter_by_name → settings/update/enabled work on filters
+- obs_frontend_recording_add_chapter: chapter markers remuxed into MP4/MOV/MKV after the file finishes
+- obs_frontend_reset_video

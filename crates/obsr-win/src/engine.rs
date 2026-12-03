@@ -142,6 +142,10 @@ pub struct Shared {
     pub monitoring_device: Mutex<String>,
     /// Push-to-talk / push-to-mute: sources forced silent right now.
     pub forced_mute: Mutex<std::collections::HashSet<String>>,
+    /// script frontend hotkeys pressed / released (name, pressed), drained by the UI
+    pub script_hotkey_events: Mutex<Vec<(String, bool)>>,
+    /// recording chapter markers (seconds from start, name) for the current file
+    pub chapters: Mutex<Vec<(f64, String)>>,
     /// Virtual camera: (video connection id, queue).
     vcam: Mutex<Option<u64>>,
     /// Last finished recording / saved replay.
@@ -195,6 +199,8 @@ impl Engine {
             last_screenshot: Mutex::new(None),
             vcam: Mutex::new(None),
             forced_mute: Mutex::new(Default::default()),
+            script_hotkey_events: Mutex::new(Vec::new()),
+            chapters: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             video: Mutex::new(None),
@@ -498,7 +504,30 @@ impl Engine {
         if p.is_some() {
             *self.shared.last_output_path.lock() = p.clone();
         }
+        if kind == OutputKind::Recording {
+            let ch = std::mem::take(&mut *self.shared.chapters.lock());
+            if let (Some(path), false) = (p.clone(), ch.is_empty()) {
+                std::thread::spawn(move || write_chapters(&path, &ch));
+            }
+        }
         p
+    }
+
+    /// obs_frontend_recording_add_chapter: a chapter marker at the current
+    /// recording time (written into MP4 / MOV / MKV files when they finish).
+    pub fn add_chapter(&self, name: &str) -> bool {
+        let Some(since) = self.shared.stats.lock().recording_since else {
+            return false;
+        };
+        let t = now_ns().saturating_sub(since) as f64 / 1e9;
+        let mut ch = self.shared.chapters.lock();
+        let name = if name.is_empty() {
+            format!("Unnamed {}", ch.len() + 1)
+        } else {
+            name.to_string()
+        };
+        ch.push((t, name));
+        true
     }
 
     /// "録画ファイルの分割": finish the current file and continue in a new one.
@@ -865,6 +894,54 @@ impl Drop for Engine {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+/// Remux a finished recording with chapter markers (ffmetadata).
+fn write_chapters(path: &std::path::Path, ch: &[(f64, String)]) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "m4v") {
+        return;
+    }
+    let mut meta = String::from(";FFMETADATA1\n");
+    let marks: Vec<(f64, String)> = ch.to_vec();
+    for (i, (t, n)) in marks.iter().enumerate() {
+        let start = (t * 1000.0) as i64;
+        let end = marks
+            .get(i + 1)
+            .map(|m| (m.0 * 1000.0) as i64)
+            .unwrap_or(start + 86_400_000);
+        let n = n.replace(['=', ';', '#', '\\', '\n'], " ");
+        meta += &format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={n}\n");
+    }
+    let mp = path.with_extension("chapters.txt");
+    let tmp = path.with_extension(format!("chapters.{ext}"));
+    if std::fs::write(&mp, meta).is_err() {
+        return;
+    }
+    let mut cmd = std::process::Command::new(crate::ffmpeg_out::find_ffmpeg());
+    cmd.args(["-y", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-f", "ffmetadata", "-i"])
+        .arg(&mp)
+        .args(["-map", "0", "-map_metadata", "0", "-map_chapters", "1", "-c", "copy"])
+        .arg(&tmp);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(&mp);
+    if ok && std::fs::rename(&tmp, path).is_ok() {
+        log::info!("recording: wrote {} chapter(s) to {}", ch.len(), path.display());
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        log::warn!("recording: chapters could not be written to {}", path.display());
     }
 }
 

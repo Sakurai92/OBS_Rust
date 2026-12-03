@@ -39,6 +39,22 @@ enum Cmd {
     Ext(String, Vec<Value>),
 }
 
+/// Frontend hotkeys registered by scripts (name, description), shown in
+/// Settings → Hotkeys as "script:<name>".
+pub(crate) static SCRIPT_HOTKEYS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Script handle of a filter: "<source>\u{1f}<filter>".
+const FILTER_SEP: char = '\u{1f}';
+
+fn filter_mut<'a>(
+    c: &'a mut SceneCollection,
+    handle: &str,
+) -> Option<&'a mut obsr_core::source::Filter> {
+    let (src, f) = handle.split_once(FILTER_SEP)?;
+    source_any_mut(c, src)?.filters.iter_mut().find(|x| x.name == f)
+}
+
 struct AppHost {
     shared: Arc<obsr_win::engine::Shared>,
     status: RefCell<Status>,
@@ -99,6 +115,9 @@ impl Host for AppHost {
             .collect()
     }
     fn source_id(&self, name: &str) -> Option<String> {
+        if name.contains(FILTER_SEP) {
+            return filter_mut(&mut self.coll(), name).map(|f| f.id.clone());
+        }
         let c = self.coll();
         if c.scene(name).is_some() {
             return Some("scene".into());
@@ -110,6 +129,11 @@ impl Host for AppHost {
             .map(|s| s.id.clone())
     }
     fn source_settings(&self, name: &str) -> Value {
+        if name.contains(FILTER_SEP) {
+            return filter_mut(&mut self.coll(), name)
+                .map(|f| Value::Object(f.settings.clone()))
+                .unwrap_or(Value::Object(Map::new()));
+        }
         let c = self.coll();
         c.sources
             .iter()
@@ -120,6 +144,13 @@ impl Host for AppHost {
     }
     fn update_source(&self, name: &str, settings: &Map<String, Value>) {
         let mut c = self.coll();
+        if let Some(f) = filter_mut(&mut c, name) {
+            for (k, v) in settings {
+                f.settings.insert(k.clone(), v.clone());
+            }
+            self.shared.dirty.store(true, Ordering::Relaxed);
+            return;
+        }
         if let Some(s) = source_any_mut(&mut c, name) {
             for (k, v) in settings {
                 s.settings.insert(k.clone(), v.clone());
@@ -434,8 +465,27 @@ impl Host for AppHost {
                 let mut c = self.coll();
                 source_any_mut(&mut c, &n)
                     .and_then(|s| s.filters.iter().find(|x| x.name == f))
-                    .map(|x| Value::from(x.name.clone()))
+                    .map(|x| Value::from(format!("{n}{FILTER_SEP}{}", x.name)))
                     .unwrap_or(Value::Null)
+            }
+            "hotkey_register" => {
+                let (n, d) = (st(0), st(1));
+                let mut v = SCRIPT_HOTKEYS.lock().unwrap();
+                v.retain(|h| h.0 != n);
+                v.push((n, d));
+                (v.len() as i64).into()
+            }
+            "source_enabled" | "source_set_enabled" if st(0).contains(FILTER_SEP) => {
+                let mut c = self.coll();
+                let Some(f) = filter_mut(&mut c, &st(0)) else {
+                    return Value::Null;
+                };
+                if m == "source_enabled" {
+                    return f.enabled.into();
+                }
+                f.enabled = bl(1);
+                dirty();
+                Value::Null
             }
             "source_filter_count" => {
                 let mut c = self.coll();
@@ -814,6 +864,13 @@ impl App {
             }
             s.tick(dt);
         }
+        let hk: Vec<(String, bool)> =
+            std::mem::take(&mut *self.engine.shared.script_hotkey_events.lock());
+        for (n, p) in &hk {
+            for s in &mut self.scripts.list {
+                s.hotkey(n, *p);
+            }
+        }
         let cmds: Vec<Cmd> = std::mem::take(&mut *host.cmds.borrow_mut());
         for c in cmds {
             match c {
@@ -917,6 +974,10 @@ impl App {
                 }
             }
             "frontend_save" => self.save_now(),
+            "frontend_recording_add_chapter" => {
+                self.engine.add_chapter(&st(0));
+            }
+            "frontend_reset_video" => self.engine.reset_program(),
             "frontend_open_projector" => {
                 let (kind, name) = (st(0), st(3));
                 let t = match kind.to_lowercase().as_str() {

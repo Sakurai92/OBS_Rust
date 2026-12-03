@@ -325,6 +325,10 @@ impl PyScript {
         }
     }
 
+    pub fn hotkey(&mut self, name: &str, pressed: bool) {
+        self.send(json!({"t": "hotkey", "name": name, "pressed": pressed}));
+    }
+
     pub fn fire(&mut self, event: i64) {
         self.send(json!({"t": "event", "id": event}));
     }

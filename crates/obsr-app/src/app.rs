@@ -221,6 +221,11 @@ fn hotkey_label(action: &str) -> String {
     let (kind, rest) = action.split_once(':').unwrap_or((action, ""));
     match kind {
         "scene" => format!("{rest}: {}", crate::locale::tr("Basic.Hotkeys.SelectScene")),
+        "script" => scripts::SCRIPT_HOTKEYS
+            .lock()
+            .ok()
+            .and_then(|v| v.iter().find(|h| h.0 == rest).map(|h| h.1.clone()))
+            .unwrap_or_else(|| rest.to_string()),
         "mute" => format!("{rest}: ミュート"),
         "unmute" => format!("{rest}: ミュート解除"),
         "ptm" => format!("{rest}: プッシュ・トゥ・ミュート"),
@@ -757,6 +762,12 @@ impl App {
                     } else {
                         fm.remove(src);
                     }
+                } else if let Some(n) = action.strip_prefix("script:") {
+                    engine
+                        .shared
+                        .script_hotkey_events
+                        .lock()
+                        .push((n.to_string(), pressed));
                 } else if pressed {
                     run_action(&engine, action);
                 }
@@ -979,6 +990,11 @@ impl App {
             for a in audio {
                 for k in ["mute", "unmute", "ptm", "ptt"] {
                     keys.push(format!("{k}:{a}"));
+                }
+            }
+            if let Ok(v) = scripts::SCRIPT_HOTKEYS.lock() {
+                for (n, _) in v.iter() {
+                    keys.push(format!("script:{n}"));
                 }
             }
             for sc in &c.scene_order {

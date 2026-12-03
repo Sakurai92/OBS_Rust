@@ -149,7 +149,7 @@ class SceneItem:
 
 
 obs.obs_get_source_by_name = lambda n: Source(n) if _rpc("source_id", n) is not None else None
-obs.obs_source_get_name = lambda s: s.name if s else None
+obs.obs_source_get_name = lambda s: s.name.split("\x1f")[-1] if s else None
 obs.obs_source_get_id = lambda s: _rpc("source_id", s.name)
 obs.obs_source_get_unversioned_id = obs.obs_source_get_id
 obs.obs_source_get_settings = lambda s: Data(_rpc("source_settings", s.name) or {})
@@ -239,6 +239,22 @@ def _mk_ext(name, kinds, ret):
 
 for _n, _k, _r in _EXT:
     setattr(obs, _n, _mk_ext(_n, _k, _r))
+
+# ---- hotkeys
+_hotkeys = {}
+obs.OBS_INVALID_HOTKEY_ID = -1
+
+
+def _hk_register(name, desc, cb):
+    _hotkeys[name] = cb
+    return _rpc("ext", "hotkey_register", name, desc) or 0
+
+
+obs.obs_hotkey_register_frontend = _hk_register
+obs.obs_hotkey_unregister = lambda *a: None
+obs.obs_hotkey_save = lambda *a: DataArray()
+obs.obs_hotkey_load = lambda *a: None
+obs.obs_hotkey_get_id = lambda *a: 0
 
 # ---- timers / events
 _timers = []
@@ -390,6 +406,13 @@ while True:
                     x[0]()
                 except Exception:
                     blog(200, traceback.format_exc())
+    elif t == "hotkey":
+        f = _hotkeys.get(msg.get("name"))
+        if f:
+            try:
+                f(bool(msg.get("pressed")))
+            except Exception:
+                blog(200, traceback.format_exc())
     elif t == "event":
         for f in list(_events):
             try:
