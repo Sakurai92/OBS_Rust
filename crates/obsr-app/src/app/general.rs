@@ -29,6 +29,32 @@ pub struct GeneralSettings {
     pub multiview_draw_areas: bool,
     /// [Appearance] Theme (OBS theme id; "Light" in the id = light)
     pub theme: String,
+    /// [Accessibility] colors as OBS stores them (0x00BBGGRR)
+    pub override_colors: bool,
+    pub select_red: u32,
+    pub mixer_green: u32,
+    pub mixer_yellow: u32,
+    pub mixer_red: u32,
+}
+
+/// 0x00BBGGRR -> Color32
+pub fn bgr(v: u32) -> eframe::egui::Color32 {
+    eframe::egui::Color32::from_rgb((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8)
+}
+
+impl GeneralSettings {
+    pub fn selection_color(&self) -> eframe::egui::Color32 {
+        if self.override_colors { bgr(self.select_red) } else { eframe::egui::Color32::from_rgb(255, 64, 64) }
+    }
+    /// (green, yellow, red) meter colors
+    pub fn mixer_colors(&self) -> [eframe::egui::Color32; 3] {
+        if self.override_colors {
+            [bgr(self.mixer_green), bgr(self.mixer_yellow), bgr(self.mixer_red)]
+        } else {
+            use eframe::egui::Color32;
+            [Color32::from_rgb(70, 200, 90), Color32::from_rgb(220, 200, 60), Color32::from_rgb(220, 60, 60)]
+        }
+    }
 }
 
 impl Default for GeneralSettings {
@@ -55,6 +81,11 @@ impl Default for GeneralSettings {
             multiview_draw_names: true,
             multiview_draw_areas: true,
             theme: "com.obsproject.Yami.Original".into(),
+            override_colors: false,
+            select_red: 0x0000FF,
+            mixer_green: 0x267f26,
+            mixer_yellow: 0x267f7f,
+            mixer_red: 0x26267f,
         }
     }
 }
@@ -111,6 +142,11 @@ impl GeneralSettings {
                 .get("Appearance", "Theme")
                 .unwrap_or(&d.theme)
                 .to_string(),
+            override_colors: b("Accessibility", "OverrideColors", false),
+            select_red: ini.get_u32("Accessibility", "SelectRed").unwrap_or(d.select_red),
+            mixer_green: ini.get_u32("Accessibility", "MixerGreen").unwrap_or(d.mixer_green),
+            mixer_yellow: ini.get_u32("Accessibility", "MixerYellow").unwrap_or(d.mixer_yellow),
+            mixer_red: ini.get_u32("Accessibility", "MixerRed").unwrap_or(d.mixer_red),
         }
     }
 
@@ -138,6 +174,11 @@ impl GeneralSettings {
         ini.set(w, "SnapDistance", self.snap_distance);
         ini.set("General", "ConfirmOnExit", self.confirm_on_exit);
         ini.set(w, "StudioPortraitLayout", self.studio_portrait_layout);
+        ini.set("Accessibility", "OverrideColors", self.override_colors);
+        ini.set("Accessibility", "SelectRed", self.select_red);
+        ini.set("Accessibility", "MixerGreen", self.mixer_green);
+        ini.set("Accessibility", "MixerYellow", self.mixer_yellow);
+        ini.set("Accessibility", "MixerRed", self.mixer_red);
         ini.set(
             w,
             "TransitionOnDoubleClick",

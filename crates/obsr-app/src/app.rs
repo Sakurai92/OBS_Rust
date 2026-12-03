@@ -1469,6 +1469,7 @@ impl App {
                 });
             }
         }
+        let selc = self.general.selection_color();
         // selection box
         if let Some(id) = self.selected_item {
             let c = self.engine.shared.collection.lock();
@@ -1483,20 +1484,20 @@ impl App {
                 for i in 0..4 {
                     painter.line_segment(
                         [pts[i], pts[(i + 1) % 4]],
-                        Stroke::new(1.5, Color32::from_rgb(255, 64, 64)),
+                        Stroke::new(1.5, selc),
                     );
                     painter.rect_filled(
                         Rect::from_center_size(pts[i], EVec2::splat(6.0)),
                         0.0,
-                        Color32::from_rgb(255, 64, 64),
+                        selc,
                     );
                 }
                 if !it.locked {
                     let h = rot_handle(it, &to_screen);
                     let top = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.0)));
                     painter
-                        .line_segment([top, h], Stroke::new(1.5, Color32::from_rgb(255, 64, 64)));
-                    painter.circle_filled(h, 5.0, Color32::from_rgb(255, 64, 64));
+                        .line_segment([top, h], Stroke::new(1.5, selc));
+                    painter.circle_filled(h, 5.0, selc);
                 }
             }
         }
@@ -2072,12 +2073,13 @@ impl App {
                     let p = ui.painter();
                     p.rect_filled(r, 0.0, Color32::from_gray(40));
                     let frac = ((peak + 60.0) / 60.0).clamp(0.0, 1.0);
+                    let [cg, cy, cr] = self.general.mixer_colors();
                     let col = if peak > -9.0 {
-                        Color32::from_rgb(220, 60, 60)
+                        cr
                     } else if peak > -20.0 {
-                        Color32::from_rgb(220, 200, 60)
+                        cy
                     } else {
-                        Color32::from_rgb(70, 200, 90)
+                        cg
                     };
                     p.rect_filled(
                         Rect::from_min_size(r.min, EVec2::new(r.width() * frac, r.height())),
@@ -2923,6 +2925,7 @@ impl App {
                     ui.selectable_value(&mut d.tab, 5, "音声");
                     ui.selectable_value(&mut d.tab, 2, "映像");
                     ui.selectable_value(&mut d.tab, 3, "ホットキー");
+                    ui.selectable_value(&mut d.tab, 7, "アクセシビリティ");
                     ui.selectable_value(&mut d.tab, 6, "詳細");
                 });
                 ui.separator();
@@ -2937,6 +2940,23 @@ impl App {
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| match d.tab {
                         3 => {}
+                        7 => {
+                            ui.checkbox(&mut g.override_colors, "カスタム色を使用");
+                            ui.end_row();
+                            for (label, v) in [
+                                ("選択枠の色", &mut g.select_red),
+                                ("音量メーター（通常）", &mut g.mixer_green),
+                                ("音量メーター（警告）", &mut g.mixer_yellow),
+                                ("音量メーター（エラー）", &mut g.mixer_red),
+                            ] {
+                                ui.label(label);
+                                let mut rgb = [(*v & 0xff) as u8, (*v >> 8 & 0xff) as u8, (*v >> 16 & 0xff) as u8];
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    *v = rgb[0] as u32 | (rgb[1] as u32) << 8 | (rgb[2] as u32) << 16;
+                                }
+                                ui.end_row();
+                            }
+                        }
                         4 => {
                             ui.label("テーマ");
                             egui::ComboBox::from_id_salt("theme")
