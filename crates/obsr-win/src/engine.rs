@@ -646,7 +646,22 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         .into_iter()
                         .filter(|s| s.id == "ffmpeg_source" || s.id == "dshow_input")
                         .filter_map(|s| {
-                            crate::ffmpeg_in::input_args(&s.id, &s.settings).map(|a| (s.name, a))
+                            let mut a = crate::ffmpeg_in::input_args(&s.id, &s.settings)?;
+                            let mode = s
+                                .extra
+                                .get("deinterlace_mode")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let order = s
+                                .extra
+                                .get("deinterlace_field_order")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            // the filter rides along as a trailing pseudo-arg (part of the restart key)
+                            if let Some(vf) = crate::ffmpeg_in::deinterlace_filter(mode, order) {
+                                a.push(format!("\u{2}{vf}"));
+                            }
+                            Some((s.name, a))
                         })
                         .collect()
                 };
@@ -657,7 +672,17 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 });
                 for (name, args) in &wanted {
                     if !media.contains_key(name) {
-                        match crate::ffmpeg_in::FfmpegVideoIn::start(&find_ffmpeg(), args) {
+                        let (vf, input): (Vec<&String>, Vec<&String>) =
+                            args.iter().partition(|a| a.starts_with('\u{2}'));
+                        let input: Vec<String> = input.into_iter().cloned().collect();
+                        let vf = vf
+                            .first()
+                            .map(|v| v.trim_start_matches('\u{2}').to_string());
+                        match crate::ffmpeg_in::FfmpegVideoIn::start_vf(
+                            &find_ffmpeg(),
+                            &input,
+                            vf.as_deref(),
+                        ) {
                             Ok(v) => {
                                 media.insert(name.clone(), (args.join("\u{1}"), v, None, 0));
                             }

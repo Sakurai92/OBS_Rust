@@ -1375,6 +1375,47 @@ impl App {
             }
             ui.close();
         }
+        if let Some(n) = self.selected_source_name() {
+            let (is_async, mode) = {
+                let c = self.engine.shared.collection.lock();
+                c.source(&n)
+                    .map(|s| {
+                        (
+                            s.id == "dshow_input" || s.id == "ffmpeg_source",
+                            s.extra
+                                .get("deinterlace_mode")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or((false, 0))
+            };
+            if is_async {
+                ui.menu_button("インターレース解除", |ui| {
+                    for (v, l) in [
+                        (0, "無効"),
+                        (1, "破棄"),
+                        (2, "レトロ"),
+                        (3, "ブレンド"),
+                        (4, "ブレンド 2x"),
+                        (5, "線形"),
+                        (6, "線形 2x"),
+                        (7, "Yadif"),
+                        (8, "Yadif 2x"),
+                    ] {
+                        if ui.radio(mode == v, l).clicked() {
+                            let n2 = n.clone();
+                            self.with_coll(|c| {
+                                if let Some(s) = c.source_mut(&n2) {
+                                    s.extra.insert("deinterlace_mode".into(), v.into());
+                                }
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
         if ui.button("変換の編集…").clicked() {
             self.transform_edit = Some(id);
             ui.close();

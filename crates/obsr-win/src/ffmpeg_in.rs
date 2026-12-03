@@ -71,12 +71,19 @@ pub struct FfmpegVideoIn {
 
 impl FfmpegVideoIn {
     pub fn start(ffmpeg: &Path, input: &[String]) -> std::io::Result<Self> {
+        Self::start_vf(ffmpeg, input, None)
+    }
+
+    /// With an optional video filter (e.g. deinterlacing).
+    pub fn start_vf(ffmpeg: &Path, input: &[String], vf: Option<&str>) -> std::io::Result<Self> {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "info", "-nostdin"])
             .args(input)
-            .args([
-                "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1",
-            ])
+            .args(["-map", "0:v:0"]);
+        if let Some(vf) = vf {
+            cmd.args(["-vf", vf]);
+        }
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -277,6 +284,25 @@ pub fn input_args(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> O
         }
         _ => None,
     }
+}
+
+/// Port of obs-source-deinterlace.c modes (source "deinterlace_mode" /
+/// "deinterlace_field_order") to ffmpeg filters.
+pub fn deinterlace_filter(mode: i64, field_order: i64) -> Option<String> {
+    let parity = if field_order == 1 { "bff" } else { "tff" };
+    let f = match mode {
+        0 => return None,
+        1 => "field=type=top".to_string(),            // discard
+        2 => format!("yadif=mode=0:parity={parity}"), // retro
+        3 => "w3fdif".to_string(),                    // blend
+        4 => format!("yadif=mode=1:parity={parity}"), // blend 2x
+        5 => format!("yadif=mode=0:parity={parity}"), // linear
+        6 => format!("yadif=mode=1:parity={parity}"), // linear 2x
+        7 => format!("yadif=mode=0:parity={parity}"), // yadif
+        8 => format!("yadif=mode=1:parity={parity}"), // yadif 2x
+        _ => return None,
+    };
+    Some(f)
 }
 
 /// Audio input for a dshow device's paired audio (OBS "audio_device_id").
