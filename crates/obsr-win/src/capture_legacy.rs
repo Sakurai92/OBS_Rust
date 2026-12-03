@@ -302,6 +302,7 @@ pub enum AnyCapture {
     Wgc(crate::capture::WgcCapture),
     Dxgi(DxgiCapture),
     Gdi(GdiCapture),
+    Game(crate::game_capture::GameCapture),
 }
 
 impl AnyCapture {
@@ -310,6 +311,7 @@ impl AnyCapture {
             AnyCapture::Wgc(c) => c.frame(),
             AnyCapture::Dxgi(c) => c.frame(dev),
             AnyCapture::Gdi(c) => c.frame(dev),
+            AnyCapture::Game(c) => c.frame(dev),
         }
     }
 }

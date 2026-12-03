@@ -1,0 +1,470 @@
+//! Game capture (win-capture/game-capture.c, inject-helper) for 64-bit
+//! D3D11 games: injects obsr_hook.dll with CreateRemoteThread(LoadLibraryW),
+//! then reads the shared texture the hook publishes. Until the hook delivers
+//! frames (other APIs, 32-bit games, blocked injection) it falls back to
+//! window capture of the same window, like the previous behaviour.
+
+use crate::capture::{CaptureTarget, WgcCapture};
+use crate::d3d::Device;
+use obsr_hook::{mapping_name, HookInfo, HOOK_MAGIC};
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+pub fn hook_dll_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("obsr_hook.dll")))
+        .unwrap_or_else(|| PathBuf::from("obsr_hook.dll"))
+}
+
+/// Load `dll` into process `pid` (inject-helper.c inject_library_obf, without
+/// the obfuscation). 64-bit targets only.
+pub fn inject(pid: u32, dll: &std::path::Path) -> Result<(), String> {
+    unsafe {
+        let proc = OpenProcess(
+            PROCESS_CREATE_THREAD
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+        .map_err(|e| format!("OpenProcess: {e}"))?;
+        let mut wow = BOOL(0);
+        let _ = IsWow64Process(proc, &mut wow);
+        if wow.as_bool() {
+            let _ = CloseHandle(proc);
+            return Err("32-bit process is not supported".into());
+        }
+        let path: Vec<u16> = dll
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let bytes = path.len() * 2;
+        let mem = VirtualAllocEx(proc, None, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if mem.is_null() {
+            let _ = CloseHandle(proc);
+            return Err("VirtualAllocEx failed".into());
+        }
+        let r = (|| {
+            WriteProcessMemory(proc, mem, path.as_ptr() as _, bytes, None)
+                .map_err(|e| format!("WriteProcessMemory: {e}"))?;
+            let k32 =
+                GetModuleHandleW(windows::core::w!("kernel32.dll")).map_err(|e| e.to_string())?;
+            let ll = GetProcAddress(k32, windows::core::s!("LoadLibraryW"))
+                .ok_or("LoadLibraryW not found")?;
+            let th = CreateRemoteThread(
+                proc,
+                None,
+                0,
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+                >(ll)),
+                Some(mem),
+                0,
+                None,
+            )
+            .map_err(|e| format!("CreateRemoteThread: {e}"))?;
+            WaitForSingleObject(th, 5000);
+            let mut code = 0u32;
+            let _ = GetExitCodeThread(th, &mut code);
+            let _ = CloseHandle(th);
+            if code == 0 {
+                return Err("LoadLibraryW failed in the target".into());
+            }
+            Ok(())
+        })();
+        let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+        let _ = CloseHandle(proc);
+        r
+    }
+}
+
+struct Shm {
+    map: HANDLE,
+    view: *mut HookInfo,
+}
+unsafe impl Send for Shm {}
+
+impl Drop for Shm {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view as _,
+            });
+            let _ = CloseHandle(self.map);
+        }
+    }
+}
+
+fn open_shm(pid: u32) -> Option<Shm> {
+    let name: Vec<u16> = mapping_name(pid).encode_utf16().chain([0]).collect();
+    unsafe {
+        let map = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(name.as_ptr())).ok()?;
+        let view = MapViewOfFile(
+            map,
+            FILE_MAP_ALL_ACCESS,
+            0,
+            0,
+            std::mem::size_of::<HookInfo>(),
+        )
+        .Value as *mut HookInfo;
+        if view.is_null() {
+            let _ = CloseHandle(map);
+            return None;
+        }
+        Some(Shm { map, view })
+    }
+}
+
+struct Inner {
+    pid: u32,
+    hwnd: isize,
+    next_scan: std::time::Instant,
+    shm: Option<Shm>,
+    tex: Option<(u64, ID3D11Texture2D, u32, u32)>,
+    last_frame: u64,
+    last_new_frame: std::time::Instant,
+    injected: bool,
+    retry_at: std::time::Instant,
+    fallback: Option<WgcCapture>,
+}
+
+pub struct GameCapture {
+    /// "any fullscreen application" mode: follow the foreground fullscreen window
+    any: bool,
+    cursor: bool,
+    inner: Mutex<Inner>,
+}
+
+fn tick() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+impl GameCapture {
+    /// `hwnd` 0 = any fullscreen application.
+    pub fn start(hwnd: isize, cursor: bool) -> Self {
+        let pid = window_pid(hwnd);
+        Self {
+            any: hwnd == 0,
+            cursor,
+            inner: Mutex::new(Inner {
+                pid,
+                hwnd,
+                next_scan: std::time::Instant::now(),
+                shm: None,
+                tex: None,
+                last_frame: 0,
+                last_new_frame: std::time::Instant::now(),
+                injected: false,
+                retry_at: std::time::Instant::now(),
+                fallback: None,
+            }),
+        }
+    }
+
+    /// Hook frames, else window capture.
+    pub fn frame(&self, dev: &Device) -> Option<(ID3D11Texture2D, u32, u32)> {
+        let mut g = self.inner.lock();
+        let now = std::time::Instant::now();
+        if self.any && now >= g.next_scan {
+            g.next_scan = now + std::time::Duration::from_secs(1);
+            let fg = foreground_fullscreen();
+            if fg != g.hwnd {
+                // new target: start over (OBS: game-capture "any fullscreen" re-hook)
+                g.hwnd = fg;
+                g.pid = window_pid(fg);
+                g.shm = None;
+                g.tex = None;
+                g.fallback = None;
+                g.injected = false;
+                g.retry_at = now;
+            }
+        }
+        if g.hwnd == 0 {
+            return None;
+        }
+        if g.shm.is_none() && now >= g.retry_at {
+            g.retry_at = now + std::time::Duration::from_secs(2);
+            g.shm = open_shm(g.pid);
+            if g.shm.is_none() && !g.injected && g.pid != 0 && g.pid != std::process::id() {
+                g.injected = true; // one attempt, like OBS' inject-helper per hook
+                match inject(g.pid, &hook_dll_path()) {
+                    Ok(()) => log::info!("game capture: hooked pid {}", g.pid),
+                    Err(e) => log::warn!("game capture: injection into pid {} failed: {e}", g.pid),
+                }
+            }
+        }
+        let mut hooked = None;
+        if let Some(shm) = &g.shm {
+            let info = unsafe { &mut *shm.view };
+            unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
+            let snap = unsafe { std::ptr::read_volatile(info) };
+            if snap.magic == HOOK_MAGIC && snap.handle != 0 {
+                hooked = Some(snap);
+            }
+        }
+        if let Some(info) = hooked {
+            if g.tex.as_ref().map(|t| t.0) != Some(info.handle) {
+                let mut t: Option<ID3D11Texture2D> = None;
+                let r = unsafe {
+                    dev.device
+                        .OpenSharedResource(HANDLE(info.handle as _), &mut t)
+                };
+                g.tex = r
+                    .ok()
+                    .and(t)
+                    .map(|t| (info.handle, t, info.width, info.height));
+            }
+            if info.frame != g.last_frame {
+                g.last_frame = info.frame;
+                g.last_new_frame = now;
+            }
+            // hook alive and presenting: use it
+            if g.last_new_frame.elapsed() < std::time::Duration::from_secs(3) {
+                if let Some((_, t, w, h)) = g.tex.clone() {
+                    g.fallback = None; // MEMORY: no WGC session while hooked
+                    return Some((t, w, h));
+                }
+            }
+        }
+        if g.fallback.is_none() {
+            g.fallback = WgcCapture::start(dev, CaptureTarget::Window(g.hwnd), self.cursor).ok();
+        }
+        g.fallback.as_ref().and_then(|f| f.frame())
+    }
+
+    /// True while frames come from the hook.
+    pub fn is_hooked(&self) -> bool {
+        self.inner.lock().fallback.is_none()
+    }
+}
+
+fn window_pid(hwnd: isize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)) };
+    pid
+}
+
+/// Foreground window that covers its whole monitor (game-capture.c
+/// "any fullscreen application"), or 0.
+pub fn foreground_fullscreen() -> isize {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+    };
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.0.is_null() || h == GetShellWindow() || h == GetDesktopWindow() {
+            return 0;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return 0;
+        }
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return 0;
+        }
+        let m = mi.rcMonitor;
+        if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom {
+            // our own windows (fullscreen projector) are not games
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == std::process::id() {
+                return 0;
+            }
+            h.0 as isize
+        } else {
+            0
+        }
+    }
+}
+
+/// Make the hook's texture usable here (tests / same-process hook).
+pub fn open_shared(dev: &Device, handle: u64) -> Option<ID3D11Texture2D> {
+    let mut t: Option<ID3D11Texture2D> = None;
+    unsafe {
+        dev.device
+            .OpenSharedResource(HANDLE(handle as _), &mut t)
+            .ok()?
+    };
+    t.and_then(|t| t.cast().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Child-process half of `injects_and_reads_frames`: present red frames.
+    #[test]
+    #[ignore]
+    fn present_red_child() {
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!("obsr present test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                48,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC {
+                BufferDesc: DXGI_MODE_DESC {
+                    Width: 64,
+                    Height: 48,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ..Default::default()
+                },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                OutputWindow: hwnd,
+                Windowed: TRUE,
+                SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+                ..Default::default()
+            };
+            let (mut sc, mut dev, mut ctx) = (None, None, None);
+            D3D11CreateDeviceAndSwapChain(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&desc),
+                Some(&mut sc),
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .unwrap();
+            let (sc, dev, ctx): (IDXGISwapChain, ID3D11Device, ID3D11DeviceContext) =
+                (sc.unwrap(), dev.unwrap(), ctx.unwrap());
+            let bb: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
+            let mut rtv = None;
+            dev.CreateRenderTargetView(&bb, None, Some(&mut rtv))
+                .unwrap();
+            let rtv = rtv.unwrap();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 40 {
+                ctx.ClearRenderTargetView(&rtv, &[1.0, 0.0, 0.0, 1.0]);
+                let _ = sc.Present(1, DXGI_PRESENT(0));
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
+    }
+
+    fn find_hook_dll() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let deps = exe.parent()?;
+        [
+            deps.join("obsr_hook.dll"),
+            deps.parent()?.join("obsr_hook.dll"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    }
+
+    /// Spawn a D3D11 app, inject obsr_hook.dll into it and read its frames
+    /// through the shared texture.
+    #[test]
+    fn injects_and_reads_frames() {
+        if std::env::var_os("OBSR_REQUIRE_D3D").is_none() {
+            return; // CI only (needs a GPU/WARP device and the built DLL)
+        }
+        let dll = find_hook_dll().expect("obsr_hook.dll not built");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "game_capture::tests::present_red_child",
+                "--nocapture",
+            ])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r = (|| -> Result<(), String> {
+            inject(pid, &dll)?;
+            let dev = Device::new().map_err(|e| e.to_string())?;
+            let t0 = std::time::Instant::now();
+            loop {
+                if let Some(shm) = open_shm(pid) {
+                    let info = unsafe { &mut *shm.view };
+                    unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
+                    let s = unsafe { std::ptr::read_volatile(info) };
+                    if s.frame > 2 && s.handle != 0 {
+                        assert_eq!((s.width, s.height), (64, 48));
+                        let tex = open_shared(&dev, s.handle).ok_or("OpenSharedResource failed")?;
+                        let stage = dev
+                            .staging(
+                                64,
+                                48,
+                                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                                    s.format as i32,
+                                ),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        unsafe {
+                            dev.context.CopyResource(&stage, &tex);
+                            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                            dev.context
+                                .Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                                .map_err(|e| e.to_string())?;
+                            let px = std::slice::from_raw_parts(m.pData as *const u8, 4);
+                            let got = [px[0], px[1], px[2]];
+                            dev.context.Unmap(&stage, 0);
+                            assert_eq!(got, [0, 0, 255], "BGRA red expected");
+                        }
+                        return Ok(());
+                    }
+                }
+                if t0.elapsed().as_secs() > 20 {
+                    return Err("no frames from the hook".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })();
+        let _ = child.kill();
+        r.unwrap();
+    }
+}

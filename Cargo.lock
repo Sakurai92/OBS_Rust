@@ -1429,12 +1429,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-hook"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "obsr-win"
 version = "0.1.0"
 dependencies = [
  "base64",
  "log",
  "obsr-core",
+ "obsr-hook",
  "parking_lot",
  "serde_json",
  "sha2",

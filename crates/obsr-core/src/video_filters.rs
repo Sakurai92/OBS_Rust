@@ -93,6 +93,8 @@ pub struct VideoEffect {
     pub scale_to: Option<(u32, u32)>,
     /// gpu_delay (Render Delay) in milliseconds
     pub delay_ms: u32,
+    /// Ignore the texture's alpha (game capture without "allow transparency").
+    pub opaque: bool,
 }
 
 impl Default for VideoEffect {
@@ -115,6 +117,7 @@ impl Default for VideoEffect {
             clut: None,
             scale_to: None,
             delay_ms: 0,
+            opaque: false,
         }
     }
 }

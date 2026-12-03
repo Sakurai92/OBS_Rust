@@ -383,7 +383,10 @@ mod tests {
                     }
                 }
             }
-            assert!(t0.elapsed().as_secs() < 60, "no browser frame (WebView2 runtime missing?)");
+            assert!(
+                t0.elapsed().as_secs() < 60,
+                "no browser frame (WebView2 runtime missing?)"
+            );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }

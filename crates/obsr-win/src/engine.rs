@@ -9,6 +9,7 @@ use crate::clock::{now_ns, sleep_until_ns};
 use crate::compositor::{Compositor, DrawItem, DrawSource};
 use crate::d3d::Device;
 use crate::ffmpeg_out::{find_ffmpeg, FfmpegOutput, OutputConfig, Target, VideoEncoder};
+use crate::game_capture::GameCapture;
 use crate::wasapi::{Resampler, WasapiCapture};
 use obsr_core::audio::{mul_to_db, AudioMixer, SourceAudio};
 use obsr_core::math::Affine2;
@@ -541,7 +542,16 @@ fn flatten(
         };
         let transform = pre.then(it.draw_transform).then(parent);
         let mut crop = it.total_crop();
-        let effect = fx;
+        let mut effect = fx;
+        if src.id == "game_capture"
+            && !src
+                .settings
+                .get("allow_transparency")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            effect.opaque = true;
+        }
         crop.left += effect.extra_crop.left;
         crop.top += effect.extra_crop.top;
         crop.right += effect.extra_crop.right;
@@ -1196,15 +1206,28 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         .get("cursor")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                let mut return_any = false;
                 let target = if f.source_id == "monitor_capture" {
                     capture::resolve_monitor(&settings).map(|m| CaptureTarget::Monitor(m.handle))
                 } else {
-                    // game_capture falls back to window capture of its window until the hook is ported
+                    // game_capture "any_fullscreen" (OBS default): hwnd 0, resolved by GameCapture
+                    let mode = settings
+                        .get("capture_mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("any_fullscreen");
+                    if f.source_id == "game_capture" && mode == "any_fullscreen" {
+                        return_any = true;
+                    }
                     settings
                         .get("window")
                         .and_then(|v| v.as_str())
                         .and_then(capture::find_window)
                         .map(|w| CaptureTarget::Window(w.hwnd))
+                };
+                let target = if return_any {
+                    Some(CaptureTarget::Window(0))
+                } else {
+                    target
                 };
                 // OBS "method": monitor 0 auto / 1 DXGI / 2 WGC; window 0 auto / 1 BitBlt / 2 WGC
                 let method = settings.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1231,6 +1254,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(true);
                         Some(AnyCapture::Gdi(GdiCapture::start(h, cursor, client)))
+                    }
+                    (Some(CaptureTarget::Window(h)), "game_capture", _) => {
+                        Some(AnyCapture::Game(GameCapture::start(h, cursor)))
                     }
                     (Some(t), _, _) => wgc(t),
                     (None, _, _) => None,

@@ -33,6 +33,7 @@ cbuffer Item : register(b0) {
     float4 lumap;    // luma wipe: enabled, time, softness, invert
     float4 maskp;    // mask: enabled, kind (0 alpha / 1 color), clut enabled, clut amount
     float4 maskc;    // mask color (color mask) rgba
+    float4 misc;     // x: force opaque
 };
 Texture2D tex : register(t0);
 Texture2D lumatex : register(t1);
@@ -109,6 +110,8 @@ float4 ps_item(VOut i) : SV_Target {
         uv = uvrect.xy + frac((uv - uvrect.xy) / size + scroll.xy) * size;
     }
     float4 c = textured ? tex.Sample(samp, uv) : color;
+    if (textured && misc.x > 0.5)
+        c.a = 1.0;
     if (fx1.w > 0.5)
         c = apply_fx(c, uv, textured);
     if (maskp.z > 0.5)
@@ -169,6 +172,7 @@ struct ItemCb {
     lumap: [f32; 4],
     maskp: [f32; 4],
     maskc: [f32; 4],
+    misc: [f32; 4],
 }
 
 /// What to draw for one scene item.
@@ -469,6 +473,7 @@ impl Compositor {
                 cbd.fx0 = [e.gamma, km, e.similarity, e.smoothness];
                 cbd.fx1 = [e.spill, e.key_opacity, e.sharpness, 1.0];
                 cbd.keyc = e.key_color;
+                cbd.misc[0] = e.opaque as i32 as f32;
                 cbd.luma = e.luma;
                 let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
                 cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
