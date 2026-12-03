@@ -66,7 +66,7 @@
 | obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。操作・音声取得なし |
 | obs-websocket v5 | 🟡 | 認証・約100リクエスト（入力/フィルタ/シーンアイテム/トランジション/出力/仮想カメラ/設定）・イベント |
 | obs-vst（VST 2.x） | ✅ | プラグイン選択・エディタ表示・チャンク保存 |
-| スクリプト（Lua / Python） | 🟡 | Lua 5.4（LuaJIT ではない）と、実行時に読み込む Python 3。obslua/obspython の主要API |
+| スクリプト（Lua / Python） | 🟡 | LuaJIT（ffi・jit 利用可）と、実行時に読み込む Python 3。obslua/obspython の主要API |
 | ネイティブプラグイン（.dll）読込 | ➖ | libobs の C ABI 全体の再現が必要なため対象外 |
 | frontend-tools | ✅ | 出力タイマー・自動シーン切替（設定保存）・ログビューア・スクリプト |
 | 仮想カメラ | 🟡 | OBS互換の共有メモリ `OBSVirtualCamVideo` に出力。カメラとして見せるには OBS Studio の仮想カメラモジュール登録が必要 |

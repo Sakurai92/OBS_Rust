@@ -806,7 +806,8 @@ impl Script {
     }
 
     pub fn from_source(path: &str, code: &str, settings: Map<String, Value>, host: Rc<dyn FrontendHost>) -> Script {
-        let lua = Lua::new();
+        // like obs-scripting-lua: luaL_openlibs (incl. ffi / jit) on LuaJIT
+        let lua = unsafe { Lua::unsafe_new_with(mlua::StdLib::ALL, mlua::LuaOptions::default()) };
         lua.set_app_data(Ctx {
             host,
             timers: RefCell::new(Vec::new()),
@@ -1106,5 +1107,18 @@ end
         let host = Rc::new(Host { c, log: RefCell::new(Vec::new()) });
         let s = Script::from_source("bad.lua", "this is not lua", Map::new(), host);
         assert!(s.error.is_some());
+    }
+
+    #[test]
+    fn luajit_ffi_available() {
+        let c = Arc::new(Mutex::new(SceneCollection::new_default("t")));
+        let host = Rc::new(Host { c, log: RefCell::new(Vec::new()) });
+        let s = Script::from_source(
+            "ffi.lua",
+            "local ffi = require('ffi'); ffi.cdef('int abs(int);'); assert(ffi.C.abs(-3) == 3); assert(jit.version:find('LuaJIT'))",
+            Map::new(),
+            host,
+        );
+        assert_eq!(s.error, None);
     }
 }
