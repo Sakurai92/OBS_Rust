@@ -2336,6 +2336,17 @@ impl App {
             let ps = self.engine.shared.collection.lock().current_scene.clone();
             self.engine.transition_to(&ps);
         }
+        if studio {
+            // T-bar (OBSBasic::tBar)
+            let mut v = self.engine.tbar().unwrap_or(0.0);
+            let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false).text("Tバー"));
+            if r.changed() {
+                self.engine.set_tbar(v);
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                self.engine.release_tbar();
+            }
+        }
         ui.horizontal(|ui| {
             ui.label("期間");
             ui.add(

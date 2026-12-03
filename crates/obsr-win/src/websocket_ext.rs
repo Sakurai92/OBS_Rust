@@ -403,6 +403,17 @@ impl EngineHandle {
             "GetCurrentSceneTransitionCursor" => {
                 Ok(json!({"transitionCursor": self.transition_progress().unwrap_or(1.0)}))
             }
+            "SetTBarPosition" => {
+                if !self.shared.studio_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err((status::STUDIO_MODE_NOT_ACTIVE, "Studio mode is not active".into()));
+                }
+                let pos = need(d, "position")?.as_f64().unwrap_or(0.0) as f32;
+                self.set_tbar(pos);
+                if d.get("release").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    self.release_tbar();
+                }
+                Ok(Value::Null)
+            }
             // ------------------------------------------------ filters
             "GetSourceFilterKindList" => Ok(json!({"sourceFilterKinds": FILTER_KINDS})),
             "GetSourceFilterDefaultSettings" => {

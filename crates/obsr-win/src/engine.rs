@@ -94,6 +94,8 @@ pub struct Shared {
     /// profile changed by a remote request (websocket); the frontend saves it
     pub profile_dirty: AtomicBool,
     pub last_replay: Mutex<Option<PathBuf>>,
+    /// T-bar position while dragging (studio mode manual transition)
+    pub tbar: Mutex<Option<f32>>,
     pub studio_preview: Mutex<PreviewFrame>,
     /// Multiview open: the graphics thread renders scene thumbnails
     /// (round-robin, one scene per preview tick) into `multiview`.
@@ -140,6 +142,7 @@ impl Engine {
             studio_mode: AtomicBool::new(false),
             profile_dirty: AtomicBool::new(false),
             last_replay: Mutex::new(None),
+            tbar: Mutex::new(None),
             studio_preview: Mutex::new(PreviewFrame::default()),
             multiview_on: AtomicBool::new(false),
             multiview: Mutex::new(HashMap::new()),
@@ -385,6 +388,36 @@ impl EngineHandle {
     }
 
     /// Scene switch with the current transition (port of TransitionToScene).
+    /// Move the T-bar (OBSBasic::TBarChanged): starts a manual transition to
+    /// the preview scene; `pos` 0..1.
+    pub fn set_tbar(&self, pos: f32) {
+        let pos = pos.clamp(0.0, 1.0);
+        if self.shared.tbar.lock().is_none() {
+            let preview = self.shared.collection.lock().current_scene.clone();
+            if preview == self.shared.collection.lock().current_program_scene {
+                return;
+            }
+            self.transition_to(&preview);
+        }
+        *self.shared.tbar.lock() = Some(pos);
+    }
+
+    /// Release the T-bar (OBSBasic::TBarReleased): completes when at the end,
+    /// otherwise cancels back to the old program scene.
+    pub fn release_tbar(&self) {
+        let Some(pos) = self.shared.tbar.lock().take() else { return };
+        let mut tr = self.shared.transition.lock();
+        if pos >= 0.999 {
+            *tr = None;
+        } else if let Some(t) = tr.take() {
+            self.shared.collection.lock().current_program_scene = t.from;
+        }
+    }
+
+    pub fn tbar(&self) -> Option<f32> {
+        *self.shared.tbar.lock()
+    }
+
     /// Progress 0..1 of the running transition (None when idle).
     pub fn transition_progress(&self) -> Option<f64> {
         self.shared.transition.lock().as_ref().map(|t| {
@@ -1104,10 +1137,14 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             let program = c.current_program_scene.clone();
             let mut tr = shared.transition.lock();
             let now = now_ns();
-            let done = tr
-                .as_ref()
-                .map(|t| t.kind.is_instant() || t.duration == 0 || now >= t.start + t.duration)
-                .unwrap_or(true);
+            let tbar = *shared.tbar.lock();
+            let done = match tbar {
+                Some(_) => tr.is_none(),
+                None => tr
+                    .as_ref()
+                    .map(|t| t.kind.is_instant() || t.duration == 0 || now >= t.start + t.duration)
+                    .unwrap_or(true),
+            };
             if done {
                 *tr = None;
                 flatten(
@@ -1123,7 +1160,10 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             } else {
                 use obsr_core::transition::TransitionKind;
                 let t = tr.as_mut().unwrap();
-                let mut p = ((now - t.start) as f64 / t.duration as f64) as f32;
+                let mut p = match tbar {
+                    Some(v) => v,
+                    None => ((now - t.start) as f64 / t.duration as f64) as f32,
+                };
                 // luma wipe: make sure the luma texture is loaded
                 let mut luma_params = None;
                 if let TransitionKind::LumaWipe {
