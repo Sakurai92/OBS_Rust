@@ -157,7 +157,16 @@ impl OutputConfig {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
         let gop = (2 * self.fps_num / self.fps_den.max(1)).max(1).to_string();
         let vb = format!("{}k", self.video_bitrate_kbps);
-        let mut a: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y"]
+        let mut a: Vec<String> = vec![
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y",
+            "-stats_period",
+            "1",
+            "-progress",
+            "pipe:2",
+        ]
             .into_iter()
             .map(String::from)
             .collect();
@@ -367,6 +376,38 @@ pub struct FfmpegOutput {
     paused: AtomicBool,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
+    /// ffmpeg -progress values (output side)
+    pub progress: Arc<Progress>,
+}
+
+/// Output statistics reported by ffmpeg (-progress).
+#[derive(Default)]
+pub struct Progress {
+    pub total_size: AtomicU64,
+    pub drop_frames: AtomicU64,
+    pub dup_frames: AtomicU64,
+    pub out_time_us: AtomicU64,
+}
+
+impl Progress {
+    /// Parse one `key=value` progress line; returns false for other lines.
+    pub fn parse(&self, line: &str) -> bool {
+        let Some((k, v)) = line.split_once('=') else { return false };
+        let n = || v.trim().parse::<u64>().ok();
+        let slot = match k {
+            "total_size" => &self.total_size,
+            "drop_frames" => &self.drop_frames,
+            "dup_frames" => &self.dup_frames,
+            "out_time_us" => &self.out_time_us,
+            "frame" | "fps" | "bitrate" | "out_time_ms" | "out_time" | "speed" | "progress" => return true,
+            _ if k.starts_with("stream_") => return true,
+            _ => return false,
+        };
+        if let Some(x) = n() {
+            slot.store(x, Ordering::Relaxed);
+        }
+        true
+    }
 }
 
 impl FfmpegOutput {
@@ -396,14 +437,19 @@ impl FfmpegOutput {
             .spawn()
             .map_err(|e| OutputError::Spawn(cfg.ffmpeg.display().to_string(), e))?;
         let log_lines = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let progress = Arc::new(Progress::default());
         if let Some(stderr) = child.stderr.take() {
             let ll = log_lines.clone();
+            let pr = progress.clone();
             std::thread::spawn(move || {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(stderr)
                     .lines()
                     .map_while(Result::ok)
                 {
+                    if pr.parse(&line) {
+                        continue;
+                    }
                     log::warn!("ffmpeg: {line}");
                     let mut l = ll.lock();
                     if l.len() < 20 {
@@ -447,6 +493,7 @@ impl FfmpegOutput {
             paused: AtomicBool::new(false),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
+            progress,
         }))
     }
 

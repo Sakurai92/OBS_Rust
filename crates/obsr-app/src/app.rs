@@ -4,6 +4,7 @@ mod filters_ui;
 mod general;
 mod multiview;
 mod scripts;
+mod stats;
 mod tools;
 mod wizard;
 use eframe::egui::{
@@ -178,6 +179,7 @@ struct App {
     wizard: Option<wizard::Wizard>,
     vst_plugins: Option<Vec<String>>,
     scripts: scripts::Scripts,
+    stats: stats::Stats,
 }
 
 impl App {
@@ -224,6 +226,7 @@ impl App {
             wizard: None,
             vst_plugins: None,
             scripts: Default::default(),
+            stats: Default::default(),
         };
         app.scripts_load();
         app.tools
@@ -1072,6 +1075,10 @@ impl App {
                 }
             });
             ui.menu_button("表示(V)", |ui| {
+                if ui.button("統計").clicked() {
+                    self.stats.open = true;
+                    ui.close();
+                }
                 if ui.button("マルチビュー (ウィンドウ)").clicked() {
                     self.mv.open = true;
                     ui.close();
@@ -2517,6 +2524,7 @@ impl App {
         self.websocket_window(ctx);
         self.tools_windows(ctx);
         self.scripts_window(ctx);
+        self.stats_window(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }

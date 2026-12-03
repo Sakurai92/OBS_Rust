@@ -292,6 +292,18 @@ impl EngineHandle {
         Ok(())
     }
 
+    /// (bytes sent/written, frames dropped by the encoder, frames fed)
+    pub fn output_stats(&self, kind: OutputKind) -> Option<(u64, u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.shared.outputs.lock().get(&kind).map(|o| {
+            (
+                o.out.progress.total_size.load(Relaxed),
+                o.out.progress.drop_frames.load(Relaxed),
+                o.out.frames_written.load(Relaxed),
+            )
+        })
+    }
+
     /// Start the virtual camera (OBSBasic::StartVirtualCam).
     pub fn start_virtualcam(&self) -> Result<(), String> {
         if self.shared.virtualcam.lock().is_some() {
@@ -1906,4 +1918,30 @@ pub fn process_memory_bytes() -> u64 {
             0
         }
     }
+}
+
+/// Total CPU time (user + kernel) of this process in 100 ns units.
+pub fn process_cpu_time() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).is_ok() {
+            let f = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+            f(k) + f(u)
+        } else {
+            0
+        }
+    }
+}
+
+/// Free bytes on the volume holding `path`.
+pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut free = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(&HSTRING::from(path.as_os_str()), Some(&mut free), None, None).ok()?;
+    }
+    Some(free)
 }
