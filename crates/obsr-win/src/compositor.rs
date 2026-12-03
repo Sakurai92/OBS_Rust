@@ -871,6 +871,8 @@ pub struct Compositor {
     /// Some = HDR canvas (linear scRGB in RGBA16F) and P010 output
     hdr: Option<HdrMode>,
     /// HDR preview window: swap chain, its window and size
+    /// sRGB view of the canvas last returned by canvas_target
+    cur_srgb_rtv: Option<ID3D11RenderTargetView>,
     hdr_preview: Option<(
         windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
         isize,
