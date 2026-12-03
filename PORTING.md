@@ -14,19 +14,19 @@
 | media-io/audio-io.c, obs-audio.c | `obsr-core/audio.rs` | 🟡 | ミックス・トラック・遅延開始は移植。適応バッファリングは簡略化 |
 | obs-audio-controls.c（フェーダー曲線・dB） | `obsr-core/audio.rs` | ✅ | 3次 / IEC / 対数 |
 | obs-source.c（音量・ミュート・バランス・同期オフセット・トラック） | `obsr-core/audio.rs` | ✅ | **省メモリ**: ソースごとの出力バッファを1本化（192KB→8KB） |
-| obs-source.c（モニタリング） | — | ⬜ | |
+| obs-source.c（モニタリング） | `audio.rs`, `wasapi.rs` | ✅ | モニタリングデバイス選択あり |
 | obs-source.c（プッシュ・トゥ・トーク/ミュート） | `obsr-core/hotkey.rs` | ✅ | 遅延（ms）も移植 |
-| obs-source-deinterlace.c | — | ⬜ | |
+| obs-source-deinterlace.c | `compositor.rs` | 🟡 | 破棄/レトロ/ブレンド/線形（Yadif は線形補間で近似）、フィールド順 |
 | obs-source-transition.c | `obsr-core/transition.rs`, `engine.rs` | 🟡 | **省メモリ**: 両シーンを中間テクスチャなしで直接描画 |
 | obs-video.c（描画ループ・NV12変換・ダウンロード） | `obsr-win/compositor.rs`, `engine.rs` | ✅ | **省メモリ**: ステージング面は録画/配信中のみ |
 | obs-video-gpu-encode.c（テクスチャエンコード） | — | ⬜ | フェーズ2でNVENC直結にする |
 | obs-data.c / シーンコレクションJSON | `obsr-core/collection.rs` | ✅ | OBSのJSONをそのまま読み書き。未知のキーも保持 |
 | util/config-file.c（basic.ini） | `obsr-core/profile.rs` | 🟡 | 出力/映像/音声の主要キー |
-| obs-hotkey.c | `obsr-core/hotkey.rs`, `obsr-win/hotkeys.rs` | 🟡 | 読み込み・グローバル検出・動作は移植。設定画面での割り当て編集は未対応 |
+| obs-hotkey.c | `obsr-core/hotkey.rs`, `obsr-win/hotkeys.rs` | ✅ | 読み込み・グローバル検出・動作・設定画面での割り当て |
 | obs-output.c / obs-encoder.c | `obsr-win/ffmpeg_out.rs` | 🟡 | フェーズ1はffmpeg.exe経由 |
 | obs-output-delay.c（配信遅延） | — | ⬜ | |
 | obs-canvas.c / obs-view.c（複数キャンバス） | — | ⬜ | |
-| obs-properties.c（汎用プロパティUI） | — | ⬜ | 現在はソース種類ごとに手書き |
+| obs-properties.c（汎用プロパティUI） | `app.rs` | 🟡 | 専用画面のない種類は設定値の汎用エディタで編集 |
 | obs-module.c（プラグイン読み込み） | — | ⬜ | |
 | libobs-d3d11 | `obsr-win/d3d.rs`, `compositor.rs` | 🟡 | 必要な部分のみ |
 | libobs-winrt | `obsr-win/capture.rs` | ✅ | WGC |
@@ -40,7 +40,7 @@
 | win-capture: 画面キャプチャ（DXGI複製） | ✅ | WGC/DXGI 切替可 |
 | win-capture: ウィンドウキャプチャ（WGC） | ✅ | `title:class:exe` 形式で互換 |
 | win-capture: ウィンドウキャプチャ（BitBlt） | ✅ | WGC/BitBlt 切替可（カーソル含む） |
-| win-capture: ゲームキャプチャ（フック） | 🟡 | D3D11/DXGI の Present フックのみ（D3D9/OpenGL/Vulkan 未対応、アンチチート対策なし） |
+| win-capture: ゲームキャプチャ（フック） | 🟡 | D3D11（共有テクスチャ）/ OpenGL・D3D9（共有メモリ）。Vulkan・D3D12・32bit ゲーム未対応 |
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
 | 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
@@ -64,9 +64,9 @@
 | nv-filters（NVIDIA 音声/映像エフェクト） | ⬜ | NVIDIA Broadcast SDK と RTX GPU が必要 |
 | obs-transitions: cut / fade / swipe / slide / fade_to_color / luma wipe / stinger | ✅ | ルマ画像はOBSインストール先から、無ければ生成。スティンガーは切替点まで旧シーン |
 | obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。操作・音声取得なし |
-| obs-websocket v5 | 🟡 | 認証・主要リクエスト・イベント。config.json 互換 |
+| obs-websocket v5 | 🟡 | 認証・約100リクエスト（入力/フィルタ/シーンアイテム/トランジション/出力/仮想カメラ/設定）・イベント |
 | obs-vst（VST 2.x） | ✅ | プラグイン選択・エディタ表示・チャンク保存 |
-| スクリプト（Lua） | 🟡 | Lua 5.4（LuaJIT ではない）＋ obslua の主要API（ソース/シーン/データ/プロパティ/タイマー/イベント/出力）。Python は未対応 |
+| スクリプト（Lua / Python） | 🟡 | Lua 5.4（LuaJIT ではない）と、実行時に読み込む Python 3。obslua/obspython の主要API |
 | ネイティブプラグイン（.dll）読込 | ➖ | libobs の C ABI 全体の再現が必要なため対象外 |
 | frontend-tools | ✅ | 出力タイマー・自動シーン切替（設定保存）・ログビューア・スクリプト |
 | 仮想カメラ | 🟡 | OBS互換の共有メモリ `OBSVirtualCamVideo` に出力。カメラとして見せるには OBS Studio の仮想カメラモジュール登録が必要 |
@@ -82,12 +82,12 @@
 | 変換メニュー / 変換の編集ダイアログ | ✅ |
 | ソースのプロパティ / フィルター画面 | ✅ 対応ソース・フィルタのみ |
 | 設定（配信/出力/映像/ホットキー/WebSocket） | 🟡 主要項目 |
-| 設定（一般/音声/詳細） | 🟡 主要項目（アクセシビリティなし） |
+| 設定（一般/音声/アクセシビリティ/詳細） | 🟡 主要項目 |
 | スタジオモード / プロジェクター | ✅ |
 | マルチビュー | ✅ |
 | シーンコレクション・プロファイルの切替/新規/複製/名前変更/削除 | ✅ |
 | 録画一時停止・分割 / リプレイ保存 | ✅ |
-| 自動構成ウィザード / テーマ | ✅（帯域テストなし・テーマはライト/ダーク） |
+| 自動構成ウィザード / テーマ | ✅（帯域テストあり・OBS の .obt/.ovt テーマの色を反映） |
 | アップデータ | ⬜ |
 
 ## メモリ削減の方針
@@ -96,3 +96,4 @@
 2. 同じデータを複製しない（ソースごとの6ミックス分バッファを1本に）
 3. Qt の代わりに egui（即時モードで部品オブジェクトを持たない）
 4. フェーズ2: NVENC にGPUテクスチャを直接渡し、CPUへの読み戻しをなくす
+| 統計ウィンドウ / ログファイル / クラッシュレポート / Tバー | ✅ |
