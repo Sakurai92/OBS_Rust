@@ -15,14 +15,14 @@
 | obs-audio-controls.c（フェーダー曲線・dB） | `obsr-core/audio.rs` | ✅ | 3次 / IEC / 対数 |
 | obs-source.c（音量・ミュート・バランス・同期オフセット・トラック） | `obsr-core/audio.rs` | ✅ | **省メモリ**: ソースごとの出力バッファを1本化（192KB→8KB） |
 | obs-source.c（モニタリング） | — | ⬜ | |
-| obs-source.c（プッシュ・トゥ・トーク/ミュート） | — | ⬜ | |
+| obs-source.c（プッシュ・トゥ・トーク/ミュート） | `obsr-core/hotkey.rs` | ✅ | 遅延（ms）も移植 |
 | obs-source-deinterlace.c | — | ⬜ | |
-| obs-source-transition.c | `engine.rs` | 🟡 | フェード/カットのみ |
+| obs-source-transition.c | `obsr-core/transition.rs`, `engine.rs` | 🟡 | **省メモリ**: 両シーンを中間テクスチャなしで直接描画 |
 | obs-video.c（描画ループ・NV12変換・ダウンロード） | `obsr-win/compositor.rs`, `engine.rs` | ✅ | **省メモリ**: ステージング面は録画/配信中のみ |
 | obs-video-gpu-encode.c（テクスチャエンコード） | — | ⬜ | フェーズ2でNVENC直結にする |
 | obs-data.c / シーンコレクションJSON | `obsr-core/collection.rs` | ✅ | OBSのJSONをそのまま読み書き。未知のキーも保持 |
 | util/config-file.c（basic.ini） | `obsr-core/profile.rs` | 🟡 | 出力/映像/音声の主要キー |
-| obs-hotkey.c | — | ⬜ | |
+| obs-hotkey.c | `obsr-core/hotkey.rs`, `obsr-win/hotkeys.rs` | 🟡 | 読み込み・グローバル検出・動作は移植。設定画面での割り当て編集は未対応 |
 | obs-output.c / obs-encoder.c | `obsr-win/ffmpeg_out.rs` | 🟡 | フェーズ1はffmpeg.exe経由 |
 | obs-output-delay.c（配信遅延） | — | ⬜ | |
 | obs-canvas.c / obs-view.c（複数キャンバス） | — | ⬜ | |
@@ -45,7 +45,7 @@
 | win-wasapi: アプリケーション音声キャプチャ | ⬜ | |
 | win-dshow: 映像キャプチャデバイス（キャプボ/カメラ） | ⬜ | 次の優先候補 |
 | win-asio | ⬜ | |
-| image-source: 画像 / 画像スライドショー / 色ソース | 🟡 | 色ソースのみ |
+| image-source: 画像 / 画像スライドショー / 色ソース | 🟡 | WICで読み込み。GIFアニメは1フレーム目のみ、スライドショーの切替効果は未対応 |
 | obs-text（GDI+テキスト） / text-freetype2 | ⬜ | |
 | obs-ffmpeg: メディアソース | ⬜ | |
 | obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe で代替 |
@@ -58,11 +58,14 @@
 | obs-outputs: SRT/RIST（obs-ffmpeg） | 🟡 | SRTは ffmpeg 経由 |
 | obs-webrtc（WHIP） | ⬜ | |
 | rtmp-services（サービス一覧） | ⬜ | 現在はサーバーURL直接入力 |
-| obs-filters（映像）: crop / scale / color / color_key / chroma_key / luma_key / mask / sharpness / scroll / clut / gpu_delay / hdr_tonemap / sdr_on_hdr | ⬜ | 設定はJSONに保持される |
-| obs-filters（音声）: gain / noise_gate / noise_suppress（RNNoise） / compressor / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ⬜ | |
+| obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | `obsr-core/video_filters.rs`。**省メモリ**: 1パスのシェーダーにまとめ、フィルタごとのテクスチャなし |
+| obs-filters（映像）: scale / mask / clut / gpu_delay / hdr_tonemap / sdr_on_hdr / render_delay | ⬜ | 設定はJSONに保持される |
+| obs-filters（音声）: gain / noise_gate / compressor / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ✅ | `obsr-core/audio_filters.rs`。サイドチェーンは未対応 |
+| obs-filters（音声）: noise_suppress（RNNoise / Speex / NVIDIA） | ⬜ | モデル・SDKが必要 |
 | nv-filters（NVIDIA背景除去など） | ⬜ | |
 | obs-transitions: fade / cut | ✅ | |
-| obs-transitions: swipe / slide / fade_to_color / wipe（ルマ） / stinger | ⬜ | |
+| obs-transitions: swipe / slide / fade_to_color | ✅ | |
+| obs-transitions: wipe（ルマ） / stinger | ⬜ | フェードで代替 |
 | obs-browser（CEF） | ⬜ | メモリ最大の部品。軽量化方針を検討 |
 | obs-websocket | ⬜ | |
 | obs-vst / obs-vst3 | ⬜ | |
@@ -81,7 +84,7 @@
 | 変換メニュー（リセット/画面に合わせる/引き伸ばす/中央/回転/反転） | ✅ |
 | 変換の編集ダイアログ | ⬜ |
 | ソースのプロパティ（対応ソースのみ） | ✅ |
-| フィルター画面 | ⬜ |
+| フィルター画面 | ✅ 移植済みフィルタのプロパティ付き |
 | 詳細オーディオプロパティ | 🟡 同期オフセットのみ |
 | 設定（配信/出力/映像） | 🟡 主要項目のみ |
 | 設定（一般/音声/ホットキー/アクセシビリティ/詳細） | ⬜ |
