@@ -1,8 +1,7 @@
-use crate::{mapping_name, HookInfo, HOOK_MAGIC, HOOK_VERSION};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use windows::core::{w, Interface, HRESULT, PCWSTR};
+use windows::core::{w, Interface, HRESULT};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -10,7 +9,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type PresentFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
@@ -20,8 +18,6 @@ static ORIG_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PRESENT1: AtomicUsize = AtomicUsize::new(0);
 
 struct State {
-    _map: HANDLE,
-    view: *mut HookInfo,
     tex: Option<ID3D11Texture2D>,
     key: (usize, u32, u32, i32),
 }
@@ -29,9 +25,6 @@ unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-fn tick() -> u64 {
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
-}
 
 /// Typeless-compatible format for a back buffer: shared textures can't be
 /// sRGB-only in every driver, so keep the exact format (CopyResource needs it).
@@ -47,45 +40,11 @@ unsafe fn capture(swap: *mut c_void) {
         Ok(g) => g,
         Err(_) => return,
     };
-    let st = guard.get_or_insert_with(|| {
-        let name: Vec<u16> = mapping_name(GetCurrentProcessId())
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let map = CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            None,
-            PAGE_READWRITE,
-            0,
-            std::mem::size_of::<HookInfo>() as u32,
-            PCWSTR(name.as_ptr()),
-        )
-        .unwrap_or_default();
-        let view = if map.is_invalid() {
-            std::ptr::null_mut()
-        } else {
-            MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as *mut HookInfo
-        };
-        if !view.is_null() {
-            *view = HookInfo {
-                magic: HOOK_MAGIC,
-                version: HOOK_VERSION,
-                ..Default::default()
-            };
-        }
-        State {
-            _map: map,
-            view,
-            tex: None,
-            key: (0, 0, 0, 0),
-        }
+    let st = guard.get_or_insert_with(|| State {
+        tex: None,
+        key: (0, 0, 0, 0),
     });
-    if st.view.is_null() {
-        return;
-    }
-    let info = &mut *st.view;
-    // nobody reading: skip the copy
-    if tick().saturating_sub(std::ptr::read_volatile(&info.keepalive)) > 3000 {
+    if !crate::shmem::wanted() {
         return;
     }
     let Ok(dev) = sc.GetDevice::<ID3D11Device>() else {
@@ -123,10 +82,14 @@ unsafe fn capture(swap: *mut c_void) {
             return;
         };
         let Ok(h) = res.GetSharedHandle() else { return };
-        info.handle = h.0 as u64;
-        info.width = d.Width;
-        info.height = d.Height;
-        info.format = d.Format.0 as u32;
+        crate::shmem::with_info(|info| {
+            info.kind = crate::KIND_SHTEX;
+            info.api = 1;
+            info.handle = h.0 as u64;
+            info.width = d.Width;
+            info.height = d.Height;
+            info.format = d.Format.0 as u32;
+        });
         st.tex = Some(t);
         st.key = key;
     }
@@ -140,7 +103,7 @@ unsafe fn capture(swap: *mut c_void) {
         ctx.CopyResource(tex, &bb);
     }
     ctx.Flush();
-    std::ptr::write_volatile(&mut info.frame, info.frame.wrapping_add(1));
+    crate::shmem::with_info(|info| std::ptr::write_volatile(&mut info.frame, info.frame.wrapping_add(1)));
 }
 
 unsafe extern "system" fn present_hook(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {
@@ -165,7 +128,7 @@ unsafe extern "system" fn present1_hook(
     orig(this, sync, flags, params)
 }
 
-unsafe fn patch(slot: *mut usize, new: usize, orig: &AtomicUsize) {
+pub(crate) unsafe fn patch(slot: *mut usize, new: usize, orig: &AtomicUsize) {
     let cur = *slot;
     if cur == new {
         return; // already hooked
@@ -263,6 +226,9 @@ unsafe fn install() -> windows::core::Result<()> {
     drop(sc);
     drop(dev);
     let _ = DestroyWindow(hwnd);
+    // other APIs (OBS hooks every loaded API)
+    crate::gl::install();
+    crate::d3d9::install();
     Ok(())
 }
 

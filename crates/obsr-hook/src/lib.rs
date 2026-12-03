@@ -1,7 +1,8 @@
 //! Game capture hook: the in-process half of game capture.
 //! Port (by behaviour) of plugins/win-capture/graphics-hook (dxgi-capture.cpp,
-//! d3d11-capture.cpp) for the D3D11 path, with shared-texture ("shtex")
-//! capture only.
+//! d3d11-capture.cpp, gl-capture.cpp, d3d9-capture.cpp): D3D11 uses a
+//! shared texture ("shtex"); OpenGL and D3D9 copy pixels through shared
+//! memory ("shmem").
 //!
 //! On load it creates a throw-away D3D11 device + swap chain, reads the
 //! IDXGISwapChain vtable and redirects Present / Present1. Each Present
@@ -27,10 +28,24 @@ pub struct HookInfo {
     pub frame: u64,
     /// GetTickCount64 of the capture side's last read
     pub keepalive: u64,
+    /// 0 = shared texture (`handle`), 1 = shared memory (pixels in the
+    /// mapping named by `data_mapping_name(pid, serial)`, BGRA rows)
+    pub kind: u32,
+    pub pitch: u32,
+    /// bumped whenever the data mapping is recreated (size change)
+    pub serial: u32,
+    /// which API is hooked: 1 d3d11/dxgi, 2 opengl, 3 d3d9
+    pub api: u32,
 }
 
 pub const HOOK_MAGIC: u32 = 0x4F42_5352; // "OBSR"
-pub const HOOK_VERSION: u32 = 1;
+pub const HOOK_VERSION: u32 = 2;
+pub const KIND_SHTEX: u32 = 0;
+pub const KIND_SHMEM: u32 = 1;
+
+pub fn data_mapping_name(pid: u32, serial: u32) -> String {
+    format!("Local\\obsr_hook_data_{pid}_{serial}")
+}
 
 pub fn mapping_name(pid: u32) -> String {
     format!("Local\\obsr_hook_{pid}")
@@ -38,3 +53,9 @@ pub fn mapping_name(pid: u32) -> String {
 
 #[cfg(windows)]
 mod hook;
+#[cfg(windows)]
+mod shmem;
+#[cfg(windows)]
+mod gl;
+#[cfg(windows)]
+mod d3d9;

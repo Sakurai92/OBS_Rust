@@ -1,12 +1,13 @@
 //! Game capture (win-capture/game-capture.c, inject-helper) for 64-bit
-//! D3D11 games: injects obsr_hook.dll with CreateRemoteThread(LoadLibraryW),
-//! then reads the shared texture the hook publishes. Until the hook delivers
+//! D3D11 / OpenGL / D3D9 games: injects obsr_hook.dll with
+//! CreateRemoteThread(LoadLibraryW), then reads the shared texture (D3D11)
+//! or the shared-memory frames (OpenGL, D3D9) the hook publishes. Until the hook delivers
 //! frames (other APIs, 32-bit games, blocked injection) it falls back to
 //! window capture of the same window, like the previous behaviour.
 
 use crate::capture::{CaptureTarget, WgcCapture};
 use crate::d3d::Device;
-use obsr_hook::{mapping_name, HookInfo, HOOK_MAGIC};
+use obsr_hook::{data_mapping_name, mapping_name, HookInfo, HOOK_MAGIC, KIND_SHMEM};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use windows::core::{Interface, PCWSTR};
@@ -129,7 +130,37 @@ fn open_shm(pid: u32) -> Option<Shm> {
     }
 }
 
+/// Pixel mapping of a shmem hook (serial, mapping, view)
+struct DataMap {
+    serial: u32,
+    map: HANDLE,
+    view: *const u8,
+}
+unsafe impl Send for DataMap {}
+impl Drop for DataMap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as _ });
+            let _ = CloseHandle(self.map);
+        }
+    }
+}
+
+fn open_data(pid: u32, serial: u32) -> Option<DataMap> {
+    let name: Vec<u16> = data_mapping_name(pid, serial).encode_utf16().chain([0]).collect();
+    unsafe {
+        let map = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())).ok()?;
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0).Value as *const u8;
+        if view.is_null() {
+            let _ = CloseHandle(map);
+            return None;
+        }
+        Some(DataMap { serial, map, view })
+    }
+}
+
 struct Inner {
+    data: Option<DataMap>,
     pid: u32,
     hwnd: isize,
     next_scan: std::time::Instant,
@@ -161,6 +192,7 @@ impl GameCapture {
             any: hwnd == 0,
             cursor,
             inner: Mutex::new(Inner {
+                data: None,
                 pid,
                 hwnd,
                 next_scan: std::time::Instant::now(),
@@ -214,6 +246,8 @@ impl GameCapture {
             let snap = unsafe { std::ptr::read_volatile(info) };
             if snap.magic == HOOK_MAGIC && snap.handle != 0 {
                 hooked = Some(snap);
+            } else if snap.magic == HOOK_MAGIC && snap.kind == KIND_SHMEM && snap.width > 0 {
+                return self.shmem_frame(&mut g, dev, snap, now);
             }
         }
         if let Some(info) = hooked {
@@ -238,6 +272,52 @@ impl GameCapture {
                     g.fallback = None; // MEMORY: no WGC session while hooked
                     return Some((t, w, h));
                 }
+            }
+        }
+        if g.fallback.is_none() {
+            g.fallback = WgcCapture::start(dev, CaptureTarget::Window(g.hwnd), self.cursor).ok();
+        }
+        g.fallback.as_ref().and_then(|f| f.frame())
+    }
+
+    /// OpenGL / D3D9 hooks: copy the published pixels into a texture.
+    fn shmem_frame(
+        &self,
+        g: &mut Inner,
+        dev: &Device,
+        info: HookInfo,
+        now: std::time::Instant,
+    ) -> Option<(ID3D11Texture2D, u32, u32)> {
+        if g.data.as_ref().map(|d| d.serial != info.serial).unwrap_or(true) {
+            g.data = open_data(g.pid, info.serial);
+            g.tex = None;
+        }
+        let key = info.serial as u64 | 1 << 63;
+        if g.tex.as_ref().map(|t| t.0 != key || t.2 != info.width || t.3 != info.height).unwrap_or(true) {
+            g.tex = dev
+                .texture(
+                    info.width,
+                    info.height,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    D3D11_BIND_SHADER_RESOURCE,
+                )
+                .ok()
+                .map(|t| (key, t, info.width, info.height));
+            g.last_frame = 0;
+        }
+        if info.frame != g.last_frame {
+            if let (Some(d), Some((_, t, _, _))) = (&g.data, &g.tex) {
+                unsafe {
+                    dev.context.UpdateSubresource(t, 0, None, d.view as _, info.pitch, 0);
+                }
+            }
+            g.last_frame = info.frame;
+            g.last_new_frame = now;
+        }
+        if g.last_new_frame.elapsed() < std::time::Duration::from_secs(3) {
+            if let Some((_, t, w, h)) = g.tex.clone() {
+                g.fallback = None;
+                return Some((t, w, h));
             }
         }
         if g.fallback.is_none() {
@@ -463,6 +543,98 @@ mod tests {
                 }
                 if t0.elapsed().as_secs() > 20 {
                     return Err("no frames from the hook".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })();
+        let _ = child.kill();
+        r.unwrap();
+    }
+
+    /// Child-process half of `injects_gl_and_reads_frames`: an OpenGL
+    /// window (GDI generic is enough) clearing to green.
+    #[test]
+    #[ignore]
+    fn present_gl_child() {
+        use windows::Win32::Graphics::Gdi::GetDC;
+        use windows::Win32::Graphics::OpenGL::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!("obsr gl test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                40,
+                30,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dc = GetDC(hwnd);
+            let pfd = PIXELFORMATDESCRIPTOR {
+                nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
+                nVersion: 1,
+                dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+                iPixelType: PFD_TYPE_RGBA,
+                cColorBits: 32,
+                cAlphaBits: 8,
+                ..Default::default()
+            };
+            let pf = ChoosePixelFormat(dc, &pfd);
+            SetPixelFormat(dc, pf, &pfd).unwrap();
+            let rc = wglCreateContext(dc).unwrap();
+            wglMakeCurrent(dc, rc).unwrap();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 40 {
+                glClearColor(0.0, 1.0, 0.0, 1.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+                let _ = SwapBuffers(dc);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
+    }
+
+    /// Inject into an OpenGL app and read its frames through shared memory.
+    #[test]
+    fn injects_gl_and_reads_frames() {
+        if std::env::var_os("OBSR_REQUIRE_D3D").is_none() {
+            return;
+        }
+        let dll = find_hook_dll().expect("obsr_hook.dll not built");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "game_capture::tests::present_gl_child", "--nocapture"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r = (|| -> Result<(), String> {
+            inject(pid, &dll)?;
+            let t0 = std::time::Instant::now();
+            loop {
+                if let Some(shm) = open_shm(pid) {
+                    let info = unsafe { &mut *shm.view };
+                    unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
+                    let s = unsafe { std::ptr::read_volatile(info) };
+                    if s.frame > 2 && s.kind == KIND_SHMEM {
+                        assert_eq!((s.width, s.height, s.api), (40, 30, 2));
+                        let d = open_data(pid, s.serial).ok_or("data mapping")?;
+                        let px = unsafe { std::slice::from_raw_parts(d.view, 4) };
+                        assert_eq!([px[0], px[1], px[2]], [0, 255, 0], "BGRA green expected");
+                        return Ok(());
+                    }
+                }
+                if t0.elapsed().as_secs() > 20 {
+                    return Err("no frames from the GL hook".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
