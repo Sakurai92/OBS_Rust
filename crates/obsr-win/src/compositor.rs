@@ -674,8 +674,17 @@ struct Target {
 
 impl Target {
     fn new(dev: &Device, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<Self> {
+        Self::make(dev, w, h, fmt, false)
+    }
+
+    /// Canvas targets: BGRA8 canvases get an extra sRGB render-target view.
+    fn canvas(dev: &Device, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<Self> {
+        Self::make(dev, w, h, fmt, true)
+    }
+
+    fn make(dev: &Device, w: u32, h: u32, fmt: DXGI_FORMAT, srgb: bool) -> Result<Self> {
         let bind = D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0);
-        if fmt != DXGI_FORMAT_B8G8R8A8_UNORM {
+        if !srgb || fmt != DXGI_FORMAT_B8G8R8A8_UNORM {
             let tex = dev.texture(w, h, fmt, bind)?;
             return Ok(Self {
                 rtv: dev.rtv(&tex)?,
@@ -1037,7 +1046,7 @@ impl Compositor {
             srv_cache: HashMap::new(),
             canvas,
             output,
-            program: Target::new(dev, canvas.0, canvas.1, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+            program: Target::canvas(dev, canvas.0, canvas.1, DXGI_FORMAT_B8G8R8A8_UNORM)?,
             studio: None,
             multiview: None,
             trans: None,
@@ -1130,27 +1139,27 @@ impl Compositor {
             Canvas::Program => &self.program,
             Canvas::Studio => {
                 if self.studio.is_none() {
-                    self.studio = Some(Target::new(&self.dev, w, h, cf)?);
+                    self.studio = Some(Target::canvas(&self.dev, w, h, cf)?);
                 }
                 self.studio.as_ref().unwrap()
             }
             Canvas::View => {
                 if self.view.is_none() {
-                    self.view = Some(Target::new(&self.dev, w, h, cf)?);
+                    self.view = Some(Target::canvas(&self.dev, w, h, cf)?);
                 }
                 self.view.as_ref().unwrap()
             }
             Canvas::Multiview => {
                 if self.multiview.is_none() {
-                    self.multiview = Some(Target::new(&self.dev, w, h, cf)?);
+                    self.multiview = Some(Target::canvas(&self.dev, w, h, cf)?);
                 }
                 self.multiview.as_ref().unwrap()
             }
             Canvas::TransA | Canvas::TransB => {
                 if self.trans.is_none() {
                     self.trans = Some((
-                        Target::new(&self.dev, w, h, cf)?,
-                        Target::new(&self.dev, w, h, cf)?,
+                        Target::canvas(&self.dev, w, h, cf)?,
+                        Target::canvas(&self.dev, w, h, cf)?,
                     ));
                 }
                 let tr = self.trans.as_ref().unwrap();
@@ -2000,7 +2009,7 @@ impl Compositor {
         self.hdr = hdr;
         let (w, h) = self.canvas;
         let cf = self.canvas_fmt();
-        self.program = Target::new(&self.dev, w, h, cf)?;
+        self.program = Target::canvas(&self.dev, w, h, cf)?;
         self.studio = None;
         self.view = None;
         self.multiview = None;
