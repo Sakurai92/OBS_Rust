@@ -38,6 +38,8 @@ const ADDABLE: &[(&str, &str)] = &[
     ("wasapi_input_capture", "音声入力キャプチャ"),
     ("wasapi_output_capture", "音声出力キャプチャ"),
     ("color_source_v3", "色ソース"),
+    ("dshow_input", "映像キャプチャデバイス"),
+    ("ffmpeg_source", "メディアソース"),
     ("image_source", "画像"),
     ("text_gdiplus_v3", "テキスト (GDI+)"),
     ("slideshow_v2", "画像スライドショー"),
@@ -89,6 +91,8 @@ struct App {
     windows: Vec<capture::WindowInfo>,
     in_devices: Vec<wasapi::AudioDevice>,
     out_devices: Vec<wasapi::AudioDevice>,
+    /// DirectShow (video, audio) device names
+    dshow: (Vec<String>, Vec<String>),
     fader: FaderType,
     last_rec_path: Option<std::path::PathBuf>,
 }
@@ -119,6 +123,7 @@ impl App {
             windows: Vec::new(),
             in_devices: Vec::new(),
             out_devices: Vec::new(),
+            dshow: (Vec::new(), Vec::new()),
             fader: FaderType::Cubic,
             last_rec_path: None,
         }
@@ -146,6 +151,7 @@ impl App {
         self.windows = capture::windows();
         self.in_devices = wasapi::devices(false);
         self.out_devices = wasapi::devices(true);
+        self.dshow = obsr_win::ffmpeg_in::dshow_devices(&obsr_win::ffmpeg_in::ffmpeg_path());
     }
 
     fn save_replay(&mut self) {
@@ -1446,6 +1452,72 @@ impl App {
                 }
                 id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
                     text_props(ui, &mut s);
+                }
+                "dshow_input" => {
+                    for (key, label, list) in [("video_device_id", "デバイス", &self.dshow.0), ("audio_device_id", "音声デバイス", &self.dshow.1)] {
+                        let cur = s.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let shown = cur.split(':').next().unwrap_or("").to_string();
+                        egui::ComboBox::from_label(label).selected_text(if shown.is_empty() { "（なし）".to_string() } else { shown.clone() }).width(300.0).show_ui(ui, |ui| {
+                            if key == "audio_device_id" && ui.selectable_label(shown.is_empty(), "（なし）").clicked() {
+                                s.insert(key.into(), "".into());
+                            }
+                            for d in list {
+                                if ui.selectable_label(*d == shown, d).clicked() {
+                                    // OBS format "name:path"; path is not needed by ffmpeg
+                                    s.insert(key.into(), format!("{d}:").into());
+                                }
+                            }
+                        });
+                    }
+                    let mut custom = s.get("res_type").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
+                    if ui.checkbox(&mut custom, "解像度を指定").changed() {
+                        s.insert("res_type".into(), (custom as i64).into());
+                    }
+                    if custom {
+                        let mut r = s.get("resolution").and_then(|v| v.as_str()).unwrap_or("1920x1080").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label("解像度");
+                            if ui.text_edit_singleline(&mut r).changed() {
+                                s.insert("resolution".into(), r.into());
+                            }
+                        });
+                    }
+                }
+                "ffmpeg_source" => {
+                    let mut local = s.get("is_local_file").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if ui.checkbox(&mut local, "ローカルファイル").changed() {
+                        s.insert("is_local_file".into(), local.into());
+                    }
+                    if local {
+                        let cur = s.get("local_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
+                            if ui.button("参照").clicked() {
+                                if let Some(f) = rfd::FileDialog::new()
+                                    .add_filter("メディア", &["mp4", "ts", "mov", "flv", "mkv", "avi", "gif", "webm", "mp3", "aac", "ogg", "wav", "m4a"])
+                                    .pick_file()
+                                {
+                                    s.insert("local_file".into(), f.display().to_string().into());
+                                }
+                            }
+                        });
+                        let mut lp = s.get("looping").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ui.checkbox(&mut lp, "繰り返し").changed() {
+                            s.insert("looping".into(), lp.into());
+                        }
+                    } else {
+                        let mut u = s.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label("入力");
+                            if ui.text_edit_singleline(&mut u).changed() {
+                                s.insert("input".into(), u.into());
+                            }
+                        });
+                    }
+                    let mut sp = s.get("speed_percent").and_then(|v| v.as_i64()).unwrap_or(100);
+                    if ui.add(egui::Slider::new(&mut sp, 1..=200).text("速度 (%)")).changed() {
+                        s.insert("speed_percent".into(), sp.into());
+                    }
                 }
                 "image_source" => {
                     let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();

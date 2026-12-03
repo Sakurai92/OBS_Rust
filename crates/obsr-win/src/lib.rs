@@ -5,6 +5,7 @@
 //! streaming outputs. GPL-2.0-or-later, derived from obs-studio.
 
 pub mod clock;
+pub mod ffmpeg_in;
 pub mod ffmpeg_out;
 
 #[cfg(windows)]

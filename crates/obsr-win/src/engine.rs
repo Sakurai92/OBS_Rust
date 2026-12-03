@@ -547,6 +547,17 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     let mut images: HashMap<PathBuf, Option<(Tex, u32, u32)>> = HashMap::new();
     let t_start = now_ns();
+    // media / video capture devices decoded by ffmpeg: name -> (input key, decoder, texture, serial)
+    let mut media: HashMap<
+        String,
+        (
+            String,
+            crate::ffmpeg_in::FfmpegVideoIn,
+            Option<(Tex, u32, u32)>,
+            u64,
+        ),
+    > = HashMap::new();
+    let mut media_check = 0u32;
     // rendered text by source name: (style, texture)
     let mut texts: HashMap<String, (crate::text::TextStyle, Option<(Tex, u32, u32)>)> =
         HashMap::new();
@@ -615,6 +626,65 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 live.push(src.name.clone());
             }
             texts.retain(|k, _| live.contains(k));
+            drop(c);
+            // ffmpeg-decoded inputs: only while shown (OBS "active")
+            media_check += 1;
+            if media_check % 15 == 1 {
+                let wanted: Vec<(String, Vec<String>)> = {
+                    let c = shared.collection.lock();
+                    active_audio_sources(&c)
+                        .into_iter()
+                        .filter(|s| s.id == "ffmpeg_source" || s.id == "dshow_input")
+                        .filter_map(|s| {
+                            crate::ffmpeg_in::input_args(&s.id, &s.settings).map(|a| (s.name, a))
+                        })
+                        .collect()
+                };
+                media.retain(|k, (key, _, _, _)| {
+                    wanted
+                        .iter()
+                        .any(|(n, a)| n == k && &a.join("\u{1}") == key)
+                });
+                for (name, args) in &wanted {
+                    if !media.contains_key(name) {
+                        match crate::ffmpeg_in::FfmpegVideoIn::start(&find_ffmpeg(), args) {
+                            Ok(v) => {
+                                media.insert(name.clone(), (args.join("\u{1}"), v, None, 0));
+                            }
+                            Err(e) => log::warn!("media {name}: {e}"),
+                        }
+                    }
+                }
+            }
+            for (name, (_, dec, tex, last)) in media.iter_mut() {
+                let ser = dec.serial();
+                if ser != *last {
+                    *last = ser;
+                    dec.with_frame(|f| {
+                        let reuse =
+                            matches!(tex, Some((_, w, h)) if *w == f.width && *h == f.height);
+                        if !reuse {
+                            *tex = crate::text::upload(&dev, f.width, f.height, &f.bgra)
+                                .ok()
+                                .map(|t| (t, f.width, f.height));
+                        } else if let Some((t, _, _)) = tex {
+                            unsafe {
+                                dev.context.UpdateSubresource(
+                                    &*t,
+                                    0,
+                                    None,
+                                    f.bgra.as_ptr() as _,
+                                    f.width * 4,
+                                    0,
+                                )
+                            };
+                        }
+                    });
+                }
+                if let Some(t) = tex {
+                    out.insert(name.clone(), t.clone());
+                }
+            }
             out
         };
 
@@ -914,6 +984,7 @@ fn audio_thread(shared: &Arc<Shared>) {
     let rate = p.sample_rate;
     // started on first monitored source, dropped when none (MEMORY)
     let mut monitor: Option<crate::wasapi::WasapiMonitor> = None;
+    let mut ff_audio: HashMap<String, (String, crate::ffmpeg_in::FfmpegAudioIn)> = HashMap::new();
 
     while !shared.stop.load(Ordering::Relaxed) {
         sleep_until_ns(tick_end + LATENCY_NS);
@@ -924,6 +995,45 @@ fn audio_thread(shared: &Arc<Shared>) {
         if sync_counter % 5 == 1 {
             let wanted = active_audio_sources(&shared.collection.lock());
             caps.retain(|name, _| wanted.iter().any(|s| &s.name == name));
+            // media source / capture device audio through ffmpeg
+            let ff_wanted: Vec<(String, Vec<String>)> = wanted
+                .iter()
+                .filter_map(|s| {
+                    match s.id.as_str() {
+                        "ffmpeg_source" => crate::ffmpeg_in::input_args(&s.id, &s.settings),
+                        "dshow_input" => crate::ffmpeg_in::dshow_audio_args(&s.settings),
+                        _ => None,
+                    }
+                    .map(|a| (s.name.clone(), a))
+                })
+                .collect();
+            ff_audio.retain(|k, (key, _)| {
+                ff_wanted
+                    .iter()
+                    .any(|(n, a)| n == k && &a.join("\u{1}") == key)
+            });
+            for (name, args) in &ff_wanted {
+                if ff_audio.contains_key(name) {
+                    continue;
+                }
+                let sh = shared.clone();
+                let n2 = name.clone();
+                if let Ok(a) = crate::ffmpeg_in::FfmpegAudioIn::start(
+                    &find_ffmpeg(),
+                    args,
+                    rate,
+                    p.channels,
+                    Box::new(move |ts, planes| {
+                        if let Some(m) = sh.mixer.lock().as_mut() {
+                            if let Some(src) = m.source_mut(&n2) {
+                                src.push(rate, ts, planes);
+                            }
+                        }
+                    }),
+                ) {
+                    ff_audio.insert(name.clone(), (args.join("\u{1}"), a));
+                }
+            }
             let mut mguard = shared.mixer.lock();
             let m = mguard.as_mut().unwrap();
             m.sources
