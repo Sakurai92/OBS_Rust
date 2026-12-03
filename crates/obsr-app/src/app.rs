@@ -1102,6 +1102,28 @@ impl App {
             ui.menu_button("ヘルプ(H)", |ui| {
                 ui.label("OBS_Rust — OBS Studio の Rust 移植版 (GPL-2.0-or-later)");
                 ui.hyperlink_to("OBS Studio", "https://obsproject.com");
+                ui.separator();
+                let open = |sub: &str| {
+                    let d = crate::paths::rust_root().join(sub);
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = std::process::Command::new("explorer").arg(d).spawn();
+                };
+                ui.menu_button("ログファイル", |ui| {
+                    if ui.button("ログフォルダを表示").clicked() {
+                        open("logs");
+                        ui.close();
+                    }
+                    if ui.button("ログビューア").clicked() {
+                        self.tools.log_open = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("クラッシュレポート", |ui| {
+                    if ui.button("クラッシュフォルダを表示").clicked() {
+                        open("crashes");
+                        ui.close();
+                    }
+                });
             });
         });
     }

@@ -471,7 +471,7 @@ fn default_video_dir() -> PathBuf {
 }
 
 /// OBS default filename format "%CCYY-%MM-%DD %hh-%mm-%ss".
-fn local_datetime() -> obsr_core::profile::DateTime {
+pub fn local_datetime() -> obsr_core::profile::DateTime {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     obsr_core::profile::DateTime {
         year: t.wYear as u32,

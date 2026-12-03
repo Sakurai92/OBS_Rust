@@ -12,6 +12,64 @@ use std::time::{Duration, Instant};
 // ------------------------------------------------------------- logger
 
 static LOG: OnceLock<parking_lot::Mutex<VecDeque<String>>> = OnceLock::new();
+/// logs/<date>.txt like OBS (base_get_log_handler -> log file)
+static LOG_FILE: OnceLock<parking_lot::Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+fn stamp() -> String {
+    let t = obsr_win::engine::local_datetime();
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// OBS keeps the 10 newest files in logs/ and crashes/.
+fn prune(dir: &std::path::Path, keep: usize) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut v: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).collect();
+        v.sort();
+        while v.len() > keep {
+            let _ = std::fs::remove_file(v.remove(0));
+        }
+    }
+}
+
+/// Crash handler (OBS: main_crash_handler): writes crashes/Crash <date>.txt
+/// with the panic message, backtrace and the last log lines.
+fn install_crash_handler() {
+    std::panic::set_hook(Box::new(|info| {
+        let dir = crate::paths::rust_root().join("crashes");
+        let _ = std::fs::create_dir_all(&dir);
+        prune(&dir, 9);
+        let bt = std::backtrace::Backtrace::force_capture();
+        let tail: Vec<String> = LOG
+            .get()
+            .map(|l| l.lock().iter().rev().take(200).rev().cloned().collect())
+            .unwrap_or_default();
+        let text = format!(
+            "Unhandled exception: {info}\r\nDate/Time: {}\r\nVersion: obs-rust {}\r\nOS: Windows\r\n\r\nThread {:?}:\r\n{bt}\r\n\r\nLast log lines:\r\n{}",
+            stamp(),
+            env!("CARGO_PKG_VERSION"),
+            std::thread::current().name().unwrap_or("?"),
+            tail.join("\r\n")
+        );
+        let path = dir.join(format!("Crash {}.txt", stamp()));
+        let _ = std::fs::write(&path, &text);
+        eprintln!("{text}");
+        if std::thread::current().name() == Some("main") {
+            use windows::core::HSTRING;
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(format!("OBS_Rust がクラッシュしました。\n\nクラッシュログ: {}\n\n{info}", path.display())),
+                    &HSTRING::from("OBS_Rust クラッシュ"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }));
+}
 
 struct RingLogger;
 impl log::Log for RingLogger {
@@ -24,6 +82,11 @@ impl log::Log for RingLogger {
         }
         let line = format!("[{}] {}: {}", r.level(), r.target(), r.args());
         eprintln!("{line}");
+        if let Some(f) = LOG_FILE.get_or_init(Default::default).lock().as_mut() {
+            use std::io::Write;
+            let t = obsr_win::engine::local_datetime();
+            let _ = writeln!(f, "{:02}:{:02}:{:02}: {line}", t.hour, t.minute, t.second);
+        }
         let mut q = LOG.get_or_init(Default::default).lock();
         if q.len() >= 2000 {
             q.pop_front(); // MEMORY: bounded
@@ -34,6 +97,12 @@ impl log::Log for RingLogger {
 }
 
 pub fn init_logger() {
+    let dir = crate::paths::rust_root().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    prune(&dir, 9);
+    *LOG_FILE.get_or_init(Default::default).lock() =
+        std::fs::File::create(dir.join(format!("{}.txt", stamp()))).ok();
+    install_crash_handler();
     static L: RingLogger = RingLogger;
     let _ = log::set_logger(&L).map(|_| log::set_max_level(log::LevelFilter::Info));
 }
