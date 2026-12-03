@@ -69,6 +69,8 @@ pub struct Profile {
     pub fps_den: u32,
     pub sample_rate: u32,
     pub channels: usize,
+    /// [Audio] MonitoringDeviceId ("default" = system default)
+    pub monitoring_device: String,
     /// "Simple" or "Advanced"
     pub output_mode: String,
     pub rec_path: String,
@@ -118,6 +120,7 @@ impl Default for Profile {
             fps_num: 60,
             fps_den: 1,
             sample_rate: 48_000,
+            monitoring_device: "default".into(),
             channels: 2,
             output_mode: "Simple".into(),
             rec_path: String::new(),
@@ -328,6 +331,10 @@ impl Profile {
             }
         }
         p.sample_rate = ini.get_u32("Audio", "SampleRate").unwrap_or(48_000);
+        p.monitoring_device = ini
+            .get("Audio", "MonitoringDeviceId")
+            .unwrap_or("default")
+            .to_string();
         p.channels = match ini.get("Audio", "ChannelSetup").unwrap_or("Stereo") {
             "Mono" => 1,
             "2.1" => 3,
@@ -420,6 +427,7 @@ impl Profile {
         ini.set("Video", "FPSNum", self.fps_num);
         ini.set("Video", "FPSDen", self.fps_den);
         ini.set("Audio", "SampleRate", self.sample_rate);
+        ini.set("Audio", "MonitoringDeviceId", &self.monitoring_device);
         ini.set("Output", "Mode", &self.output_mode);
         ini.set("SimpleOutput", "FilePath", &self.rec_path);
         ini.set("SimpleOutput", "RecFormat2", &self.rec_format);

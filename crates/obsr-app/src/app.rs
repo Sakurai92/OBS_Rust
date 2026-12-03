@@ -3044,6 +3044,25 @@ impl App {
                                     }
                                 });
                             ui.end_row();
+                            ui.label("モニタリングデバイス");
+                            {
+                                let devs = obsr_win::wasapi::devices(true);
+                                let cur = if p.monitoring_device == "default" {
+                                    "既定".to_string()
+                                } else {
+                                    devs.iter()
+                                        .find(|d| d.id == p.monitoring_device)
+                                        .map(|d| d.name.clone())
+                                        .unwrap_or_else(|| p.monitoring_device.clone())
+                                };
+                                egui::ComboBox::from_id_salt("mondev").selected_text(cur).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut p.monitoring_device, "default".to_string(), "既定");
+                                    for d in &devs {
+                                        ui.selectable_value(&mut p.monitoring_device, d.id.clone(), &d.name);
+                                    }
+                                });
+                            }
+                            ui.end_row();
                             ui.label("ピークメーターの減衰率");
                             egui::ComboBox::from_id_salt("decay")
                                 .selected_text(if g.meter_decay_rate > 20.0 {

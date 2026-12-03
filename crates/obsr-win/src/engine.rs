@@ -1649,7 +1649,7 @@ fn audio_thread(shared: &Arc<Shared>) {
     let mut sync_counter = 0u32;
     let rate = p.sample_rate;
     // started on first monitored source, dropped when none (MEMORY)
-    let mut monitor: Option<crate::wasapi::WasapiMonitor> = None;
+    let mut monitor: Option<(String, crate::wasapi::WasapiMonitor)> = None;
     let mut ff_audio: HashMap<String, (String, crate::ffmpeg_in::FfmpegAudioIn)> = HashMap::new();
 
     while !shared.stop.load(Ordering::Relaxed) {
@@ -1793,8 +1793,12 @@ fn audio_thread(shared: &Arc<Shared>) {
             }
             match m.monitor_mix() {
                 Some(mix) => {
-                    let mon = monitor.get_or_insert_with(|| {
-                        crate::wasapi::WasapiMonitor::start("default".into())
+                    let dev = shared.profile.lock().monitoring_device.clone();
+                    if monitor.as_ref().map(|(d, _)| *d != dev).unwrap_or(false) {
+                        monitor = None;
+                    }
+                    let (_, mon) = monitor.get_or_insert_with(|| {
+                        (dev.clone(), crate::wasapi::WasapiMonitor::start(dev.clone()))
                     });
                     let planes: Vec<&[f32]> =
                         mix.chunks(obsr_core::audio::AUDIO_OUTPUT_FRAMES).collect();
