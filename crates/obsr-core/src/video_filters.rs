@@ -85,6 +85,12 @@ pub struct VideoEffect {
     pub scroll: [f32; 2],
     pub scroll_limit: bool,
     pub extra_crop: Crop,
+    /// mask_filter(_v2): (image path, 0 = alpha mask, 1 = color mask, color rgba)
+    pub mask: Option<(String, u8, [f32; 4])>,
+    /// clut_filter: (LUT image path, amount)
+    pub clut: Option<(String, f32)>,
+    /// scale_filter: output size of the source
+    pub scale_to: Option<(u32, u32)>,
 }
 
 impl Default for VideoEffect {
@@ -103,6 +109,9 @@ impl Default for VideoEffect {
             scroll: [0.0; 2],
             scroll_limit: false,
             extra_crop: Crop::default(),
+            mask: None,
+            clut: None,
+            scale_to: None,
         }
     }
 }
@@ -114,6 +123,7 @@ impl VideoEffect {
     pub fn has_shader_work(&self) -> bool {
         let mut e = self.clone();
         e.extra_crop = Crop::default();
+        e.scale_to = None;
         !e.is_identity()
     }
 }
@@ -133,6 +143,10 @@ pub fn is_supported_video_filter(id: &str) -> bool {
             | "sharpness_filter"
             | "sharpness_filter_v2"
             | "scroll_filter"
+            | "mask_filter"
+            | "mask_filter_v2"
+            | "clut_filter"
+            | "scale_filter"
             | "crop_filter"
     )
 }
@@ -282,6 +296,39 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                 let h = src_h.max(1) as f32;
                 e.scroll = [num(s, "speed_x", 0.0) / w, num(s, "speed_y", 0.0) / h];
                 e.scroll_limit = boolean(s, "limit_size", false);
+            }
+            "mask_filter" | "mask_filter_v2" => {
+                let path = s.get("image_path").and_then(|v| v.as_str()).unwrap_or("");
+                if !path.is_empty() {
+                    let ty = s
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("mask_color_filter.effect");
+                    let mut c = color(int(s, "color", 0x00FFFFFF));
+                    c[3] = num(s, "opacity", 1.0).min(1.0);
+                    if f.id == "mask_filter" {
+                        // v1 opacity is 0..100
+                        c[3] = (num(s, "opacity", 100.0) / 100.0).min(1.0);
+                    }
+                    let kind = if ty.contains("alpha") { 0 } else { 1 };
+                    e.mask = Some((path.to_string(), kind, c));
+                }
+            }
+            "clut_filter" => {
+                let path = s.get("image_path").and_then(|v| v.as_str()).unwrap_or("");
+                if !path.is_empty() {
+                    e.clut = Some((path.to_string(), num(s, "clut_amount", 1.0)));
+                }
+            }
+            "scale_filter" => {
+                let res = s.get("resolution").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some((w, h)) = res.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                        if w > 0 && h > 0 {
+                            e.scale_to = Some((w, h));
+                        }
+                    }
+                }
             }
             "crop_filter" => {
                 let rel = boolean(s, "relative", true);
@@ -455,6 +502,31 @@ mod tests {
             (10, 20, 90, 30)
         );
         assert!(!e.has_shader_work());
+    }
+
+    #[test]
+    fn mask_clut_scale_parse() {
+        let e = build_effect(
+            &[
+                f(
+                    "mask_filter_v2",
+                    json!({"image_path": "m.png", "type": "mask_alpha_filter.effect"}),
+                ),
+                f(
+                    "clut_filter",
+                    json!({"image_path": "lut.png", "clut_amount": 0.5}),
+                ),
+                f("scale_filter", json!({"resolution": "1280x720"})),
+            ],
+            1920,
+            1080,
+        );
+        assert_eq!(e.mask.as_ref().unwrap().1, 0);
+        assert_eq!(e.clut, Some(("lut.png".into(), 0.5)));
+        assert_eq!(e.scale_to, Some((1280, 720)));
+        assert!(e.has_shader_work());
+        let s = build_effect(&[f("scale_filter", json!({"resolution": "640x360"}))], 1, 1);
+        assert!(!s.has_shader_work());
     }
 
     #[test]

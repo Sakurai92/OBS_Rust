@@ -21,6 +21,10 @@ enum P {
         &'static [(&'static str, &'static str)],
         &'static str,
     ),
+    /// key, label (image file path)
+    Path(&'static str, &'static str),
+    /// key, label (free text)
+    Text(&'static str, &'static str),
 }
 
 pub struct Spec {
@@ -208,6 +212,43 @@ pub const SPECS: &[Spec] = &[
         ],
     },
     Spec {
+        id: "mask_filter_v2",
+        label: "イメージマスク/ブレンド",
+        audio: false,
+        props: &[
+            P::Choice(
+                "type",
+                "種類",
+                &[
+                    (
+                        "mask_alpha_filter.effect",
+                        "アルファマスク (アルファチャンネル)",
+                    ),
+                    ("mask_color_filter.effect", "アルファマスク (色チャンネル)"),
+                ],
+                "mask_color_filter.effect",
+            ),
+            P::Path("image_path", "パス"),
+            P::Color("color", "色", 0xFFFFFFFF),
+            P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.01),
+        ],
+    },
+    Spec {
+        id: "clut_filter",
+        label: "LUTを適用",
+        audio: false,
+        props: &[
+            P::Path("image_path", "パス"),
+            P::Num("clut_amount", "量", 0.0, 1.0, 1.0, 0.01),
+        ],
+    },
+    Spec {
+        id: "scale_filter",
+        label: "スケーリング/アスペクト比",
+        audio: false,
+        props: &[P::Text("resolution", "解像度 (例: 1280x720)")],
+    },
+    Spec {
         id: "crop_filter",
         label: "クロップ/パッド",
         audio: false,
@@ -302,6 +343,24 @@ fn props_ui(ui: &mut egui::Ui, props: &[P], s: &mut Map<String, Value>) {
                             }
                         }
                     });
+            }
+            P::Path(k, l) | P::Text(k, l) => {
+                let mut v = s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                ui.label(l);
+                if ui.text_edit_singleline(&mut v).changed() {
+                    s.insert(k.to_string(), v.clone().into());
+                }
+                if matches!(p, P::Path(..)) && ui.button("参照...").clicked() {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter(
+                            "画像",
+                            &["png", "jpg", "jpeg", "bmp", "tga", "gif", "webp", "cube"],
+                        )
+                        .pick_file()
+                    {
+                        s.insert(k.to_string(), f.to_string_lossy().to_string().into());
+                    }
+                }
             }
         });
     }

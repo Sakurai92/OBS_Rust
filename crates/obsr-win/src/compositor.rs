@@ -31,9 +31,23 @@ cbuffer Item : register(b0) {
     float4 luma;     // min, max, min smooth, max smooth
     float4 scroll;   // uv offset xy, texel size zw
     float4 lumap;    // luma wipe: enabled, time, softness, invert
+    float4 maskp;    // mask: enabled, kind (0 alpha / 1 color), clut enabled, clut amount
+    float4 maskc;    // mask color (color mask) rgba
 };
 Texture2D tex : register(t0);
 Texture2D lumatex : register(t1);
+Texture2D masktex : register(t2);
+Texture2D cluttex : register(t3);
+
+// OBS 512x512 png LUT: 64 levels, 8x8 tiles of 64x64 (blue selects the tile)
+float3 clut_lookup(float3 rgb) {
+    float b = saturate(rgb.b) * 63.0;
+    float b0 = floor(b), b1 = min(b0 + 1.0, 63.0);
+    float2 inner = (saturate(rgb.rg) * 63.0 + 0.5) / 512.0;
+    float2 t0 = float2(fmod(b0, 8.0), floor(b0 / 8.0)) / 8.0 + inner;
+    float2 t1 = float2(fmod(b1, 8.0), floor(b1 / 8.0)) / 8.0 + inner;
+    return lerp(cluttex.SampleLevel(samp, t0, 0).rgb, cluttex.SampleLevel(samp, t1, 0).rgb, b - b0);
+}
 SamplerState samp : register(s0);
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -97,6 +111,14 @@ float4 ps_item(VOut i) : SV_Target {
     float4 c = textured ? tex.Sample(samp, uv) : color;
     if (fx1.w > 0.5)
         c = apply_fx(c, uv, textured);
+    if (maskp.z > 0.5)
+        c.rgb = lerp(c.rgb, clut_lookup(c.rgb), maskp.w);
+    if (maskp.x > 0.5) {
+        float2 muv = (i.uv - uvrect.xy) / max(uvrect.zw - uvrect.xy, 0.00001);
+        float4 m = masktex.Sample(samp, muv);
+        if (maskp.y < 0.5) c.a *= m.a;
+        else { c.rgb *= m.rgb * maskc.rgb; c.a *= maskc.a; }
+    }
     if (lumap.x > 0.5) {
         float l = lumatex.Sample(samp, i.pos.xy / canvas.xy).r;
         if (lumap.w > 0.5) l = 1.0 - l;
@@ -145,6 +167,8 @@ struct ItemCb {
     luma: [f32; 4],
     scroll: [f32; 4],
     lumap: [f32; 4],
+    maskp: [f32; 4],
+    maskc: [f32; 4],
 }
 
 /// What to draw for one scene item.
@@ -174,6 +198,10 @@ pub struct DrawItem<'a> {
     pub time: f64,
     /// Luma wipe mask: (luma texture, time, softness, invert).
     pub luma: Option<(&'a ID3D11Texture2D, f32, f32, bool)>,
+    /// Image mask: (texture, kind 0 alpha / 1 color, color).
+    pub mask: Option<(&'a ID3D11Texture2D, u8, [f32; 4])>,
+    /// Apply LUT: (texture, amount).
+    pub clut: Option<(&'a ID3D11Texture2D, f32)>,
 }
 
 struct Target {
@@ -446,6 +474,23 @@ impl Compositor {
                 }
                 None => None,
             };
+            let mask_srv = match it.mask {
+                Some((mt, kind, col)) => {
+                    cbd.maskp[0] = 1.0;
+                    cbd.maskp[1] = kind as f32;
+                    cbd.maskc = col;
+                    Some(self.srv_for(mt)?)
+                }
+                None => None,
+            };
+            let clut_srv = match it.clut {
+                Some((ct, amount)) => {
+                    cbd.maskp[2] = 1.0;
+                    cbd.maskp[3] = amount;
+                    Some(self.srv_for(ct)?)
+                }
+                None => None,
+            };
             let blend = self.blend_state(it.blend)?;
             let samp = if it.filter == ScaleFilter::Point {
                 &self.point
@@ -454,13 +499,13 @@ impl Compositor {
             };
             unsafe {
                 ctx.UpdateSubresource(&self.cb, 0, None, &cbd as *const _ as _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[srv, luma_srv]));
+                ctx.PSSetShaderResources(0, Some(&[srv, luma_srv, mask_srv, clut_srv]));
                 ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
                 ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
                 ctx.Draw(4, 0);
             }
         }
-        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None])) };
+        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None])) };
         Ok(())
     }
 
@@ -666,6 +711,8 @@ mod tests {
             effect: None,
             time: 0.0,
             luma: None,
+            mask: None,
+            clut: None,
         };
         let mut got = None;
         for _ in 0..2 {

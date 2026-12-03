@@ -466,16 +466,23 @@ fn flatten(
             ),
             _ => sizes.get(&src_name).copied().unwrap_or((0, 0)),
         };
+        let fx = obsr_core::video_filters::build_effect(&src.filters, w, h);
+        let (lw, lh) = fx.scale_to.unwrap_or((w, h));
         let it = &mut c.scenes[sc].items[idx];
-        if it.needs_update(w, h) || it.box_scale == obsr_core::Vec2::ZERO {
-            it.update_transform(w, h);
+        if it.needs_update(lw, lh) || it.box_scale == obsr_core::Vec2::ZERO {
+            it.update_transform(lw, lh);
         }
         if !visible || !src.enabled || w == 0 || h == 0 {
             continue;
         }
-        let transform = it.draw_transform.then(parent);
+        let pre = if (lw, lh) != (w, h) {
+            Affine2::IDENTITY.scale(lw as f32 / w as f32, lh as f32 / h as f32)
+        } else {
+            Affine2::IDENTITY
+        };
+        let transform = pre.then(it.draw_transform).then(parent);
         let mut crop = it.total_crop();
-        let effect = obsr_core::video_filters::build_effect(&src.filters, w, h);
+        let effect = fx;
         crop.left += effect.extra_crop.left;
         crop.top += effect.extra_crop.top;
         crop.right += effect.extra_crop.right;
@@ -551,7 +558,9 @@ fn to_items<'a>(
     frames: &'a HashMap<&str, (TexT, u32, u32)>,
     image_frames: &'a HashMap<String, (TexT, u32, u32)>,
     luma_tex: Option<&'a TexT>,
+    aux: &'a HashMap<String, Option<TexT>>,
 ) -> Vec<DrawItem<'a>> {
+    let get = |p: &str| aux.get(p).and_then(|t| t.as_ref());
     let time = now_ns() as f64 / 1e9;
     flat.iter()
         .filter(|f| f.opacity > 0.0)
@@ -585,6 +594,16 @@ fn to_items<'a>(
                     (Some((t, s, i)), Some(lt)) => Some((lt, t, s, i)),
                     _ => None,
                 },
+                mask: f
+                    .effect
+                    .as_ref()
+                    .and_then(|e| e.mask.as_ref())
+                    .and_then(|(p, k, c)| get(p).map(|t| (t, *k, *c))),
+                clut: f
+                    .effect
+                    .as_ref()
+                    .and_then(|e| e.clut.as_ref())
+                    .and_then(|(p, a)| get(p).map(|t| (t, *a))),
             })
         })
         .collect()
@@ -597,6 +616,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let canvas = (p.base_width, p.base_height);
     let output = (p.output_width, p.output_height);
     let mut comp = Compositor::new(&dev, canvas, output)?;
+    let mut aux_tex: HashMap<String, Option<TexT>> = HashMap::new();
     let video = Arc::new(VideoOutput::open(VideoOutputInfo {
         name: "main".into(),
         format: VideoFormat::Nv12,
@@ -1008,11 +1028,28 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .iter()
             .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
             .collect();
+        // mask / LUT images used by filters (loaded once per path)
+        for e in flat.iter().filter_map(|f| f.effect.as_ref()) {
+            let paths = e
+                .mask
+                .iter()
+                .map(|m| &m.0)
+                .chain(e.clut.iter().map(|c| &c.0));
+            for p in paths {
+                if !aux_tex.contains_key(p) {
+                    let t = crate::image::load(&dev, std::path::Path::new(p))
+                        .ok()
+                        .map(|x| x.0);
+                    aux_tex.insert(p.clone(), t);
+                }
+            }
+        }
         let items = to_items(
             &flat,
             &frames,
             &image_frames,
             luma_tex.as_ref().map(|(_, t)| t),
+            &aux_tex,
         );
         comp.render_scene(&items)?;
         drop(items);
@@ -1060,7 +1097,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         &mut pf,
                     );
                 }
-                let items = to_items(&pf, &frames, &image_frames, None);
+                let items = to_items(&pf, &frames, &image_frames, None, &aux_tex);
                 comp.render_scene(&items)?;
                 drop(items);
                 let (w, h, rgba) = comp.preview(960)?;
