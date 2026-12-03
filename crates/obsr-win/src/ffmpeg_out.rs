@@ -90,6 +90,9 @@ pub enum Target {
     /// Stream with delay (port of obs-output-delay.c): encoded MPEG-TS is
     /// held for `delay_sec` before a relay ffmpeg sends it to `url`.
     DelayedStream { url: String, delay_sec: u32 },
+    /// WebRTC-HTTP ingestion (port of obs-webrtc's whip-output.c) through
+    /// ffmpeg's `whip` muxer (ffmpeg 8+). Audio is Opus, no B-frames.
+    Whip { url: String, token: String },
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +217,19 @@ impl OutputConfig {
             .iter()
             .map(|s| s.to_string()),
         );
+        if let Target::Whip { .. } = self.target {
+            // WebRTC: Opus audio, no B-frames
+            for v in a.iter_mut() {
+                if v == "aac" {
+                    *v = "libopus".into();
+                }
+            }
+            if let Some(i) = a.iter().position(|v| v == "-bf") {
+                a[i + 1] = "0".into();
+            } else {
+                a.extend(["-bf".to_string(), "0".to_string()]);
+            }
+        }
         match &self.target {
             Target::File { path, format } => {
                 let (fmt, extra): (&str, &[&str]) = match format.as_str() {
@@ -255,6 +271,13 @@ impl OutputConfig {
             }
             Target::DelayedStream { .. } => {
                 a.extend(["-f", "mpegts", "pipe:1"].iter().map(|s| s.to_string()));
+            }
+            Target::Whip { url, token } => {
+                a.extend(["-f".to_string(), "whip".to_string()]);
+                if !token.is_empty() {
+                    a.extend(["-authorization".to_string(), token.clone()]);
+                }
+                a.push(url.clone());
             }
             Target::Stream { url } => {
                 let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {

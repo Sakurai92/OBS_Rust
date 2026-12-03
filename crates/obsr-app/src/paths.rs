@@ -137,10 +137,17 @@ impl Paths {
         ini.set("SimpleOutput", "StreamEncoder", encoder_id);
         ini.set("SimpleOutput", "RecEncoder", encoder_id);
         std::fs::write(&path, ini.to_string())?;
-        let svc = serde_json::json!({
-            "type": "rtmp_custom",
-            "settings": {"server": p.stream_server, "key": p.stream_key, "use_auth": false}
-        });
+        let svc = if p.stream_service_type == "whip_custom" {
+            serde_json::json!({
+                "type": "whip_custom",
+                "settings": {"server": p.stream_server, "bearer_token": p.stream_key}
+            })
+        } else {
+            serde_json::json!({
+                "type": "rtmp_custom",
+                "settings": {"server": p.stream_server, "key": p.stream_key, "use_auth": false}
+            })
+        };
         std::fs::write(
             self.profile_dir.join("service.json"),
             serde_json::to_string_pretty(&svc).unwrap(),

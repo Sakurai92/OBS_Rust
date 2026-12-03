@@ -80,6 +80,8 @@ pub struct Profile {
     pub replay_buffer_seconds: u32,
     pub stream_server: String,
     pub stream_key: String,
+    /// service.json "type": rtmp_common, rtmp_custom or whip_custom
+    pub stream_service_type: String,
     /// basic.ini [Hotkeys]: frontend hotkey name -> JSON `{"bindings":[...]}`.
     pub hotkeys: BTreeMap<String, String>,
     /// [Output] DelayEnable / DelaySec (Settings > Advanced > Stream Delay)
@@ -108,6 +110,7 @@ impl Default for Profile {
             replay_buffer_seconds: 20,
             stream_server: String::new(),
             stream_key: String::new(),
+            stream_service_type: "rtmp_custom".into(),
             hotkeys: BTreeMap::new(),
             delay_enable: false,
             delay_sec: 20,
@@ -217,8 +220,18 @@ impl Profile {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            p.stream_service_type = svc
+                .get("type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("rtmp_custom")
+                .to_string();
+            let key_ptr = if p.stream_service_type == "whip_custom" {
+                "/settings/bearer_token"
+            } else {
+                "/settings/key"
+            };
             p.stream_key = svc
-                .pointer("/settings/key")
+                .pointer(key_ptr)
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -264,6 +277,10 @@ mod tests {
         assert_eq!((p.fps_num, p.fps_den), (60000, 1001));
         assert_eq!(p.video_bitrate_kbps, 8000);
         assert_eq!(p.stream_key, "k");
+        let w = serde_json::json!({"type":"whip_custom","settings":{"server":"https://x/whip","bearer_token":"t"}});
+        let p = Profile::from_ini(&Ini::default(), Some(&w));
+        assert_eq!(p.stream_service_type, "whip_custom");
+        assert_eq!(p.stream_key, "t");
     }
 
     #[test]

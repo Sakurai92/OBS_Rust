@@ -206,7 +206,15 @@ impl EngineHandle {
                 } else {
                     format!("{}/{}", p.stream_server.trim_end_matches('/'), p.stream_key)
                 };
-                if p.delay_enable && p.delay_sec > 0 {
+                if p.stream_service_type == "whip_custom" {
+                    (
+                        Target::Whip {
+                            url: p.stream_server.clone(),
+                            token: p.stream_key.clone(),
+                        },
+                        None,
+                    )
+                } else if p.delay_enable && p.delay_sec > 0 {
                     (
                         Target::DelayedStream {
                             url,

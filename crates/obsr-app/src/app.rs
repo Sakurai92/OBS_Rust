@@ -2391,6 +2391,24 @@ impl App {
                     .show(ui, |ui| match d.tab {
                         3 => {}
                         0 => {
+                            ui.label("サービス");
+                            let whip = p.stream_service_type == "whip_custom";
+                            egui::ComboBox::from_id_salt("svc_type")
+                                .selected_text(if whip {
+                                    "WHIP"
+                                } else {
+                                    "カスタム (RTMP/SRT)"
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(!whip, "カスタム (RTMP/SRT)").clicked()
+                                    {
+                                        p.stream_service_type = "rtmp_custom".into();
+                                    }
+                                    if ui.selectable_label(whip, "WHIP").clicked() {
+                                        p.stream_service_type = "whip_custom".into();
+                                    }
+                                });
+                            ui.end_row();
                             ui.label("サーバー");
                             ui.add(
                                 egui::TextEdit::singleline(&mut p.stream_server)
@@ -2398,7 +2416,11 @@ impl App {
                                     .desired_width(320.0),
                             );
                             ui.end_row();
-                            ui.label("ストリームキー");
+                            ui.label(if p.stream_service_type == "whip_custom" {
+                                "Bearer トークン"
+                            } else {
+                                "ストリームキー"
+                            });
                             ui.add(
                                 egui::TextEdit::singleline(&mut p.stream_key)
                                     .password(true)
