@@ -82,6 +82,8 @@ pub struct Shared {
     stop: AtomicBool,
     video: Mutex<Option<Arc<VideoOutput>>>,
     outputs: Mutex<HashMap<OutputKind, ActiveOutput>>,
+    /// virtual camera (video input id, queue)
+    virtualcam: Mutex<Option<(u64, Arc<crate::virtualcam::VirtualCam>)>>,
     mixer: Mutex<Option<AudioMixer>>,
     transition: Mutex<Option<Transition>>,
     /// Frontend hotkey presses for the UI thread ("OBSBasic.StartRecording",
@@ -128,6 +130,7 @@ impl Engine {
             stop: AtomicBool::new(false),
             video: Mutex::new(None),
             outputs: Mutex::new(HashMap::new()),
+            virtualcam: Mutex::new(None),
             mixer: Mutex::new(None),
             transition: Mutex::new(None),
             hotkey_events: Mutex::new(Vec::new()),
@@ -287,6 +290,33 @@ impl EngineHandle {
             OutputKind::ReplayBuffer => st.replay_since = Some(now_ns()),
         }
         Ok(())
+    }
+
+    /// Start the virtual camera (OBSBasic::StartVirtualCam).
+    pub fn start_virtualcam(&self) -> Result<(), String> {
+        if self.shared.virtualcam.lock().is_some() {
+            return Ok(());
+        }
+        let video = self.shared.video.lock().clone().ok_or("video not running")?;
+        let info = video.info().clone();
+        let interval = info.frame_time_ns() / 100;
+        let vc = Arc::new(crate::virtualcam::VirtualCam::start(info.width, info.height, interval)?);
+        let v2 = vc.clone();
+        let id = video.connect(1, Box::new(move |f| v2.write(&f.data, &f.linesize, f.timestamp)));
+        *self.shared.virtualcam.lock() = Some((id, vc));
+        Ok(())
+    }
+
+    pub fn stop_virtualcam(&self) {
+        if let Some((id, _vc)) = self.shared.virtualcam.lock().take() {
+            if let Some(v) = self.shared.video.lock().as_ref() {
+                v.disconnect(id);
+            }
+        }
+    }
+
+    pub fn virtualcam_active(&self) -> bool {
+        self.shared.virtualcam.lock().is_some()
     }
 
     /// Stop an output; returns the recording path if any. Finalizing runs in the background.

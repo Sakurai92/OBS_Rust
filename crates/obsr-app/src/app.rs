@@ -2243,6 +2243,26 @@ impl App {
                 });
             }
         }
+        // virtual camera (OBSBasic::VCamButtonClicked)
+        let vc = self.engine.virtualcam_active();
+        if ui
+            .add_sized(
+                [ui.available_width(), 0.0],
+                egui::Button::new(if vc { "仮想カメラ停止" } else { "仮想カメラ開始" }).selected(vc),
+            )
+            .clicked()
+        {
+            if vc {
+                self.engine.stop_virtualcam();
+            } else {
+                if !obsr_win::virtualcam::module_installed() {
+                    self.msg("OBS Virtual Camera モジュールが未登録です（OBS Studio をインストールすると利用できます）");
+                }
+                if let Err(e) = self.engine.start_virtualcam() {
+                    self.msg(format!("仮想カメラを開始できません: {e}"));
+                }
+            }
+        }
         // studio mode (OBSBasic::SetPreviewProgramMode)
         let mut studio = self.studio();
         if ui.toggle_value(&mut studio, "スタジオモード").changed() {

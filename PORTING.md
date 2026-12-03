@@ -55,18 +55,22 @@
 | obs-nvenc / qsv11 / AMF / x264 | 🟡 | ffmpeg のエンコーダで代替（テクスチャ直接エンコードなし） |
 | obs-outputs: RTMP/RTMPS / SRT | 🟡 | ffmpeg 経由 |
 | obs-webrtc（WHIP） | 🟡 | ffmpeg 8+ の `whip` muxer（Opus、Bフレームなし）。Bearer トークン対応 |
-| rtmp-services（サービス一覧） | ⬜ | サーバーURL直接入力（カスタム/WHIP） |
+| rtmp-services（サービス一覧） | ✅ | OBSの services.json を読込（サービス/サーバー選択）。カスタム/WHIP も可 |
 | obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | 1パスのシェーダーにまとめ、フィルタごとのテクスチャなし |
-| obs-filters（映像）: mask（画像マスク/ブレンド） / clut（LUT適用、PNG） / scale（解像度） | 🟡 | maskはアルファ/色チャンネル。LUTは512x512 PNGのみ（.cube未対応）。scaleは解像度指定のみ |
-| obs-filters（映像）: gpu_delay / render_delay / hdr_tonemap / sdr_on_hdr | ⬜ | 設定はJSONに保持 |
-| obs-filters（音声）: gain / noise_gate / compressor / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ✅ | サイドチェーン未対応 |
-| obs-filters（音声）: noise_suppress / nv-filters | ⬜ | モデル・SDKが必要 |
+| obs-filters（映像）: mask（画像マスク/ブレンド） / clut（PNG・.cube） / scale（解像度） | ✅ | scaleは解像度指定のみ（サンプリング方式は共通） |
+| obs-filters（映像）: gpu_delay / render_delay / hdr_tonemap | 🟡 | 遅延は実装。hdr_tonemap はSDRパイプラインのため素通し |
+| obs-filters（音声）: gain / noise_gate / compressor（サイドチェーン可） / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ✅ | |
+| obs-filters（音声）: noise_suppress（RNNoise / Speex相当） | ✅ | nnnoiseless（RNNoiseのRust移植）。48kHzのみ。Speexは同じモデルで抑制量を制限 |
+| nv-filters（NVIDIA 音声/映像エフェクト） | ⬜ | NVIDIA Broadcast SDK と RTX GPU が必要 |
 | obs-transitions: cut / fade / swipe / slide / fade_to_color / luma wipe / stinger | ✅ | ルマ画像はOBSインストール先から、無ければ生成。スティンガーは切替点まで旧シーン |
-| obs-browser（CEF） | ⬜ | |
+| obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。操作・音声取得なし |
 | obs-websocket v5 | 🟡 | 認証・主要リクエスト・イベント。config.json 互換 |
-| obs-vst / vst3 / スクリプト / プラグイン読込 | ⬜ | |
-| frontend-tools | 🟡 | 出力タイマー・自動シーン切替（設定保存なし）・ログビューア。スクリプトなし |
-| decklink / aja / 仮想カメラ | ⬜ | |
+| obs-vst（VST 2.x） | ✅ | プラグイン選択・エディタ表示・チャンク保存 |
+| スクリプト（Lua） | 🟡 | Lua 5.4（LuaJIT ではない）＋ obslua の主要API（ソース/シーン/データ/プロパティ/タイマー/イベント/出力）。Python は未対応 |
+| ネイティブプラグイン（.dll）読込 | ➖ | libobs の C ABI 全体の再現が必要なため対象外 |
+| frontend-tools | ✅ | 出力タイマー・自動シーン切替（設定保存）・ログビューア・スクリプト |
+| 仮想カメラ | 🟡 | OBS互換の共有メモリ `OBSVirtualCamVideo` に出力。カメラとして見せるには OBS Studio の仮想カメラモジュール登録が必要 |
+| decklink / aja | ⬜ | 専用キャプチャ機器と SDK が必要 |
 | linux-* / mac-* / coreaudio-encoder / oss-audio / sndio | ➖ | |
 
 ## フロントエンド（Qt → egui）
@@ -74,7 +78,7 @@
 | 機能 | 状態 |
 |---|---|
 | メイン画面（プレビュー＋シーン/ソース/ミキサー/トランジション/コントロール） | ✅ |
-| プレビュー上の選択・移動・拡大縮小ハンドル | ✅（回転ハンドルなし） |
+| プレビュー上の選択・移動・拡大縮小・回転ハンドル・スナップ | ✅ |
 | 変換メニュー / 変換の編集ダイアログ | ✅ |
 | ソースのプロパティ / フィルター画面 | ✅ 対応ソース・フィルタのみ |
 | 設定（配信/出力/映像/ホットキー/WebSocket） | 🟡 主要項目 |
