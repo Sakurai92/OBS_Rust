@@ -39,6 +39,7 @@ const ADDABLE: &[(&str, &str)] = &[
     ("wasapi_output_capture", "音声出力キャプチャ"),
     ("color_source_v3", "色ソース"),
     ("image_source", "画像"),
+    ("text_gdiplus_v3", "テキスト (GDI+)"),
     ("slideshow_v2", "画像スライドショー"),
     ("scene", "シーン"),
 ];
@@ -1153,6 +1154,9 @@ impl App {
                         });
                     }
                 }
+                id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
+                    text_props(ui, &mut s);
+                }
                 "image_source" => {
                     let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     ui.horizontal(|ui| {
@@ -1477,5 +1481,95 @@ fn install_japanese_font(ctx: &egui::Context) {
             ));
             return;
         }
+    }
+}
+
+/// Properties of the Text (GDI+) source (obs-text.cpp get_properties).
+fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{json, Value};
+    let mut from_file = s.get("read_from_file").and_then(|v| v.as_bool()).unwrap_or(false);
+    if ui.checkbox(&mut from_file, "ファイルから読み取り").changed() {
+        s.insert("read_from_file".into(), from_file.into());
+    }
+    if from_file {
+        let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        ui.horizontal(|ui| {
+            ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
+            if ui.button("参照").clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("テキスト", &["txt"]).pick_file() {
+                    s.insert("file".into(), f.display().to_string().into());
+                }
+            }
+        });
+    } else {
+        let mut t = s.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        ui.label("テキスト");
+        if ui.text_edit_multiline(&mut t).changed() {
+            s.insert("text".into(), t.into());
+        }
+    }
+    let mut font = s.get("font").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let before = font.clone();
+    let mut face = font.get("face").and_then(|v| v.as_str()).unwrap_or("Arial").to_string();
+    let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(36);
+    let mut flags = font.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
+    ui.horizontal(|ui| {
+        ui.label("フォント");
+        if ui.text_edit_singleline(&mut face).changed() {
+            font.insert("face".into(), face.clone().into());
+        }
+        if ui.add(egui::DragValue::new(&mut size).range(1..=1024)).changed() {
+            font.insert("size".into(), size.into());
+        }
+    });
+    ui.horizontal(|ui| {
+        for (bit, label) in [(1, "太字"), (2, "斜体"), (4, "下線"), (8, "取り消し線")] {
+            let mut on = flags & bit != 0;
+            if ui.checkbox(&mut on, label).changed() {
+                flags ^= bit;
+                font.insert("flags".into(), flags.into());
+            }
+        }
+    });
+    if font != before {
+        font.entry("style").or_insert(json!("Regular"));
+        s.insert("font".into(), Value::Object(font));
+    }
+    let color_row = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, ck: &str, ok: &str, label: &str, dc: i64, dop: i64| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let v = s.get(ck).and_then(|v| v.as_i64()).unwrap_or(dc) as u32;
+            let mut c = Color32::from_rgb((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8);
+            if ui.color_edit_button_srgba(&mut c).changed() {
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                s.insert(ck.into(), (((b as u32) << 16 | (g as u32) << 8 | r as u32) as i64).into());
+            }
+            let mut op = s.get(ok).and_then(|v| v.as_i64()).unwrap_or(dop);
+            if ui.add(egui::Slider::new(&mut op, 0..=100).text("不透明度")).changed() {
+                s.insert(ok.into(), op.into());
+            }
+        });
+    };
+    color_row(ui, s, "color", "opacity", "色", 0xFFFFFF, 100);
+    color_row(ui, s, "bk_color", "bk_opacity", "背景色", 0, 0);
+    let mut align = s.get("align").and_then(|v| v.as_str()).unwrap_or("left").to_string();
+    egui::ComboBox::from_label("配置").selected_text(match align.as_str() { "center" => "中央", "right" => "右", _ => "左" }).show_ui(ui, |ui| {
+        for (v, l) in [("left", "左"), ("center", "中央"), ("right", "右")] {
+            if ui.selectable_label(align == v, l).clicked() {
+                align = v.into();
+                s.insert("align".into(), v.into());
+            }
+        }
+    });
+    let mut outline = s.get("outline").and_then(|v| v.as_bool()).unwrap_or(false);
+    if ui.checkbox(&mut outline, "輪郭").changed() {
+        s.insert("outline".into(), outline.into());
+    }
+    if outline {
+        let mut sz = s.get("outline_size").and_then(|v| v.as_i64()).unwrap_or(2);
+        if ui.add(egui::Slider::new(&mut sz, 1..=20).text("輪郭のサイズ")).changed() {
+            s.insert("outline_size".into(), sz.into());
+        }
+        color_row(ui, s, "outline_color", "outline_opacity", "輪郭の色", 0xFFFFFF, 100);
     }
 }

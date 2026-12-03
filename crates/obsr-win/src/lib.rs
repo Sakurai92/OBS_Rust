@@ -20,6 +20,8 @@ pub mod hotkeys;
 #[cfg(windows)]
 pub mod image;
 #[cfg(windows)]
+pub mod text;
+#[cfg(windows)]
 pub mod wasapi;
 
 #[cfg(windows)]

@@ -433,6 +433,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     let mut images: HashMap<PathBuf, Option<(Tex, u32, u32)>> = HashMap::new();
     let t_start = now_ns();
+    // rendered text by source name: (style, texture)
+    let mut texts: HashMap<String, (crate::text::TextStyle, Option<(Tex, u32, u32)>)> =
+        HashMap::new();
     let mut next = now_ns();
     let mut frame_count = 0u64;
     let mut fps_t0 = now_ns();
@@ -478,6 +481,22 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             }
             // MEMORY: free images no source shows any more
             images.retain(|k, _| used.contains(k));
+            // text sources: re-render only when the style changes
+            let mut live = Vec::new();
+            for src in c.sources.iter().filter(|s| s.id.starts_with("text_gdiplus") || s.id.starts_with("text_ft2")) {
+                let st = crate::text::TextStyle::from_settings(&src.settings);
+                let e = texts.entry(src.name.clone()).or_insert((st.clone(), None));
+                if e.1.is_none() || e.0 != st {
+                    let (w, h, px) = crate::text::render(&st);
+                    e.1 = crate::text::upload(&dev, w, h, &px).ok().map(|t| (t, w, h));
+                    e.0 = st;
+                }
+                if let Some(t) = &e.1 {
+                    out.insert(src.name.clone(), t.clone());
+                }
+                live.push(src.name.clone());
+            }
+            texts.retain(|k, _| live.contains(k));
             out
         };
 
