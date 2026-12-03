@@ -60,6 +60,16 @@ struct Drag {
     start_canvas: Vec2,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameAction {
+    NewCollection,
+    DupCollection,
+    RenameCollection,
+    NewProfile,
+    DupProfile,
+    RenameProfile,
+}
+
 struct SettingsDraft {
     profile: Profile,
     encoder: VideoEncoder,
@@ -80,6 +90,8 @@ struct App {
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
+    name_prompt: Option<(NameAction, String)>,
+    transform_edit: Option<i64>,
     /// Filters window: source name and selected filter index.
     filters_for: Option<(String, usize)>,
     rename: Option<(String, String)>,
@@ -113,6 +125,8 @@ impl App {
             drag: None,
             settings: None,
             props: None,
+            name_prompt: None,
+            transform_edit: None,
             filters_for: None,
             rename: None,
             new_scene: None,
@@ -152,6 +166,298 @@ impl App {
         self.in_devices = wasapi::devices(false);
         self.out_devices = wasapi::devices(true);
         self.dshow = obsr_win::ffmpeg_in::dshow_devices(&obsr_win::ffmpeg_in::ffmpeg_path());
+    }
+
+    /// OBSBasic::ChangeSceneCollection
+    fn switch_collection(&mut self, name: &str) {
+        if self.engine.is_active(OutputKind::Recording)
+            || self.engine.is_active(OutputKind::Streaming)
+        {
+            self.msg("配信・録画中はシーンコレクションを切り替えられません");
+            return;
+        }
+        self.save_now();
+        let c = self.paths.use_collection(name);
+        *self.engine.shared.collection.lock() = c;
+        self.selected_item = None;
+        self.dirty = true;
+        self.msg(format!("シーンコレクション「{name}」に切り替えました"));
+    }
+
+    /// OBSBasic::ChangeProfile (video size changes need a restart, like OBS while active)
+    fn switch_profile(&mut self, name: &str) {
+        if self.engine.is_active(OutputKind::Recording)
+            || self.engine.is_active(OutputKind::Streaming)
+        {
+            self.msg("配信・録画中はプロファイルを切り替えられません");
+            return;
+        }
+        let p = self.paths.use_profile(name);
+        let cur = self.engine.shared.profile.lock().clone();
+        let video_changed = (
+            p.base_width,
+            p.base_height,
+            p.output_width,
+            p.output_height,
+            p.fps_num,
+            p.fps_den,
+        ) != (
+            cur.base_width,
+            cur.base_height,
+            cur.output_width,
+            cur.output_height,
+            cur.fps_num,
+            cur.fps_den,
+        );
+        let mut live = p.clone();
+        if video_changed {
+            live.base_width = cur.base_width;
+            live.base_height = cur.base_height;
+            live.output_width = cur.output_width;
+            live.output_height = cur.output_height;
+            live.fps_num = cur.fps_num;
+            live.fps_den = cur.fps_den;
+        }
+        *self.engine.shared.encoder.lock() =
+            obsr_win::ffmpeg_out::VideoEncoder::from_obs_id(&p.stream_encoder);
+        *self.engine.shared.profile.lock() = live;
+        self.msg(if video_changed {
+            format!("プロファイル「{name}」に切り替えました（映像設定は再起動後に反映）")
+        } else {
+            format!("プロファイル「{name}」に切り替えました")
+        });
+    }
+
+    /// Edit Transform dialog (frontend/dialogs/OBSBasicTransform.cpp).
+    fn transform_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.transform_edit else {
+            return;
+        };
+        let item = {
+            let c = self.engine.shared.collection.lock();
+            c.scene(&c.current_scene)
+                .and_then(|s| s.items.iter().find(|i| i.id == id).cloned())
+        };
+        let Some(mut it) = item else {
+            self.transform_edit = None;
+            return;
+        };
+        let before = it.clone();
+        let mut open = true;
+        let aligns: [(u32, &str); 9] = [
+            (Align::TOP | Align::LEFT, "左上"),
+            (Align::TOP, "上"),
+            (Align::TOP | Align::RIGHT, "右上"),
+            (Align::LEFT, "左"),
+            (Align::CENTER, "中央"),
+            (Align::RIGHT, "右"),
+            (Align::BOTTOM | Align::LEFT, "左下"),
+            (Align::BOTTOM, "下"),
+            (Align::BOTTOM | Align::RIGHT, "右下"),
+        ];
+        let align_combo = |ui: &mut egui::Ui, label: &str, a: &mut Align| {
+            let cur = aligns
+                .iter()
+                .find(|(v, _)| *v == a.0)
+                .map(|(_, l)| *l)
+                .unwrap_or("?");
+            egui::ComboBox::from_label(label)
+                .selected_text(cur)
+                .show_ui(ui, |ui| {
+                    for (v, l) in aligns {
+                        if ui.selectable_label(a.0 == v, l).clicked() {
+                            a.0 = v;
+                        }
+                    }
+                });
+        };
+        egui::Window::new(format!("'{}' の変換の編集", it.source))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("xf").num_columns(2).show(ui, |ui| {
+                    ui.label("位置");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut it.pos.x).speed(1.0).suffix(" px"));
+                        ui.add(egui::DragValue::new(&mut it.pos.y).speed(1.0).suffix(" px"));
+                    });
+                    ui.end_row();
+                    ui.label("回転");
+                    ui.add(
+                        egui::DragValue::new(&mut it.rot)
+                            .range(-360.0..=360.0)
+                            .suffix("°"),
+                    );
+                    ui.end_row();
+                    ui.label("サイズ（倍率）");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut it.scale.x).speed(0.01));
+                        ui.add(egui::DragValue::new(&mut it.scale.y).speed(0.01));
+                    });
+                    ui.end_row();
+                    ui.label("配置");
+                    align_combo(ui, "", &mut it.align);
+                    ui.end_row();
+                    ui.label("バウンディングボックスの種類");
+                    let bt = [
+                        (BoundsType::None, "バウンディングボックスなし"),
+                        (BoundsType::Stretch, "画面に合わせて引き伸ばし"),
+                        (BoundsType::ScaleInner, "内側に合わせて拡大縮小"),
+                        (BoundsType::ScaleOuter, "外側に合わせて拡大縮小"),
+                        (BoundsType::ScaleToWidth, "幅に合わせて拡大縮小"),
+                        (BoundsType::ScaleToHeight, "高さに合わせて拡大縮小"),
+                        (BoundsType::MaxOnly, "最大サイズのみ"),
+                    ];
+                    let cur = bt
+                        .iter()
+                        .find(|(v, _)| *v == it.bounds_type)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("");
+                    egui::ComboBox::from_id_salt("bt")
+                        .selected_text(cur)
+                        .show_ui(ui, |ui| {
+                            for (v, l) in bt {
+                                ui.selectable_value(&mut it.bounds_type, v, l);
+                            }
+                        });
+                    ui.end_row();
+                    if it.bounds_type != BoundsType::None {
+                        ui.label("バウンディングボックス内の配置");
+                        align_combo(ui, " ", &mut it.bounds_align);
+                        ui.end_row();
+                        ui.label("バウンディングボックスのサイズ");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut it.bounds.x)
+                                    .range(1.0..=16384.0)
+                                    .suffix(" px"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut it.bounds.y)
+                                    .range(1.0..=16384.0)
+                                    .suffix(" px"),
+                            );
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(
+                            &mut it.crop_to_bounds,
+                            "バウンディングボックスに合わせて切り取り",
+                        );
+                        ui.end_row();
+                    }
+                    ui.label("切り取り（左/上/右/下）");
+                    ui.horizontal(|ui| {
+                        for v in [
+                            &mut it.crop.left,
+                            &mut it.crop.top,
+                            &mut it.crop.right,
+                            &mut it.crop.bottom,
+                        ] {
+                            ui.add(egui::DragValue::new(v).range(0..=16384));
+                        }
+                    });
+                    ui.end_row();
+                });
+                if ui.button("リセット").clicked() {
+                    it.pos = Vec2::ZERO;
+                    it.rot = 0.0;
+                    it.scale = Vec2::new(1.0, 1.0);
+                    it.align = Align::TOP_LEFT;
+                    it.bounds_type = BoundsType::None;
+                    it.crop = Crop::default();
+                }
+            });
+        if it != before {
+            self.with_coll(|c| {
+                let cur = c.current_scene.clone();
+                if let Some(x) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                    *x = it;
+                    x.last_width = u32::MAX;
+                }
+            });
+        }
+        if !open {
+            self.transform_edit = None;
+        }
+    }
+
+    fn name_prompt_window(&mut self, ctx: &egui::Context) {
+        let Some((act, mut name)) = self.name_prompt.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut ok = false;
+        let title = match act {
+            NameAction::NewCollection => "シーンコレクションを追加",
+            NameAction::DupCollection => "シーンコレクションを複製",
+            NameAction::RenameCollection => "シーンコレクションの名前を変更",
+            NameAction::NewProfile => "プロファイルを追加",
+            NameAction::DupProfile => "プロファイルを複製",
+            NameAction::RenameProfile => "プロファイルの名前を変更",
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("名前を入力してください");
+                ui.text_edit_singleline(&mut name).request_focus();
+                ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+        let n = name.trim().to_string();
+        if ok && !n.is_empty() {
+            let colls = Paths::list_collections();
+            let profs = Paths::list_profiles();
+            let fname = crate::paths::safe_file_name(&n);
+            match act {
+                NameAction::NewCollection
+                | NameAction::DupCollection
+                | NameAction::RenameCollection
+                    if colls.contains(&fname) =>
+                {
+                    self.msg("その名前は既に使われています");
+                }
+                NameAction::NewProfile | NameAction::DupProfile | NameAction::RenameProfile
+                    if profs.contains(&fname) =>
+                {
+                    self.msg("その名前は既に使われています");
+                }
+                NameAction::NewCollection => self.switch_collection(&n),
+                NameAction::DupCollection | NameAction::RenameCollection => {
+                    let old = self.paths.collection_name();
+                    self.save_now();
+                    let mut c = self.engine.shared.collection.lock().clone();
+                    c.name = n.clone();
+                    let _ = self.paths.use_collection(&n);
+                    *self.engine.shared.collection.lock() = c;
+                    self.save_now();
+                    if matches!(act, NameAction::RenameCollection) {
+                        Paths::remove_collection(&old);
+                    }
+                }
+                NameAction::NewProfile => {
+                    let _ = self
+                        .paths
+                        .save_profile(&obsr_core::profile::Profile::default(), "nvenc");
+                    let mut tmp = Paths {
+                        collection_file: self.paths.collection_file.clone(),
+                        profile_dir: self.paths.profile_dir.clone(),
+                    };
+                    let _ = tmp.use_profile(&n);
+                    let _ = tmp.save_profile(&obsr_core::profile::Profile::default(), "nvenc");
+                    self.switch_profile(&n);
+                }
+                NameAction::DupProfile | NameAction::RenameProfile => {
+                    let old = self.paths.profile_name();
+                    self.paths.copy_profile(&n);
+                    self.switch_profile(&n);
+                    if matches!(act, NameAction::RenameProfile) {
+                        Paths::remove_profile(&old);
+                    }
+                }
+            }
+        } else if open && !ok {
+            self.name_prompt = Some((act, name));
+        }
     }
 
     fn save_replay(&mut self) {
@@ -280,6 +586,72 @@ impl App {
                 }
                 if ui.button("終了").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("シーンコレクション(S)", |ui| {
+                let cur = self.paths.collection_name();
+                for n in Paths::list_collections() {
+                    if ui.radio(n == cur, &n).clicked() && n != cur {
+                        self.switch_collection(&n);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for (label, act) in [
+                    ("新規", NameAction::NewCollection),
+                    ("複製", NameAction::DupCollection),
+                    ("名前を変更", NameAction::RenameCollection),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.name_prompt = Some((act, String::new()));
+                        ui.close();
+                    }
+                }
+                if ui.button("削除").clicked() {
+                    let others: Vec<String> = Paths::list_collections()
+                        .into_iter()
+                        .filter(|n| *n != cur)
+                        .collect();
+                    if let Some(next) = others.first() {
+                        self.switch_collection(next);
+                        Paths::remove_collection(&cur);
+                    } else {
+                        self.msg("最後のシーンコレクションは削除できません");
+                    }
+                    ui.close();
+                }
+            });
+            ui.menu_button("プロファイル(P)", |ui| {
+                let cur = self.paths.profile_name();
+                for n in Paths::list_profiles() {
+                    if ui.radio(n == cur, &n).clicked() && n != cur {
+                        self.switch_profile(&n);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for (label, act) in [
+                    ("新規", NameAction::NewProfile),
+                    ("複製", NameAction::DupProfile),
+                    ("名前を変更", NameAction::RenameProfile),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.name_prompt = Some((act, String::new()));
+                        ui.close();
+                    }
+                }
+                if ui.button("削除").clicked() {
+                    let others: Vec<String> = Paths::list_profiles()
+                        .into_iter()
+                        .filter(|n| *n != cur)
+                        .collect();
+                    if let Some(next) = others.first() {
+                        self.switch_profile(next);
+                        Paths::remove_profile(&cur);
+                    } else {
+                        self.msg("最後のプロファイルは削除できません");
+                    }
+                    ui.close();
                 }
             });
             ui.menu_button("表示(V)", |ui| {
@@ -818,6 +1190,10 @@ impl App {
             }
             ui.close();
         }
+        if ui.button("変換の編集…").clicked() {
+            self.transform_edit = Some(id);
+            ui.close();
+        }
         if ui.button("名前を変更").clicked() {
             if let Some(n) = self.selected_source_name() {
                 self.rename = Some((n.clone(), n));
@@ -1354,6 +1730,8 @@ impl App {
         }
         self.props_window(ctx);
         self.filters_window(ctx);
+        self.name_prompt_window(ctx);
+        self.transform_window(ctx);
         self.settings_window(ctx);
     }
 

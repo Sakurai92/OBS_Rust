@@ -10,6 +10,24 @@ pub struct Paths {
     pub profile_dir: PathBuf,
 }
 
+fn rust_root() -> PathBuf {
+    appdata().join("obs-rust")
+}
+
+fn set_global(key: &str, val: &str) {
+    let gpath = rust_root().join("global.ini");
+    let mut g = Ini::load(&gpath).unwrap_or_default();
+    g.set("Basic", key, val);
+    let _ = std::fs::write(&gpath, g.to_string());
+}
+
+/// Characters OBS replaces when turning a name into a file name.
+pub fn safe_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect()
+}
+
 fn appdata() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -127,6 +145,91 @@ impl Paths {
             self.profile_dir.join("service.json"),
             serde_json::to_string_pretty(&svc).unwrap(),
         )
+    }
+
+    pub fn collection_name(&self) -> String {
+        self.collection_file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    pub fn profile_name(&self) -> String {
+        self.profile_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Scene collections (OBSBasic::RefreshSceneCollections).
+    pub fn list_collections() -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(rust_root().join("basic/scenes"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
+            .filter_map(|e| {
+                e.path()
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .collect();
+        v.sort();
+        v
+    }
+    pub fn list_profiles() -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(rust_root().join("basic/profiles"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Switch to (and create if missing) a scene collection.
+    pub fn use_collection(&mut self, name: &str) -> SceneCollection {
+        let file = safe_file_name(name);
+        self.collection_file = rust_root()
+            .join("basic/scenes")
+            .join(format!("{file}.json"));
+        set_global("SceneCollectionFile", &file);
+        SceneCollection::load(&self.collection_file).unwrap_or_else(|_| {
+            let mut c = SceneCollection::new_default(name);
+            c.name = name.to_string();
+            c
+        })
+    }
+    pub fn remove_collection(name: &str) {
+        let _ = std::fs::remove_file(
+            rust_root()
+                .join("basic/scenes")
+                .join(format!("{}.json", safe_file_name(name))),
+        );
+    }
+
+    /// Switch to (and create if missing) a profile.
+    pub fn use_profile(&mut self, name: &str) -> Profile {
+        let dir = safe_file_name(name);
+        self.profile_dir = rust_root().join("basic/profiles").join(&dir);
+        let _ = std::fs::create_dir_all(&self.profile_dir);
+        set_global("ProfileDir", &dir);
+        self.load_profile()
+    }
+    pub fn copy_profile(&self, to: &str) {
+        let dst = rust_root().join("basic/profiles").join(safe_file_name(to));
+        let _ = std::fs::create_dir_all(&dst);
+        for f in ["basic.ini", "service.json"] {
+            let _ = std::fs::copy(self.profile_dir.join(f), dst.join(f));
+        }
+    }
+    pub fn remove_profile(name: &str) {
+        let _ = std::fs::remove_dir_all(
+            rust_root()
+                .join("basic/profiles")
+                .join(safe_file_name(name)),
+        );
     }
 
     pub fn save_collection(&self, c: &SceneCollection) {

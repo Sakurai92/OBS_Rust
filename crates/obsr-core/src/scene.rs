@@ -77,7 +77,7 @@ pub enum BlendType {
     Darken,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneItem {
     pub id: i64,
     /// Name of the referenced source (sources are owned by the collection).
