@@ -37,6 +37,10 @@ const ADDABLE: &[(&str, &str)] = &[
     ("game_capture", "ゲームキャプチャ"),
     ("wasapi_input_capture", "音声入力キャプチャ"),
     ("wasapi_output_capture", "音声出力キャプチャ"),
+    (
+        "wasapi_process_output_capture",
+        "アプリケーション音声キャプチャ",
+    ),
     ("color_source_v3", "色ソース"),
     ("dshow_input", "映像キャプチャデバイス"),
     ("ffmpeg_source", "メディアソース"),
@@ -1951,7 +1955,7 @@ impl App {
                         s.insert("capture_cursor".into(), cursor.into());
                     }
                 }
-                "window_capture" | "game_capture" => {
+                "window_capture" | "game_capture" | "wasapi_process_output_capture" => {
                     if src.id == "game_capture" {
                         ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
                     }

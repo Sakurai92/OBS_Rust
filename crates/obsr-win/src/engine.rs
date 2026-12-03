@@ -1049,7 +1049,12 @@ fn audio_thread(shared: &Arc<Shared>) {
             m.sources
                 .retain(|s| wanted.iter().any(|w| w.name == s.name));
             for s in &wanted {
-                let device = s.setting_str("device_id").unwrap_or("default").to_string();
+                let process = s.id == "wasapi_process_output_capture";
+                let device = if process {
+                    s.setting_str("window").unwrap_or("").to_string()
+                } else {
+                    s.setting_str("device_id").unwrap_or("default").to_string()
+                };
                 let loopback = s.id != "wasapi_input_capture";
                 let key = format!("{}|{}", s.id, device);
                 if s.id.starts_with("wasapi_")
@@ -1059,25 +1064,39 @@ fn audio_thread(shared: &Arc<Shared>) {
                     let name = s.name.clone();
                     let mut resampler: Option<Resampler> = None;
                     let mut buf = Vec::new();
-                    let cap = WasapiCapture::start(
-                        device,
-                        loopback,
-                        Box::new(move |ts, dev_rate, planes| {
-                            let r = resampler.get_or_insert_with(|| {
-                                Resampler::new(dev_rate, rate, planes.len())
-                            });
-                            if r.rate() != dev_rate {
-                                *r = Resampler::new(dev_rate, rate, planes.len());
+                    let sink: crate::wasapi::AudioSink = Box::new(move |ts, dev_rate, planes| {
+                        let r = resampler
+                            .get_or_insert_with(|| Resampler::new(dev_rate, rate, planes.len()));
+                        if r.rate() != dev_rate {
+                            *r = Resampler::new(dev_rate, rate, planes.len());
+                        }
+                        r.process(planes, &mut buf);
+                        let refs: Vec<&[f32]> = buf.iter().map(|p| p.as_slice()).collect();
+                        if let Some(m) = sh.mixer.lock().as_mut() {
+                            if let Some(src) = m.source_mut(&name) {
+                                src.push(rate, ts, &refs);
                             }
-                            r.process(planes, &mut buf);
-                            let refs: Vec<&[f32]> = buf.iter().map(|p| p.as_slice()).collect();
-                            if let Some(m) = sh.mixer.lock().as_mut() {
-                                if let Some(src) = m.source_mut(&name) {
-                                    src.push(rate, ts, &refs);
-                                }
-                            }
-                        }),
-                    );
+                        }
+                    });
+                    let cap = if process {
+                        let win = device.clone();
+                        WasapiCapture::start_process(
+                            Box::new(move || {
+                                let w = capture::find_window(&win)?;
+                                let mut pid = 0u32;
+                                unsafe {
+                                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                                        windows::Win32::Foundation::HWND(w.hwnd as _),
+                                        Some(&mut pid),
+                                    )
+                                };
+                                (pid != 0).then_some(pid)
+                            }),
+                            sink,
+                        )
+                    } else {
+                        WasapiCapture::start(device, loopback, sink)
+                    };
                     caps.insert(s.name.clone(), (key, cap));
                 }
                 if m.source_mut(&s.name).is_none() {

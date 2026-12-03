@@ -70,7 +70,22 @@ pub struct WasapiCapture {
 
 impl WasapiCapture {
     /// `device_id` is "default" or an endpoint id (OBS' `device_id` setting).
-    pub fn start(device_id: String, loopback: bool, mut sink: AudioSink) -> Self {
+    pub fn start(device_id: String, loopback: bool, sink: AudioSink) -> Self {
+        Self::start_ex(device_id, loopback, None, sink)
+    }
+
+    /// Application audio capture (win-wasapi "wasapi_process_output_capture"):
+    /// `process` resolves the target PID on each (re)connect.
+    pub fn start_process(process: Box<dyn Fn() -> Option<u32> + Send>, sink: AudioSink) -> Self {
+        Self::start_ex(String::new(), true, Some(process), sink)
+    }
+
+    fn start_ex(
+        device_id: String,
+        loopback: bool,
+        process: Option<Box<dyn Fn() -> Option<u32> + Send>>,
+        mut sink: AudioSink,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -81,7 +96,12 @@ impl WasapiCapture {
             .spawn(move || {
                 // Reconnect loop (like win-wasapi's reconnect thread).
                 while !s2.load(Ordering::Relaxed) {
-                    if let Err(e) = run(&device_id, loopback, &s2, &mut sink) {
+                    let pid = process.as_ref().map(|f| f());
+                    if pid == Some(None) {
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                        continue;
+                    }
+                    if let Err(e) = run(&device_id, loopback, pid.flatten(), &s2, &mut sink) {
                         log::warn!("wasapi {device_id}: {e}");
                     }
                     for _ in 0..30 {
@@ -109,18 +129,100 @@ impl Drop for WasapiCapture {
     }
 }
 
-fn run(device_id: &str, loopback: bool, stop: &AtomicBool, sink: &mut AudioSink) -> Result<()> {
-    let e = enumerator()?;
-    let dev = unsafe {
-        if device_id.is_empty() || device_id == "default" {
-            e.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?
-        } else {
-            let w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
-            e.GetDevice(PCWSTR(w.as_ptr()))?
-        }
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler)]
+struct ActivateDone(std::sync::mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivateDone_Impl {
+    fn ActivateCompleted(&self, _op: Option<&IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// PROPVARIANT holding a VT_BLOB (layout of the Win32 struct on x64).
+#[repr(C)]
+struct BlobVariant {
+    vt: u16,
+    r: [u16; 3],
+    size: u32,
+    data: *const u8,
+    _pad: usize,
+}
+
+/// ActivateAudioInterfaceAsync with process loopback params (Windows 10 2004+).
+fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
+    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
     };
-    let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None)? };
-    let fmt = unsafe { client.GetMixFormat()? };
+    let pv = BlobVariant {
+        vt: 65, // VT_BLOB
+        r: [0; 3],
+        size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+        data: &params as *const _ as *const u8,
+        _pad: 0,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = ActivateDone(tx).into();
+    unsafe {
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&pv as *const BlobVariant as *const windows::core::PROPVARIANT),
+            &handler,
+        )?;
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let mut hr = windows::core::HRESULT(0);
+        let mut unk: Option<windows::core::IUnknown> = None;
+        op.GetActivateResult(&mut hr, &mut unk)?;
+        hr.ok()?;
+        unk.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?
+            .cast()
+    }
+}
+
+fn run(
+    device_id: &str,
+    loopback: bool,
+    process: Option<u32>,
+    stop: &AtomicBool,
+    sink: &mut AudioSink,
+) -> Result<()> {
+    // process loopback has no mix format: request float32 stereo 48 kHz
+    let pfmt = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+        nChannels: 2,
+        nSamplesPerSec: 48_000,
+        nAvgBytesPerSec: 48_000 * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    let (client, fmt, owned): (IAudioClient, *mut WAVEFORMATEX, bool) = if let Some(pid) = process {
+        (
+            activate_process_loopback(pid)?,
+            &pfmt as *const _ as *mut _,
+            false,
+        )
+    } else {
+        let e = enumerator()?;
+        let dev = unsafe {
+            if device_id.is_empty() || device_id == "default" {
+                e.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?
+            } else {
+                let w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+                e.GetDevice(PCWSTR(w.as_ptr()))?
+            }
+        };
+        let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None)? };
+        let fmt = unsafe { client.GetMixFormat()? };
+        (client, fmt, true)
+    };
     let (channels, rate, bits, is_float) = unsafe {
         let f = &*fmt;
         let mut is_float = f.wFormatTag as u32 == WAVE_FORMAT_IEEE_FLOAT;
@@ -141,8 +243,17 @@ fn run(device_id: &str, loopback: bool, stop: &AtomicBool, sink: &mut AudioSink)
         flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
     }
     unsafe {
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, fmt, None)?;
-        CoTaskMemFree(Some(fmt as _));
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            if owned { 10_000_000 } else { 2_000_000 },
+            0,
+            fmt,
+            None,
+        )?;
+        if owned {
+            CoTaskMemFree(Some(fmt as _));
+        }
     }
     let event = unsafe { CreateEventW(None, false, false, None)? };
     unsafe { client.SetEventHandle(event)? };
