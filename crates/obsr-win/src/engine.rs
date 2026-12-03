@@ -415,6 +415,7 @@ impl Engine {
                 rescale: plan.rescale,
                 custom: plan.custom.clone(),
                 hdr: self.shared.hdr_active.load(Ordering::Relaxed),
+                hdr_peak: p.hdr_peak,
             },
             split_secs: if kind == OutputKind::Recording && p.split_file && !p.split_manual {
                 if p.split_by_size {
@@ -975,6 +976,8 @@ struct Flat {
     crop: Crop,
     filter: ScaleFilter,
     blend: BlendType,
+    /// blend_method "default" (linear, sRGB-aware) vs "srgb_off"
+    srgb: bool,
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
     filters: Vec<VideoFilter>,
@@ -1055,6 +1058,7 @@ fn flatten_view(
         crop: Crop::default(),
         filter: ScaleFilter::Bilinear,
         blend: BlendType::Normal,
+        srgb: true,
         opacity: 1.0,
         color,
         filters,
@@ -1249,6 +1253,7 @@ fn flatten(
             .translate(anim_off.0, anim_off.1);
         let crop = it.total_crop();
         let (filter, blend) = (it.scale_filter, it.blend);
+        let srgb = it.extra.get("blend_method").and_then(|v| v.as_str()) != Some("srgb_off");
         match src.kind {
             SourceKind::Scene | SourceKind::Group => {
                 flatten(
@@ -1285,6 +1290,7 @@ fn flatten(
                     crop,
                     filter,
                     blend,
+                    srgb,
                     opacity,
                     color,
                     filters,
@@ -1433,6 +1439,7 @@ fn draw_list<'a>(flat: &'a [Flat], frames: &'a HashMap<String, Frame>) -> Vec<Dr
                 crop: f.crop,
                 filter: f.filter,
                 blend: f.blend,
+                srgb: f.srgb,
                 opacity: f.opacity,
                 alpha,
             })
@@ -1760,6 +1767,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         crop,
                         filter: ScaleFilter::Bilinear,
                         blend: BlendType::Normal,
+                        srgb: false,
                         opacity: 1.0,
                         alpha: *alpha,
                     }],
@@ -1789,6 +1797,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     crop: Crop::default(),
                     filter: ScaleFilter::Bilinear,
                     blend: BlendType::Normal,
+                    srgb: true,
                     opacity: 1.0,
                     alpha: *alpha,
                 });

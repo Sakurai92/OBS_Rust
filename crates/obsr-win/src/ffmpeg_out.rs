@@ -185,6 +185,8 @@ pub struct EncOpts {
     pub custom: Option<obsr_core::profile::FfCustom>,
     /// 10-bit P010 frames (HDR)
     pub hdr: bool,
+    /// HDR nominal peak (nits) for the mastering display / content light SEI
+    pub hdr_peak: u32,
 }
 
 impl Default for EncOpts {
@@ -203,6 +205,7 @@ impl Default for EncOpts {
             rescale: None,
             custom: None,
             hdr: false,
+            hdr_peak: 1000,
         }
     }
 }
@@ -707,6 +710,68 @@ impl OutputConfig {
     }
 }
 
+/// HEVC prefix SEI with mastering_display_colour_volume (BT.2020 primaries,
+/// D65, peak = HDR nominal peak) and content_light_level_info, like OBS writes
+/// for HDR (Annex B, with start code).
+pub fn hevc_hdr_sei(peak: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    // payload 137: mastering display colour volume (24 bytes)
+    p.extend([137u8, 24]);
+    for v in [8500u16, 39850, 6550, 2300, 35400, 14600, 15635, 16450] {
+        p.extend(v.to_be_bytes());
+    }
+    p.extend((peak.max(1) * 10000).to_be_bytes());
+    p.extend(1u32.to_be_bytes()); // 0.0001 nits
+    // payload 144: content light level (MaxCLL, MaxFALL)
+    p.extend([144u8, 4]);
+    let pk = peak.min(65535) as u16;
+    p.extend(pk.to_be_bytes());
+    p.extend(pk.to_be_bytes());
+    p.push(0x80); // rbsp trailing bits
+    let mut out = vec![0, 0, 0, 1, 39 << 1, 1];
+    let mut zeros = 0;
+    for b in p {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+/// Put `sei` before the first slice of an HEVC keyframe (IDR / CRA) packet.
+pub fn insert_before_keyframe_vcl(data: &[u8], sei: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0;
+    let mut key = false;
+    let mut first_vcl: Option<usize> = None;
+    while i + 4 < data.len() {
+        let sc = if data[i..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if data[i..].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let t = (data[i + sc] >> 1) & 0x3f;
+        if t < 32 && first_vcl.is_none() {
+            first_vcl = Some(i);
+        }
+        if (16..=21).contains(&t) {
+            key = true;
+        }
+        i += sc + 1;
+    }
+    let at = first_vcl.filter(|_| key)?;
+    let mut out = Vec::with_capacity(data.len() + sei.len());
+    out.extend_from_slice(&data[..at]);
+    out.extend_from_slice(sei);
+    out.extend_from_slice(&data[at..]);
+    Some(out)
+}
+
 /// OBS-style "key=value key=value" option text → ffmpeg `-key value` arguments.
 pub fn option_args(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -753,6 +818,8 @@ pub struct FfmpegOutput {
     ivf: parking_lot::Mutex<(Option<Vec<u8>>, u64)>,
     /// H.264 stream: captions are inserted as SEI
     captions: bool,
+    /// HEVC HDR: mastering display + content light level SEI for keyframes
+    hdr_sei: Option<Vec<u8>>,
     log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
@@ -872,6 +939,8 @@ impl FfmpegOutput {
             dropped_audio: AtomicU64::new(0),
             captions: matches!(cfg.target, Target::Stream { .. })
                 && cfg.encoded.as_deref() == Some("H264"),
+            hdr_sei: (cfg.enc.hdr && cfg.encoded.as_deref() == Some("HEVC"))
+                .then(|| hevc_hdr_sei(cfg.enc.hdr_peak)),
             ivf: parking_lot::Mutex::new((
                 cfg.encoded.as_ref().map(|fourcc| ivf_header(fourcc, cfg)),
                 0,
@@ -952,6 +1021,11 @@ impl FfmpegOutput {
             .then(|| crate::captions::insert_sei(data))
             .flatten();
         let data: &[u8] = with_cc.as_deref().unwrap_or(data);
+        let with_hdr = self
+            .hdr_sei
+            .as_ref()
+            .and_then(|sei| insert_before_keyframe_vcl(data, sei));
+        let data: &[u8] = with_hdr.as_deref().unwrap_or(data);
         let mut buf = Vec::with_capacity(data.len() + 44);
         {
             let mut ivf = self.ivf.lock();

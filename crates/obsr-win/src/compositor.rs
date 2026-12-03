@@ -27,6 +27,7 @@ cbuffer ItemParams : register(b0) {
     float4 canvas;   // canvas_w, canvas_h, mode, opacity
     float4 color;    // solid color (mode 1)
     float4 hdr;      // canvas is linear HDR, source is scRGB, SDR->HDR mult, scRGB->SDR mult
+    float4 misc;     // x: draw into an sRGB view (blend in linear light)
 };
 cbuffer PassParams : register(b1) {
     float4 fp0; float4 fp1; float4 fp2; float4 fp3;
@@ -74,8 +75,16 @@ float4 ps_item(VOut i) : SV_Target {
     if (canvas.z > 1.5) c.a = 1.0; // opaque source
     bool canvas_hdr = hdr.x > 0.5;
     bool src_scrgb = hdr.y > 0.5;
-    if (src_scrgb && !canvas_hdr) c.rgb = scrgb_to_sdr(c.rgb, hdr.w);
-    else if (!src_scrgb && canvas_hdr) c.rgb = srgb_to_linear(c.rgb) * hdr.z;
+    bool lin_out = misc.x > 0.5;
+    if (src_scrgb && !canvas_hdr) {
+        c.rgb = lin_out ? tonemap_sdr(c.rgb * hdr.w) : scrgb_to_sdr(c.rgb, hdr.w);
+    } else if (!src_scrgb && canvas_hdr) {
+        c.rgb = srgb_to_linear(c.rgb) * hdr.z;
+    } else if (lin_out) {
+        // the sRGB view encodes again on write; premultiplied colour is
+        // linearised per channel like OBS' sRGB-aware sources
+        c.rgb = c.a > 0.0 ? srgb_to_linear(c.rgb / c.a) * c.a : c.rgb;
+    }
     c.a *= canvas.w;
     return c;
 }
@@ -457,6 +466,7 @@ struct ItemCb {
     canvas: [f32; 4],
     color: [f32; 4],
     hdr: [f32; 4],
+    misc: [f32; 4],
 }
 
 #[repr(C)]
@@ -496,6 +506,8 @@ pub struct DrawItem<'a> {
     pub crop: Crop,
     pub filter: ScaleFilter,
     pub blend: BlendType,
+    /// blend in linear light (OBS blend_method "default"); false = "srgb_off"
+    pub srgb: bool,
     pub opacity: f32,
     pub alpha: AlphaMode,
 }
@@ -653,21 +665,56 @@ struct Target {
     tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     srv: ID3D11ShaderResourceView,
+    /// BGRA8 targets also get an sRGB view: blending in linear light
+    /// (OBS' default blend method)
+    rtv_srgb: Option<ID3D11RenderTargetView>,
     w: u32,
     h: u32,
 }
 
 impl Target {
     fn new(dev: &Device, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<Self> {
-        let tex = dev.texture(
-            w,
-            h,
-            fmt,
-            D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
-        )?;
+        let bind = D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0);
+        if fmt != DXGI_FORMAT_B8G8R8A8_UNORM {
+            let tex = dev.texture(w, h, fmt, bind)?;
+            return Ok(Self {
+                rtv: dev.rtv(&tex)?,
+                srv: dev.srv(&tex)?,
+                rtv_srgb: None,
+                tex,
+                w,
+                h,
+            });
+        }
+        let tex = dev.texture(w, h, DXGI_FORMAT_B8G8R8A8_TYPELESS, bind)?;
+        let rtv_as = |f: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
+            let d = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: f,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut v = None;
+            unsafe { dev.device.CreateRenderTargetView(&tex, Some(&d), Some(&mut v))? };
+            Ok(v.unwrap())
+        };
+        let rtv = rtv_as(DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let rtv_srgb = rtv_as(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)?;
+        let sd = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv = None;
+        unsafe { dev.device.CreateShaderResourceView(&tex, Some(&sd), Some(&mut srv))? };
         Ok(Self {
-            rtv: dev.rtv(&tex)?,
-            srv: dev.srv(&tex)?,
+            rtv,
+            srv: srv.unwrap(),
+            rtv_srgb: Some(rtv_srgb),
             tex,
             w,
             h,
@@ -972,6 +1019,7 @@ impl Compositor {
             hdr: None,
             pre_sdr: HashMap::new(),
             hdr_preview: None,
+            cur_srgb_rtv: None,
             display_white: 240.0,
             scale_mode: 1,
             scaled: None,
@@ -1111,6 +1159,7 @@ impl Compositor {
                 }
             }
         };
+        self.cur_srgb_rtv = t.rtv_srgb.clone();
         Ok((t.rtv.clone(), t.srv.clone()))
     }
 
@@ -1179,10 +1228,12 @@ impl Compositor {
     fn draw_items(&mut self, canvas: Canvas, items: &[DrawItem], clear: bool) -> Result<()> {
         let ctx = self.dev.context.clone();
         let (rtv, _) = self.canvas_target(canvas)?;
+        let srgb_rtv = self.cur_srgb_rtv.clone();
         if clear {
             unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
         }
         self.set_target(&rtv, self.canvas.0, self.canvas.1);
+        let mut bound_srgb = false;
         unsafe {
             ctx.VSSetShader(&self.sh.vs_item, None);
             ctx.PSSetShader(&self.sh.ps_item, None);
@@ -1190,6 +1241,14 @@ impl Compositor {
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
         }
         for it in items {
+            // OBS' default blend method blends in linear light (sRGB view);
+            // "sRGB オフ" blends the stored (gamma) values
+            let linear = it.srgb && srgb_rtv.is_some() && self.hdr.is_none();
+            if linear != bound_srgb {
+                let r = if linear { srgb_rtv.as_ref().unwrap() } else { &rtv };
+                unsafe { ctx.OMSetRenderTargets(Some(&[Some(r.clone())]), None) };
+                bound_srgb = linear;
+            }
             let (w, h, srv, mode, color) = match &it.source {
                 DrawSource::Texture {
                     texture,
@@ -1242,6 +1301,12 @@ impl Compositor {
                 ],
                 canvas: [self.canvas.0 as f32, self.canvas.1 as f32, mode, it.opacity],
                 color,
+                misc: [
+                    if it.srgb && srgb_rtv.is_some() && self.hdr.is_none() { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
                 hdr: [
                     if self.hdr.is_some() { 1.0 } else { 0.0 },
                     if scrgb { 1.0 } else { 0.0 },
@@ -2465,6 +2530,7 @@ mod tests {
             crop: Crop::default(),
             filter: ScaleFilter::Disable,
             blend: BlendType::Normal,
+            srgb: false,
             opacity: 1.0,
             alpha: AlphaMode::Straight,
         }
