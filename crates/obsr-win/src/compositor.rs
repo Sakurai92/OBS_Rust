@@ -36,6 +36,7 @@ cbuffer Item : register(b0) {
 };
 Texture2D tex : register(t0);
 Texture2D lumatex : register(t1);
+SamplerState samp : register(s0);
 Texture2D masktex : register(t2);
 Texture2D cluttex : register(t3);
 
@@ -48,7 +49,6 @@ float3 clut_lookup(float3 rgb) {
     float2 t1 = float2(fmod(b1, 8.0), floor(b1 / 8.0)) / 8.0 + inner;
     return lerp(cluttex.SampleLevel(samp, t0, 0).rgb, cluttex.SampleLevel(samp, t1, 0).rgb, b - b0);
 }
-SamplerState samp : register(s0);
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
