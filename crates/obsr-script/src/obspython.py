@@ -191,6 +191,55 @@ obs.obs_frontend_replay_buffer_save = lambda: _rpc("save_replay")
 obs.obs_frontend_recording_pause = lambda b: _rpc("pause", bool(b))
 obs.obs_frontend_recording_paused = lambda: _rpc("paused")
 
+# ---- extended API (Rust EXT_API, answered by the host)
+_EXT = []
+
+
+class vec2:
+    def __init__(self, x=0.0, y=0.0):
+        self.x, self.y = x, y
+
+
+obs.vec2 = vec2
+
+
+def _mk_ext(name, kinds, ret):
+    def f(*a):
+        args, out = [], None
+        for i, k in enumerate(kinds):
+            v = a[i] if i < len(a) else None
+            if k == "s":
+                args.append(getattr(v, "name", None))
+            elif k == "i":
+                args.append([v.scene, v.id, v.source] if v else None)
+            elif k == "d":
+                args.append(dict(v.v) if v else {})
+            elif k == "v":
+                args.append([v.x, v.y] if v else None)
+            elif k == "o":
+                out = v
+                args.append(None)
+            else:
+                args.append(v)
+        r = _rpc("ext", name, *args)
+        if out is not None and isinstance(r, list):
+            out.x, out.y = r[0], r[1]
+            return None
+        if ret == "s":
+            return Source(r) if r is not None else None
+        if ret == "S":
+            return [Source(n) for n in (r or [])]
+        if ret == "i":
+            return SceneItem(*r) if r else None
+        if ret == "I":
+            return [SceneItem(*x) for x in (r or [])]
+        return r if ret == "v" else None
+    return f
+
+
+for _n, _k, _r in _EXT:
+    setattr(obs, _n, _mk_ext(_n, _k, _r))
+
 # ---- timers / events
 _timers = []
 _events = []

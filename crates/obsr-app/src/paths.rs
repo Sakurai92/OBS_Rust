@@ -5,6 +5,7 @@ use obsr_core::profile::{Ini, Profile};
 use obsr_core::SceneCollection;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Paths {
     pub global_ini: PathBuf,
     pub collection_file: PathBuf,

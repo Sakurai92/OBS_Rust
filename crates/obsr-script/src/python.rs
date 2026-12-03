@@ -36,8 +36,10 @@ fn shim_path() -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("obs-rust-python");
     std::fs::create_dir_all(&dir)?;
     let p = dir.join("obspython_shim.py");
-    if std::fs::read_to_string(&p).ok().as_deref() != Some(SHIM) {
-        std::fs::write(&p, SHIM)?;
+    let ext = serde_json::to_string(crate::EXT_API).unwrap_or_else(|_| "[]".into());
+    let shim = SHIM.replace("_EXT = []", &format!("_EXT = json.loads({ext:?})"));
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(shim.as_str()) {
+        std::fs::write(&p, shim)?;
     }
     Ok(p)
 }
@@ -292,6 +294,11 @@ impl PyScript {
                 Value::Null
             }
             "paused" => h.recording_paused().into(),
+            "ext" => {
+                let f = st(0);
+                let rest: Vec<Value> = a.iter().skip(1).cloned().collect();
+                h.call(f.trim_start_matches("obs_"), &rest)
+            }
             _ => Value::Null,
         }
     }

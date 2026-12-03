@@ -26,6 +26,18 @@ pub struct DxgiDuplication {
     hmon: isize,
 }
 
+/// HDR-aware duplication like OBS (DuplicateOutput1 with FP16 first): on an
+/// HDR monitor frames arrive as scRGB R16G16B16A16_FLOAT.
+fn duplicate(output: &IDXGIOutput1, dev: &Device) -> Result<IDXGIOutputDuplication> {
+    if let Ok(o5) = output.cast::<IDXGIOutput5>() {
+        let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+        if let Ok(d) = unsafe { o5.DuplicateOutput1(&dev.device, 0, &fmts) } {
+            return Ok(d);
+        }
+    }
+    unsafe { output.DuplicateOutput(&dev.device) }
+}
+
 impl DxgiDuplication {
     pub fn start(dev: &Device, hmonitor: isize, cursor: bool) -> Result<Self> {
         let dxgi: IDXGIDevice = dev.device.cast()?;
@@ -36,7 +48,7 @@ impl DxgiDuplication {
             let desc = unsafe { out.GetDesc()? };
             if desc.Monitor.0 as isize == hmonitor {
                 let output: IDXGIOutput1 = out.cast()?;
-                let dup = unsafe { output.DuplicateOutput(&dev.device)? };
+                let dup = duplicate(&output, dev)?;
                 log::info!("capture: DXGI duplication of monitor {hmonitor:#x}");
                 return Ok(Self {
                     dev: dev.clone(),
@@ -56,7 +68,7 @@ impl VideoInput for DxgiDuplication {
     fn frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, AlphaMode)> {
         if self.dup.is_none() {
             // access lost (mode change, UAC, fullscreen switch): reopen
-            self.dup = unsafe { self.output.DuplicateOutput(&self.dev.device) }.ok();
+            self.dup = duplicate(&self.output, &self.dev).ok();
         }
         if let Some(dup) = &self.dup {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -64,14 +76,23 @@ impl VideoInput for DxgiDuplication {
             match unsafe { dup.AcquireNextFrame(0, &mut info, &mut res) } {
                 Ok(()) => {
                     if let Some(src) = res.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
-                        let (w, h, _) = crate::d3d::texture_size(&src);
+                        let (w, h, f) = crate::d3d::texture_size(&src);
+                        let cur_f = self.tex.as_ref().map(|t| crate::d3d::texture_size(&t.0).2);
                         if self
                             .tex
                             .as_ref()
                             .map(|t| (t.1, t.2) != (w, h))
                             .unwrap_or(true)
+                            || cur_f != Some(f)
                         {
-                            self.tex = gdi_texture(&self.dev, w, h).ok().map(|t| (t, w, h));
+                            self.tex = if f == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                                self.dev
+                                    .texture(w, h, f, D3D11_BIND_SHADER_RESOURCE)
+                                    .ok()
+                                    .map(|t| (t, w, h))
+                            } else {
+                                gdi_texture(&self.dev, w, h).ok().map(|t| (t, w, h))
+                            };
                         }
                         if let Some((t, _, _)) = &self.tex {
                             unsafe { self.dev.context.CopyResource(t, &src) };
@@ -86,7 +107,9 @@ impl VideoInput for DxgiDuplication {
             }
         }
         if self.cursor {
-            if let Some((t, w, h)) = &self.tex {
+            if let Some((t, w, h)) = self.tex.as_ref().filter(|t| {
+                crate::d3d::texture_size(&t.0).2 == DXGI_FORMAT_B8G8R8A8_UNORM
+            }) {
                 draw_cursor_on(&self.dev, t, *w, *h, monitor_origin(self.hmon));
             }
         }

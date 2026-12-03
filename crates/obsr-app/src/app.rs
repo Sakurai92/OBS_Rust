@@ -1292,6 +1292,37 @@ impl App {
                         }),
                     ));
                 }
+                egui::Shape::Text(t) => {
+                    // spacing / size labels: drawn with a 3x5 pixel font
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    let c = col(t.override_text_color.unwrap_or_else(|| {
+                        t.galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| c.a() > 0)
+                            .unwrap_or(t.fallback_color)
+                    }));
+                    let cell = (px(r.height()) / 7.0).max(1.0).floor();
+                    let mut x = to(r.min)[0];
+                    let y = to(r.min)[1] + cell;
+                    for ch in t.galley.job.text.chars() {
+                        if let Some(rows) = tiny_glyph(ch) {
+                            for (ry, bits) in rows.iter().enumerate() {
+                                for cx in 0..3 {
+                                    if bits & (4 >> cx) != 0 {
+                                        shapes.push((
+                                            [x + cx as f32 * cell, y + ry as f32 * cell, cell, cell],
+                                            c,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        x += cell * 4.0;
+                    }
+                }
                 _ => {}
             }
         }
@@ -5104,4 +5135,27 @@ impl eframe::App for App {
         }
         self.save_now();
     }
+}
+
+/// 3x5 bitmap glyphs for the HDR preview's labels (digits, "px", ".", "-", "x").
+fn tiny_glyph(c: char) -> Option<[u8; 5]> {
+    Some(match c {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        'p' => [0, 7, 5, 7, 4],
+        'x' | '×' => [0, 5, 2, 5, 0],
+        '.' => [0, 0, 0, 0, 2],
+        ',' => [0, 0, 0, 2, 4],
+        '-' => [0, 0, 7, 0, 0],
+        '%' => [5, 1, 2, 4, 5],
+        _ => return None,
+    })
 }

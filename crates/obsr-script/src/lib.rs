@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataRef, Value as LV};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 pub const LOG_ERROR: i64 = 100;
 pub const LOG_WARNING: i64 = 200;
@@ -56,7 +56,106 @@ pub trait Host {
     fn recording_paused(&self) -> bool;
     fn set_recording_paused(&self, pause: bool);
     fn save_replay(&self);
+    /// The rest of the obspython / obslua API (see EXT_API): `m` is the OBS
+    /// function name without "obs_", args are JSON (sources by name, scene
+    /// items as [scene, id, source], vec2 as [x, y]).
+    fn call(&self, _m: &str, _args: &[Value]) -> Value {
+        Value::Null
+    }
 }
+
+/// Extended API: (OBS function, argument kinds, return kind).
+/// Args: s source/scene, i scene item, n number, b bool, t string,
+/// d obs_data, v vec2 in, o vec2 out. Returns: _ nothing, v value,
+/// s source, S source list, i scene item, I item list.
+pub const EXT_API: &[(&str, &str, &str)] = &[
+    ("obs_sceneitem_get_pos", "io", "_"),
+    ("obs_sceneitem_set_pos", "iv", "_"),
+    ("obs_sceneitem_get_scale", "io", "_"),
+    ("obs_sceneitem_set_scale", "iv", "_"),
+    ("obs_sceneitem_get_bounds", "io", "_"),
+    ("obs_sceneitem_set_bounds", "iv", "_"),
+    ("obs_sceneitem_get_rot", "i", "v"),
+    ("obs_sceneitem_set_rot", "in", "_"),
+    ("obs_sceneitem_get_alignment", "i", "v"),
+    ("obs_sceneitem_set_alignment", "in", "_"),
+    ("obs_sceneitem_get_bounds_type", "i", "v"),
+    ("obs_sceneitem_set_bounds_type", "in", "_"),
+    ("obs_sceneitem_get_bounds_alignment", "i", "v"),
+    ("obs_sceneitem_set_bounds_alignment", "in", "_"),
+    ("obs_sceneitem_locked", "i", "v"),
+    ("obs_sceneitem_set_locked", "ib", "_"),
+    ("obs_sceneitem_set_order", "in", "_"),
+    ("obs_sceneitem_set_order_position", "in", "_"),
+    ("obs_sceneitem_get_order_position", "i", "v"),
+    ("obs_sceneitem_remove", "i", "_"),
+    ("obs_sceneitem_select", "ib", "_"),
+    ("obs_sceneitem_selected", "i", "v"),
+    ("obs_sceneitem_get_scale_filter", "i", "v"),
+    ("obs_sceneitem_set_scale_filter", "in", "_"),
+    ("obs_sceneitem_get_blending_mode", "i", "v"),
+    ("obs_sceneitem_set_blending_mode", "in", "_"),
+    ("obs_sceneitem_is_group", "i", "v"),
+    ("obs_scene_add", "ss", "i"),
+    ("obs_scene_create", "t", "s"),
+    ("obs_scene_get_items", "s", "I"),
+    ("obs_source_create", "ttd", "s"),
+    ("obs_source_remove", "s", "_"),
+    ("obs_source_set_name", "st", "_"),
+    ("obs_source_get_width", "s", "v"),
+    ("obs_source_get_height", "s", "v"),
+    ("obs_source_enabled", "s", "v"),
+    ("obs_source_set_enabled", "sb", "_"),
+    ("obs_source_active", "s", "v"),
+    ("obs_source_showing", "s", "v"),
+    ("obs_source_get_sync_offset", "s", "v"),
+    ("obs_source_set_sync_offset", "sn", "_"),
+    ("obs_source_get_audio_mixers", "s", "v"),
+    ("obs_source_set_audio_mixers", "sn", "_"),
+    ("obs_source_get_monitoring_type", "s", "v"),
+    ("obs_source_set_monitoring_type", "sn", "_"),
+    ("obs_source_get_balance_value", "s", "v"),
+    ("obs_source_set_balance_value", "sn", "_"),
+    ("obs_source_get_filter_by_name", "st", "s"),
+    ("obs_source_filter_count", "s", "v"),
+    ("obs_source_media_play_pause", "sb", "_"),
+    ("obs_source_media_restart", "s", "_"),
+    ("obs_source_media_stop", "s", "_"),
+    ("obs_source_media_next", "s", "_"),
+    ("obs_source_media_previous", "s", "_"),
+    ("obs_source_media_get_duration", "s", "v"),
+    ("obs_source_media_get_time", "s", "v"),
+    ("obs_source_media_set_time", "sn", "_"),
+    ("obs_source_media_get_state", "s", "v"),
+    ("obs_frontend_get_transitions", "", "S"),
+    ("obs_frontend_get_current_transition", "", "s"),
+    ("obs_frontend_set_current_transition", "s", "_"),
+    ("obs_frontend_get_transition_duration", "", "v"),
+    ("obs_frontend_set_transition_duration", "n", "_"),
+    ("obs_frontend_get_scene_collections", "", "v"),
+    ("obs_frontend_get_current_scene_collection", "", "v"),
+    ("obs_frontend_set_current_scene_collection", "t", "_"),
+    ("obs_frontend_get_profiles", "", "v"),
+    ("obs_frontend_get_current_profile", "", "v"),
+    ("obs_frontend_set_current_profile", "t", "_"),
+    ("obs_frontend_take_screenshot", "", "_"),
+    ("obs_frontend_take_source_screenshot", "s", "_"),
+    ("obs_frontend_get_current_record_output_path", "", "v"),
+    ("obs_frontend_get_last_recording", "", "v"),
+    ("obs_frontend_get_last_replay", "", "v"),
+    ("obs_frontend_get_last_screenshot", "", "v"),
+    ("obs_frontend_recording_split_file", "", "v"),
+    ("obs_frontend_recording_add_chapter", "t", "v"),
+    ("obs_frontend_save", "", "_"),
+    ("obs_frontend_reset_video", "", "_"),
+    ("obs_frontend_open_projector", "tntt", "_"),
+    ("obs_get_version_string", "", "v"),
+    ("obs_get_frame_interval_ns", "", "v"),
+    ("obs_get_active_fps", "", "v"),
+    ("obs_get_average_frame_time_ns", "", "v"),
+    ("obs_get_total_frames", "", "v"),
+    ("obs_get_lagged_frames", "", "v"),
+];
 
 // ------------------------------------------------------------------ data
 
@@ -781,6 +880,106 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     f!("obs_frontend_recording_paused", |lua, ()| Ok(
         host(lua).recording_paused()
     ));
+
+    // ---- extended API (EXT_API through Host::call)
+    for &(fname, kinds, ret) in EXT_API {
+        let key = fname.trim_start_matches("obs_");
+        m.set(
+            fname,
+            lua.create_function(move |lua, args: mlua::MultiValue| {
+                let args: Vec<LV> = args.into_iter().collect();
+                let mut ja = Vec::new();
+                let mut out_tbl: Option<Table> = None;
+                for (i, k) in kinds.chars().enumerate() {
+                    let a = args.get(i).cloned().unwrap_or(LV::Nil);
+                    ja.push(match k {
+                        's' => match &a {
+                            LV::UserData(u) => u
+                                .borrow::<Source>()
+                                .map(|s| s.0.clone())
+                                .or_else(|_| u.borrow::<Scene>().map(|s| s.0.clone()))
+                                .map(Value::from)
+                                .unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        },
+                        'i' => match &a {
+                            LV::UserData(u) => u
+                                .borrow::<SceneItem>()
+                                .map(|x| json!([x.scene, x.id, x.source]))
+                                .unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        },
+                        'd' => match &a {
+                            LV::UserData(u) => u
+                                .borrow::<Data>()
+                                .map(|d| Value::Object(d.0.borrow().values.clone()))
+                                .unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        },
+                        'v' => match &a {
+                            LV::Table(t) => json!([
+                                t.get::<f64>("x").unwrap_or(0.0),
+                                t.get::<f64>("y").unwrap_or(0.0)
+                            ]),
+                            _ => Value::Null,
+                        },
+                        'o' => {
+                            if let LV::Table(t) = &a {
+                                out_tbl = Some(t.clone());
+                            }
+                            Value::Null
+                        }
+                        _ => lua_to_json(&a),
+                    });
+                }
+                let r = host(lua).call(key, &ja);
+                if let (Some(t), Some(v)) = (out_tbl, r.as_array()) {
+                    t.set("x", v.first().and_then(|x| x.as_f64()).unwrap_or(0.0))?;
+                    t.set("y", v.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0))?;
+                    return Ok(LV::Nil);
+                }
+                let item = |lua: &Lua, v: &Value| -> mlua::Result<LV> {
+                    match v.as_array() {
+                        Some(a) if a.len() >= 3 => Ok(LV::UserData(lua.create_userdata(SceneItem {
+                            scene: a[0].as_str().unwrap_or("").into(),
+                            id: a[1].as_i64().unwrap_or(0),
+                            source: a[2].as_str().unwrap_or("").into(),
+                        })?)),
+                        _ => Ok(LV::Nil),
+                    }
+                };
+                match ret {
+                    "s" => match r.as_str() {
+                        Some(n) => Ok(LV::UserData(lua.create_userdata(Source(n.into()))?)),
+                        None => Ok(LV::Nil),
+                    },
+                    "S" | "I" => {
+                        let t = lua.create_table()?;
+                        for (i, v) in r.as_array().cloned().unwrap_or_default().iter().enumerate() {
+                            let x = if ret == "S" {
+                                LV::UserData(lua.create_userdata(Source(
+                                    v.as_str().unwrap_or("").into(),
+                                ))?)
+                            } else {
+                                item(lua, v)?
+                            };
+                            t.set(i + 1, x)?;
+                        }
+                        Ok(LV::Table(t))
+                    }
+                    "i" => item(lua, &r),
+                    "v" => json_to_lua(lua, &r),
+                    _ => Ok(LV::Nil),
+                }
+            })?,
+        )?;
+    }
+    f!("vec2", |lua, ()| {
+        let t = lua.create_table()?;
+        t.set("x", 0.0)?;
+        t.set("y", 0.0)?;
+        Ok(t)
+    });
 
     // ---- properties
     f!("obs_properties_create", |_, ()| Ok(Props::default()));

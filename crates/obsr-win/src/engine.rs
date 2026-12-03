@@ -146,6 +146,8 @@ pub struct Shared {
     vcam: Mutex<Option<u64>>,
     /// Last finished recording / saved replay.
     pub last_output_path: Mutex<Option<PathBuf>>,
+    /// last screenshot file (obs_frontend_get_last_screenshot)
+    pub last_screenshot: Mutex<Option<PathBuf>>,
     /// Set by remote control (obs-websocket) so the UI saves the collection.
     pub dirty: AtomicBool,
     stop: AtomicBool,
@@ -190,6 +192,7 @@ impl Engine {
             messages: Mutex::new(Vec::new()),
             monitoring_device: Mutex::new("default".into()),
             last_output_path: Mutex::new(None),
+            last_screenshot: Mutex::new(None),
             vcam: Mutex::new(None),
             forced_mute: Mutex::new(Default::default()),
             dirty: AtomicBool::new(false),
@@ -655,6 +658,7 @@ impl Engine {
     pub fn screenshot(&self, t: ViewTarget) {
         let dir = rec_dir(&self.shared.profile.lock());
         let path = dir.join(format!("Screenshot {}.png", local_timestamp()));
+        *self.shared.last_screenshot.lock() = Some(path.clone());
         self.shared.screenshots.lock().push((t, path));
     }
 
@@ -864,7 +868,7 @@ impl Drop for Engine {
     }
 }
 
-fn rec_dir(p: &Profile) -> PathBuf {
+pub fn rec_dir(p: &Profile) -> PathBuf {
     if p.rec_path.is_empty() {
         std::env::var_os("USERPROFILE")
             .map(|p| PathBuf::from(p).join("Videos"))
@@ -2216,6 +2220,8 @@ fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
 
 /// Settings → Audio → low latency buffering mode (LowLatencyAudioBuffering; takes effect at start).
 pub static LOW_LATENCY_AUDIO: AtomicBool = AtomicBool::new(false);
+/// Current total audio buffering (ms), shown in the stats dock.
+pub static AUDIO_BUFFER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn audio_thread(shared: &Arc<Shared>) {
     crate::wasapi::com_init();
@@ -2223,11 +2229,13 @@ fn audio_thread(shared: &Arc<Shared>) {
     let mut mixer = AudioMixer::new(p.sample_rate, p.channels);
     // ~3 ticks of buffering so device packets arrive before we mix them
     // (about half of that in low latency mode, which may crackle with some devices)
-    let latency_ns: u64 = if LOW_LATENCY_AUDIO.load(Ordering::Relaxed) {
+    let low_latency = LOW_LATENCY_AUDIO.load(Ordering::Relaxed);
+    let mut latency_ns: u64 = if LOW_LATENCY_AUDIO.load(Ordering::Relaxed) {
         32_000_000
     } else {
         64_000_000
     };
+    AUDIO_BUFFER_MS.store(latency_ns / 1_000_000, Ordering::Relaxed);
     mixer.set_start_time(now_ns().saturating_sub(latency_ns));
     *shared.mixer.lock() = Some(mixer);
     let tick = shared.mixer.lock().as_ref().unwrap().tick_duration_ns();
@@ -2452,6 +2460,24 @@ fn audio_thread(shared: &Arc<Shared>) {
                 .map(|o| o.out.clone())
                 .collect();
             let channels = m.channels;
+            // libobs adaptive audio buffering: late source data raises the
+            // buffering in whole ticks, up to MAX_BUFFERING_TICKS (45, ~960 ms);
+            // fixed in low latency mode
+            let late = m.take_late_ns();
+            if late > 0 && !low_latency {
+                let max = tick * 45;
+                let add = late.div_ceil(tick) * tick;
+                let new = (latency_ns + add).min(max);
+                if new > latency_ns {
+                    log::info!(
+                        "adding {} milliseconds of audio buffering, total audio buffering is now {} milliseconds",
+                        (new - latency_ns) / 1_000_000,
+                        new / 1_000_000
+                    );
+                    latency_ns = new;
+                    crate::engine::AUDIO_BUFFER_MS.store(new / 1_000_000, Ordering::Relaxed);
+                }
+            }
             let mix = m.tick();
             for o in &outs {
                 o.write_tracks(&mix.tracks);

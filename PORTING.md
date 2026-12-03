@@ -131,3 +131,7 @@
 - HEVC HDR: mastering display (SEI 137) + content light level (SEI 144) on keyframes
 - Linear (sRGB-aware) blending per item, `blend_method` = default / srgb_off
 - Still open: DXGI duplication HDR, adaptive audio buffering, script API breadth, HDR preview spacing labels
+- DXGI duplication: DuplicateOutput1 with FP16 first (HDR monitors give scRGB frames; cursor overlay only on SDR frames)
+- Adaptive audio buffering like libobs (late data adds buffering in ticks, max 45 ticks; fixed in low latency mode)
+- HDR preview: spacing/size labels drawn with a pixel font
+- Script API: ~90 more obspython/obslua functions (scene item transform/order/lock/blend, source create/remove/rename/size/active/sync/mixers/monitoring/balance/media, transitions, profiles, scene collections, screenshots, projectors, split file, frame stats, vec2)

@@ -35,6 +35,8 @@ enum Cmd {
     Output(Output, bool),
     Pause(bool),
     SaveReplay,
+    /// frontend functions of the extended API that need the App
+    Ext(String, Vec<Value>),
 }
 
 struct AppHost {
@@ -42,6 +44,8 @@ struct AppHost {
     status: RefCell<Status>,
     cmds: RefCell<Vec<Cmd>>,
     log: RefCell<Vec<String>>,
+    paths: RefCell<Option<crate::paths::Paths>>,
+    selected: RefCell<Vec<(String, i64)>>,
 }
 
 impl AppHost {
@@ -191,6 +195,393 @@ impl Host for AppHost {
     fn save_replay(&self) {
         self.cmds.borrow_mut().push(Cmd::SaveReplay);
     }
+
+    fn call(&self, m: &str, a: &[Value]) -> Value {
+        use obsr_core::math::Vec2;
+        use obsr_core::scene::{BlendType, BoundsType, ScaleFilter};
+        let st = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let num = |i: usize| a.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let bl = |i: usize| a.get(i).and_then(|v| v.as_bool()).unwrap_or(false);
+        let v2 = |i: usize| {
+            let x = a.get(i).and_then(|v| v.as_array());
+            Vec2 {
+                x: x.and_then(|x| x.first()).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                y: x.and_then(|x| x.get(1)).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            }
+        };
+        let dirty = || self.shared.dirty.store(true, Ordering::Relaxed);
+        // scene item functions: a[0] = [scene, id, source]
+        if let Some(f) = m.strip_prefix("sceneitem_") {
+            let it = a.first().and_then(|v| v.as_array());
+            let scene = it.and_then(|x| x.first()).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = it.and_then(|x| x.get(1)).and_then(|v| v.as_i64()).unwrap_or(-1);
+            if f == "select" {
+                let mut sel = self.selected.borrow_mut();
+                sel.retain(|x| x != &(scene.clone(), id));
+                if bl(1) {
+                    sel.push((scene, id));
+                }
+                return Value::Null;
+            }
+            if f == "selected" {
+                return self.selected.borrow().contains(&(scene, id)).into();
+            }
+            let mut c = self.coll();
+            let Some(sc) = c.scene_mut(&scene) else {
+                return Value::Null;
+            };
+            if f == "remove" {
+                sc.remove(id);
+                dirty();
+                return Value::Null;
+            }
+            let Some(pos) = sc.items.iter().position(|i| i.id == id) else {
+                return Value::Null;
+            };
+            let n = sc.items.len();
+            match f {
+                "set_order" => {
+                    // OBS_ORDER_MOVE_UP / DOWN / TOP / BOTTOM (items[0] = bottom)
+                    let d = match num(1) as i64 {
+                        0 => 1,
+                        1 => -1,
+                        2 => n as i32,
+                        _ => -(n as i32),
+                    };
+                    sc.reorder(id, d);
+                    dirty();
+                    return Value::Null;
+                }
+                "set_order_position" => {
+                    let item = sc.items.remove(pos);
+                    let p = (num(1) as usize).min(sc.items.len());
+                    sc.items.insert(p, item);
+                    dirty();
+                    return Value::Null;
+                }
+                "get_order_position" => return (pos as i64).into(),
+                _ => {}
+            }
+            let i = &mut sc.items[pos];
+            let r: Value = match f {
+                "get_pos" => json!([i.pos.x, i.pos.y]),
+                "get_scale" => json!([i.scale.x, i.scale.y]),
+                "get_bounds" => json!([i.bounds.x, i.bounds.y]),
+                "get_rot" => (i.rot as f64).into(),
+                "get_alignment" => (i.align.0 as i64).into(),
+                "get_bounds_alignment" => (i.bounds_align.0 as i64).into(),
+                "get_bounds_type" => (i.bounds_type as i64).into(),
+                "locked" => i.locked.into(),
+                "is_group" => i.extra.get("is_group").cloned().unwrap_or(false.into()),
+                "get_scale_filter" => (match i.scale_filter {
+                    ScaleFilter::Disable => 0,
+                    ScaleFilter::Point => 1,
+                    ScaleFilter::Bicubic => 2,
+                    ScaleFilter::Bilinear => 3,
+                    ScaleFilter::Lanczos => 4,
+                    ScaleFilter::Area => 5,
+                } as i64)
+                    .into(),
+                "get_blending_mode" => (i.blend as i64).into(),
+                _ => {
+                    match f {
+                        "set_pos" => i.pos = v2(1),
+                        "set_scale" => i.scale = v2(1),
+                        "set_bounds" => i.bounds = v2(1),
+                        "set_rot" => i.rot = num(1) as f32,
+                        "set_alignment" => i.align = obsr_core::scene::Align(num(1) as u32),
+                        "set_bounds_alignment" => {
+                            i.bounds_align = obsr_core::scene::Align(num(1) as u32)
+                        }
+                        "set_bounds_type" => i.bounds_type = BoundsType::from_i64(num(1) as i64),
+                        "set_locked" => i.locked = bl(1),
+                        "set_scale_filter" => {
+                            i.scale_filter = match num(1) as i64 {
+                                1 => ScaleFilter::Point,
+                                2 => ScaleFilter::Bicubic,
+                                3 => ScaleFilter::Bilinear,
+                                4 => ScaleFilter::Lanczos,
+                                5 => ScaleFilter::Area,
+                                _ => ScaleFilter::Disable,
+                            }
+                        }
+                        "set_blending_mode" => {
+                            i.blend = match num(1) as i64 {
+                                1 => BlendType::Additive,
+                                2 => BlendType::Subtract,
+                                3 => BlendType::Screen,
+                                4 => BlendType::Multiply,
+                                5 => BlendType::Lighten,
+                                6 => BlendType::Darken,
+                                _ => BlendType::Normal,
+                            }
+                        }
+                        _ => return Value::Null,
+                    }
+                    let (w, h) = (i.last_width, i.last_height);
+                    i.update_transform(w, h);
+                    dirty();
+                    Value::Null
+                }
+            };
+            return r;
+        }
+        match m {
+            "scene_add" => {
+                let (scene, src) = (st(0), st(1));
+                let mut c = self.coll();
+                let Some(sc) = c.scene_mut(&scene) else {
+                    return Value::Null;
+                };
+                let id = sc.add(src.clone()).id;
+                dirty();
+                json!([scene, id, src])
+            }
+            "scene_create" => {
+                let n = st(0);
+                self.coll().add_scene(&n);
+                dirty();
+                n.into()
+            }
+            "scene_get_items" => {
+                let s = st(0);
+                self.scene_items(&s)
+                    .into_iter()
+                    .map(|(id, src, _)| json!([s, id, src]))
+                    .collect::<Vec<_>>()
+                    .into()
+            }
+            "source_create" => {
+                let (id, name) = (st(0), st(1));
+                let mut c = self.coll();
+                let mut name2 = name.clone();
+                let mut k = 2;
+                while c.source(&name2).is_some() || c.scene(&name2).is_some() {
+                    name2 = format!("{name} {k}");
+                    k += 1;
+                }
+                let mut s = obsr_core::Source::new(&id, &name2);
+                if let Some(o) = a.get(2).and_then(|v| v.as_object()) {
+                    s.settings = o.clone();
+                }
+                c.sources.push(s);
+                dirty();
+                name2.into()
+            }
+            "source_remove" => {
+                let n = st(0);
+                let mut c = self.coll();
+                if c.scene(&n).is_some() {
+                    c.remove_scene(&n);
+                } else {
+                    c.sources.retain(|s| s.name != n);
+                    for sc in &mut c.scenes {
+                        sc.items.retain(|i| i.source != n);
+                    }
+                }
+                dirty();
+                Value::Null
+            }
+            "source_set_name" => {
+                self.coll().rename_source(&st(0), &st(1));
+                dirty();
+                Value::Null
+            }
+            "source_get_width" | "source_get_height" => {
+                let n = st(0);
+                let c = self.coll();
+                let wh = c
+                    .scenes
+                    .iter()
+                    .flat_map(|s| s.items.iter())
+                    .find(|i| i.source == n && i.last_width > 0)
+                    .map(|i| (i.last_width, i.last_height))
+                    .or_else(|| {
+                        c.scene(&n).map(|_| {
+                            let p = self.shared.profile.lock();
+                            (p.base_width, p.base_height)
+                        })
+                    })
+                    .unwrap_or((0, 0));
+                (if m.ends_with("width") { wh.0 } else { wh.1 } as i64).into()
+            }
+            "source_active" | "source_showing" => {
+                let n = st(0);
+                let c = self.coll();
+                let mut scenes = vec![c.current_program_scene.clone()];
+                if m == "source_showing" {
+                    scenes.push(c.current_scene.clone());
+                }
+                let mut seen = Vec::new();
+                while let Some(sn) = scenes.pop() {
+                    if sn == n {
+                        return true.into();
+                    }
+                    if seen.contains(&sn) {
+                        continue;
+                    }
+                    if let Some(sc) = c.scene(&sn) {
+                        for i in sc.items.iter().filter(|i| i.visible) {
+                            scenes.push(i.source.clone());
+                        }
+                    }
+                    seen.push(sn);
+                }
+                false.into()
+            }
+            "source_get_filter_by_name" => {
+                let (n, f) = (st(0), st(1));
+                let mut c = self.coll();
+                source_any_mut(&mut c, &n)
+                    .and_then(|s| s.filters.iter().find(|x| x.name == f))
+                    .map(|x| Value::from(x.name.clone()))
+                    .unwrap_or(Value::Null)
+            }
+            "source_filter_count" => {
+                let mut c = self.coll();
+                source_any_mut(&mut c, &st(0))
+                    .map(|s| s.filters.len() as i64)
+                    .unwrap_or(0)
+                    .into()
+            }
+            "source_enabled" | "source_get_sync_offset" | "source_get_audio_mixers"
+            | "source_get_monitoring_type" | "source_get_balance_value" => {
+                let mut c = self.coll();
+                let Some(s) = source_any_mut(&mut c, &st(0)) else {
+                    return Value::Null;
+                };
+                match m {
+                    "source_enabled" => s.enabled.into(),
+                    "source_get_sync_offset" => s.sync.into(),
+                    "source_get_audio_mixers" => (s.mixers as i64).into(),
+                    "source_get_monitoring_type" => s.monitoring_type.into(),
+                    _ => (s.balance as f64).into(),
+                }
+            }
+            "source_set_enabled" | "source_set_sync_offset" | "source_set_audio_mixers"
+            | "source_set_monitoring_type" | "source_set_balance_value" => {
+                let mut c = self.coll();
+                if let Some(s) = source_any_mut(&mut c, &st(0)) {
+                    match m {
+                        "source_set_enabled" => s.enabled = bl(1),
+                        "source_set_sync_offset" => s.sync = num(1) as i64,
+                        "source_set_audio_mixers" => s.mixers = num(1) as u32,
+                        "source_set_monitoring_type" => s.monitoring_type = num(1) as i64,
+                        _ => s.balance = num(1) as f32,
+                    }
+                }
+                dirty();
+                Value::Null
+            }
+            "source_media_get_duration" | "source_media_get_time" | "source_media_get_state" => {
+                let Some(p) = obsr_win::media::player(&st(0)) else {
+                    return if m.ends_with("state") { 0.into() } else { 0.into() };
+                };
+                match m {
+                    "source_media_get_duration" => {
+                        ((p.duration_s().unwrap_or(0.0) * 1000.0) as i64).into()
+                    }
+                    "source_media_get_time" => ((p.position_s() * 1000.0) as i64).into(),
+                    _ => {
+                        use obsr_win::media::MediaState as S;
+                        // enum obs_media_state
+                        (match p.state() {
+                            S::Playing => 1,
+                            S::Opening => 2,
+                            S::Stopped => 4,
+                            S::Ended => 5,
+                            S::Error => 6,
+                            S::Paused => 7,
+                        } as i64)
+                            .into()
+                    }
+                }
+            }
+            "frontend_get_transitions" => self
+                .coll()
+                .transitions
+                .iter()
+                .map(|t| Value::from(t.name.clone()))
+                .collect::<Vec<_>>()
+                .into(),
+            "frontend_get_current_transition" => self.coll().current_transition.clone().into(),
+            "frontend_set_current_transition" => {
+                self.coll().current_transition = st(0);
+                dirty();
+                Value::Null
+            }
+            "frontend_get_transition_duration" => {
+                (self.coll().transition_duration_ms as i64).into()
+            }
+            "frontend_set_transition_duration" => {
+                self.coll().transition_duration_ms = num(0).max(0.0) as u32;
+                dirty();
+                Value::Null
+            }
+            "frontend_get_scene_collections" => self
+                .paths
+                .borrow()
+                .as_ref()
+                .map(|p| p.list_collections().into_iter().map(|x| x.0).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into(),
+            "frontend_get_current_scene_collection" => self.coll().name.clone().into(),
+            "frontend_get_profiles" => self
+                .paths
+                .borrow()
+                .as_ref()
+                .map(|p| p.list_profiles().into_iter().map(|x| x.0).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into(),
+            "frontend_get_current_profile" => self
+                .paths
+                .borrow()
+                .as_ref()
+                .map(|p| p.profile_name())
+                .unwrap_or_default()
+                .into(),
+            "frontend_get_current_record_output_path" => {
+                let p = self.shared.profile.lock();
+                obsr_win::engine::rec_dir(&p).display().to_string().into()
+            }
+            "frontend_get_last_recording" | "frontend_get_last_replay" => self
+                .shared
+                .last_output_path
+                .lock()
+                .as_ref()
+                .map(|p| Value::from(p.display().to_string()))
+                .unwrap_or(Value::Null),
+            "frontend_get_last_screenshot" => self
+                .shared
+                .last_screenshot
+                .lock()
+                .as_ref()
+                .map(|p| Value::from(p.display().to_string()))
+                .unwrap_or(Value::Null),
+            "get_version_string" => "33.0.0".into(),
+            "get_frame_interval_ns" => {
+                let p = self.shared.profile.lock();
+                (1_000_000_000u64 * p.fps_den.max(1) as u64 / p.fps_num.max(1) as u64).into()
+            }
+            "get_active_fps" => self.shared.stats.lock().fps.into(),
+            "get_average_frame_time_ns" => {
+                ((self.shared.stats.lock().render_ms * 1e6) as u64).into()
+            }
+            "get_total_frames" => self.shared.stats.lock().total_frames.into(),
+            "get_lagged_frames" => self.shared.stats.lock().skipped_frames.into(),
+            "source_media_play_pause" | "source_media_restart" | "source_media_stop"
+            | "source_media_next" | "source_media_previous" | "source_media_set_time"
+            | "frontend_set_current_scene_collection" | "frontend_set_current_profile"
+            | "frontend_take_screenshot" | "frontend_take_source_screenshot"
+            | "frontend_recording_split_file" | "frontend_recording_add_chapter"
+            | "frontend_save" | "frontend_reset_video" | "frontend_open_projector" => {
+                self.cmds.borrow_mut().push(Cmd::Ext(m.to_string(), a.to_vec()));
+                matches!(m, "frontend_recording_split_file").then_some(true).map(Value::from)
+                    .unwrap_or(Value::Null)
+            }
+            _ => Value::Null,
+        }
+    }
 }
 
 pub(super) struct Scripts {
@@ -271,6 +662,8 @@ impl App {
                     status: RefCell::default(),
                     cmds: RefCell::default(),
                     log: RefCell::default(),
+                    paths: RefCell::default(),
+                    selected: RefCell::default(),
                 })
             })
             .clone()
@@ -337,6 +730,7 @@ impl App {
             studio: self.studio(),
         };
         *host.status.borrow_mut() = st;
+        *host.paths.borrow_mut() = Some(self.paths.clone());
         let (scene, preview) = {
             let c = self.engine.shared.collection.lock();
             (c.current_program_scene.clone(), c.current_scene.clone())
@@ -470,7 +864,75 @@ impl App {
                         self.msg(e);
                     }
                 }
+                Cmd::Ext(m, a) => self.script_ext(&m, &a),
             }
+        }
+    }
+
+    /// Frontend functions of the script API that need the App.
+    fn script_ext(&mut self, m: &str, a: &[Value]) {
+        let st = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let num = |i: usize| a.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        match m {
+            "source_media_play_pause" => self
+                .engine
+                .media_control(&st(0), if a.get(1).and_then(|v| v.as_bool()).unwrap_or(false) { "pause" } else { "play" }),
+            "source_media_restart" => self.engine.media_control(&st(0), "restart"),
+            "source_media_stop" => self.engine.media_control(&st(0), "stop"),
+            "source_media_next" => self.engine.media_control(&st(0), "next"),
+            "source_media_previous" => self.engine.media_control(&st(0), "previous"),
+            "source_media_set_time" => self
+                .engine
+                .media_control(&st(0), &format!("seek:{}", num(1) / 1000.0)),
+            "frontend_set_current_scene_collection" => {
+                let name = st(0);
+                if let Some((n, stem)) = self
+                    .paths
+                    .list_collections()
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                {
+                    self.switch_collection(&stem, &n);
+                }
+            }
+            "frontend_set_current_profile" => {
+                let name = st(0);
+                if let Some((_, dir)) = self.paths.list_profiles().into_iter().find(|(n, _)| *n == name) {
+                    self.switch_profile(&dir);
+                }
+            }
+            "frontend_take_screenshot" => self.engine.screenshot(obsr_win::ViewTarget::Program),
+            "frontend_take_source_screenshot" => {
+                let n = st(0);
+                let is_scene = self.engine.shared.collection.lock().scene(&n).is_some();
+                self.engine.screenshot(if is_scene {
+                    obsr_win::ViewTarget::Scene(n)
+                } else {
+                    obsr_win::ViewTarget::Source(n)
+                })
+            }
+            "frontend_recording_split_file" => {
+                if let Err(e) = self.engine.split_recording() {
+                    self.msg(e);
+                }
+            }
+            "frontend_save" => self.save_now(),
+            "frontend_open_projector" => {
+                let (kind, name) = (st(0), st(3));
+                let t = match kind.to_lowercase().as_str() {
+                    "preview" | "studioprogram" => obsr_win::ViewTarget::Preview,
+                    "scene" | "source" if !name.is_empty() => {
+                        if self.engine.shared.collection.lock().scene(&name).is_some() {
+                            obsr_win::ViewTarget::Scene(name)
+                        } else {
+                            obsr_win::ViewTarget::Source(name)
+                        }
+                    }
+                    _ => obsr_win::ViewTarget::Program,
+                };
+                self.open_projector(t);
+            }
+            _ => {}
         }
     }
 

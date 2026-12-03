@@ -341,6 +341,14 @@ impl Player {
                 f.serial += 1;
             }
             "restart" => self.start_at(0.0),
+            a if a.starts_with("seek:") => {
+                let t = a[5..].parse::<f64>().unwrap_or(0.0).max(0.0);
+                if self.state() == MediaState::Playing {
+                    self.start_at(t);
+                } else {
+                    *self.position.lock() = t;
+                }
+            }
             _ => {}
         }
     }

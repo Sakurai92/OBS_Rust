@@ -237,6 +237,8 @@ pub struct SourceAudio {
     pub filters: crate::audio_filters::FilterChain,
     /// OBS monitoring_type: 0 = off, 1 = monitor only, 2 = monitor and output.
     pub monitoring: u8,
+    /// lateness of dropped input since the last take_late_ns (adaptive buffering)
+    pub late_ns: u64,
 }
 
 /// Max samples kept per channel before dropping old audio (1 s @ 48k), mirrors MAX_BUF_SIZE intent.
@@ -262,6 +264,7 @@ impl SourceAudio {
             levels: Levels::default(),
             filters: Default::default(),
             monitoring: 0,
+            late_ns: 0,
         }
     }
 
@@ -329,8 +332,12 @@ impl SourceAudio {
         if in_ts >= end {
             return;
         }
-        // drop samples older than the tick
+        // drop samples older than the tick (they arrived too late: libobs then
+        // raises the audio buffering, see AudioMixer::take_late_ns)
         if in_ts < start {
+            if self.input[0].len() > 0 {
+                self.late_ns = self.late_ns.max(start - in_ts);
+            }
             let drop = ns_to_frames(sample_rate, start - in_ts).min(self.input[0].len());
             for ch in &mut self.input {
                 ch.drain(..drop);
@@ -467,6 +474,16 @@ impl AudioMixer {
 
     pub fn source_mut(&mut self, name: &str) -> Option<&mut SourceAudio> {
         self.sources.iter_mut().find(|s| s.name == name)
+    }
+
+    /// Largest lateness (ns) of source data seen since the last call: the
+    /// engine adds that much audio buffering, like libobs' adaptive buffering.
+    pub fn take_late_ns(&mut self) -> u64 {
+        self.sources
+            .iter_mut()
+            .map(|s| std::mem::take(&mut s.late_ns))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn set_start_time(&mut self, ts: u64) {
