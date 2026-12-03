@@ -249,6 +249,45 @@ pub const SPECS: &[Spec] = &[
         props: &[P::Text("resolution", "解像度 (例: 1280x720)")],
     },
     Spec {
+        id: "gpu_delay",
+        label: "レンダリング遅延",
+        audio: false,
+        props: &[P::Int("delay_ms", "遅延 (ミリ秒)", 0, 500, 0)],
+    },
+    Spec {
+        id: "hdr_tonemap_filter",
+        label: "HDR トーンマッピング (上書き)",
+        audio: false,
+        props: &[
+            P::Choice(
+                "transform",
+                "モード",
+                &[
+                    ("0", "SDR: Maxrgb"),
+                    ("1", "HDR: Maxrgb"),
+                    ("2", "SDR: Reinhard"),
+                ],
+                "0",
+            ),
+            P::Num(
+                "sdr_white_level_nits",
+                "SDR 白レベル (nits)",
+                80.0,
+                480.0,
+                300.0,
+                1.0,
+            ),
+            P::Num(
+                "hdr_input_maximum_nits",
+                "HDR 最大入力 (nits)",
+                5.0,
+                10000.0,
+                4000.0,
+                1.0,
+            ),
+        ],
+    },
+    Spec {
         id: "crop_filter",
         label: "クロップ/パッド",
         audio: false,

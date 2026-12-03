@@ -91,6 +91,8 @@ pub struct VideoEffect {
     pub clut: Option<(String, f32)>,
     /// scale_filter: output size of the source
     pub scale_to: Option<(u32, u32)>,
+    /// gpu_delay (Render Delay) in milliseconds
+    pub delay_ms: u32,
 }
 
 impl Default for VideoEffect {
@@ -112,6 +114,7 @@ impl Default for VideoEffect {
             mask: None,
             clut: None,
             scale_to: None,
+            delay_ms: 0,
         }
     }
 }
@@ -124,6 +127,7 @@ impl VideoEffect {
         let mut e = self.clone();
         e.extra_crop = Crop::default();
         e.scale_to = None;
+        e.delay_ms = 0;
         !e.is_identity()
     }
 }
@@ -147,6 +151,10 @@ pub fn is_supported_video_filter(id: &str) -> bool {
             | "mask_filter_v2"
             | "clut_filter"
             | "scale_filter"
+            | "gpu_delay"
+            // HDR tone mapping only acts on HDR sources; every source in this
+            // pipeline is 8-bit SDR, so it is an exact pass-through here
+            | "hdr_tonemap_filter"
             | "crop_filter"
     )
 }
@@ -329,6 +337,9 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                         }
                     }
                 }
+            }
+            "gpu_delay" => {
+                e.delay_ms = int(s, "delay_ms", 0).clamp(0, 500) as u32;
             }
             "crop_filter" => {
                 let rel = boolean(s, "relative", true);

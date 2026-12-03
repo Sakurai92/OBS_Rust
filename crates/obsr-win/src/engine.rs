@@ -676,6 +676,15 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let mut comp = Compositor::new(&dev, canvas, output)?;
     let mut aux_tex: HashMap<String, Option<TexT>> = HashMap::new();
     let mut mv_index = 0usize;
+    // Render Delay (gpu_delay filter): per source queue of (time, copy) plus spare textures
+    let mut delay_bufs: HashMap<
+        String,
+        (
+            std::collections::VecDeque<(u64, TexT)>,
+            Vec<TexT>,
+            (TexT, u32, u32),
+        ),
+    > = HashMap::new();
     let video = Arc::new(VideoOutput::open(VideoOutputInfo {
         name: "main".into(),
         format: VideoFormat::Nv12,
@@ -1076,7 +1085,57 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         }
 
         // ---- draw
-        let frames: HashMap<
+        // ---- render delay: copy the current frame into the source's queue
+        {
+            let now = now_ns();
+            let mut used = std::collections::HashSet::new();
+            for f in &flat {
+                let ms = f.effect.as_ref().map(|e| e.delay_ms).unwrap_or(0);
+                if ms == 0 || !used.insert(f.source.clone()) {
+                    continue;
+                }
+                let cur = captures
+                    .get(&f.source)
+                    .and_then(|(_, c)| c.as_ref().and_then(|c| c.frame()))
+                    .or_else(|| image_frames.get(&f.source).cloned());
+                let Some((t, w, h)) = cur else { continue };
+                let (_, _, fmt) = crate::d3d::texture_size(&t);
+                let e = delay_bufs
+                    .entry(f.source.clone())
+                    .or_insert_with(|| (Default::default(), Vec::new(), (t.clone(), w, h)));
+                // reuse a spare texture of the same size if there is one
+                let copy = match e
+                    .1
+                    .iter()
+                    .position(|x| crate::d3d::texture_size(x) == (w, h, fmt))
+                {
+                    Some(i) => Some(e.1.swap_remove(i)),
+                    None => dev
+                        .texture(
+                            w,
+                            h,
+                            fmt,
+                            windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE,
+                        )
+                        .ok(),
+                };
+                if let Some(c) = copy {
+                    unsafe { dev.context.CopyResource(&c, &t) };
+                    e.0.push_back((now, c));
+                }
+                let due = now.saturating_sub(ms as u64 * 1_000_000);
+                while e.0.len() > 1 && e.0[1].0 <= due {
+                    let (_, old) = e.0.pop_front().unwrap();
+                    e.1.push(old);
+                }
+                e.1.truncate(4); // MEMORY: few spares only
+                if let Some((_, front)) = e.0.front() {
+                    e.2 = (front.clone(), w, h);
+                }
+            }
+            delay_bufs.retain(|k, _| used.contains(k)); // MEMORY: drop queues of removed filters
+        }
+        let mut frames: HashMap<
             &str,
             (
                 windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
@@ -1087,6 +1146,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .iter()
             .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
             .collect();
+        for (k, (_, _, cur)) in &delay_bufs {
+            frames.insert(k.as_str(), cur.clone());
+        }
         // mask / LUT images used by filters (loaded once per path)
         for e in flat.iter().filter_map(|f| f.effect.as_ref()) {
             let paths = e
