@@ -50,6 +50,7 @@ const ADDABLE: &[(&str, &str)] = &[
     ("image_source", "画像"),
     ("text_gdiplus_v3", "テキスト (GDI+)"),
     ("slideshow_v2", "画像スライドショー"),
+    ("browser_source", "ブラウザ"),
     ("scene", "シーン"),
 ];
 
@@ -1748,6 +1749,14 @@ impl App {
                     "monitor_capture" => {
                         s.settings.insert("capture_cursor".into(), true.into());
                     }
+                    "browser_source" => {
+                        s.settings
+                            .insert("url".into(), "https://obsproject.com/browser-source".into());
+                        s.settings.insert("width".into(), 800.into());
+                        s.settings.insert("height".into(), 600.into());
+                        s.settings
+                            .insert("css".into(), obsr_win::browser::DEFAULT_CSS.into());
+                    }
                     _ => {}
                 }
                 c.sources.push(s);
@@ -2727,6 +2736,63 @@ impl App {
                             s.insert("transition_speed".into(), sp.into());
                         }
                     });
+                }
+                "browser_source" => {
+                    let mut local = s.get("is_local_file").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if ui.checkbox(&mut local, "ローカルファイル").changed() {
+                        s.insert("is_local_file".into(), local.into());
+                    }
+                    if local {
+                        let mut f = s.get("local_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label("ローカルファイル");
+                            if ui.text_edit_singleline(&mut f).changed() {
+                                s.insert("local_file".into(), f.clone().into());
+                            }
+                            if ui.button("参照").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().add_filter("HTML", &["html", "htm"]).pick_file() {
+                                    s.insert("local_file".into(), p.display().to_string().into());
+                                }
+                            }
+                        });
+                    } else {
+                        let mut u = s.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label("URL");
+                            if ui.add(egui::TextEdit::singleline(&mut u).desired_width(360.0)).changed() {
+                                s.insert("url".into(), u.clone().into());
+                            }
+                        });
+                    }
+                    for (k, l, d) in [("width", "幅", 800i64), ("height", "高さ", 600)] {
+                        let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+                        ui.horizontal(|ui| {
+                            ui.label(l);
+                            if ui.add(egui::DragValue::new(&mut v).range(1..=8192)).changed() {
+                                s.insert(k.into(), v.into());
+                            }
+                        });
+                    }
+                    let mut custom = s.get("fps_custom").and_then(|v| v.as_bool()).unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut custom, "カスタムフレームレートを使用").changed() {
+                            s.insert("fps_custom".into(), custom.into());
+                        }
+                        let mut fps = s.get("fps").and_then(|v| v.as_i64()).unwrap_or(30);
+                        if ui.add_enabled(custom, egui::DragValue::new(&mut fps).range(1..=60)).changed() {
+                            s.insert("fps".into(), fps.into());
+                        }
+                    });
+                    let mut css = s.get("css").and_then(|v| v.as_str()).unwrap_or(obsr_win::browser::DEFAULT_CSS).to_string();
+                    ui.label("カスタム CSS");
+                    if ui.add(egui::TextEdit::multiline(&mut css).desired_rows(3).code_editor()).changed() {
+                        s.insert("css".into(), css.into());
+                    }
+                    let mut sd = s.get("shutdown").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if ui.checkbox(&mut sd, "表示されていないときにソースをシャットダウン").changed() {
+                        s.insert("shutdown".into(), sd.into());
+                    }
+                    ui.label("※ Microsoft Edge WebView2 で描画します（CEF の代替）。音声の取り込みには未対応です。");
                 }
                 other => {
                     ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' はまだ移植されていません。設定は保持されます。"));

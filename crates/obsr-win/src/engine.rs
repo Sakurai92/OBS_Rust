@@ -762,6 +762,17 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         Option<(Tex, u32, u32)>,
         u64,
     )> = None;
+    // browser sources (WebView2): name -> (settings, browser, texture, serial)
+    let mut browsers: HashMap<
+        String,
+        (
+            crate::browser::BrowserSettings,
+            crate::browser::BrowserSource,
+            Option<(Tex, u32, u32)>,
+            u64,
+        ),
+    > = HashMap::new();
+    let mut browser_check = 0u32;
     // rendered text by source name: (style, texture)
     let mut texts: HashMap<String, (crate::text::TextStyle, Option<(Tex, u32, u32)>)> =
         HashMap::new();
@@ -844,6 +855,72 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 live.push(src.name.clone());
             }
             texts.retain(|k, _| live.contains(k));
+            // browser sources: (re)start when settings change; "shutdown when
+            // not visible" ones only run while in the program scene
+            browser_check += 1;
+            if browser_check % 15 == 1 {
+                let active: Vec<String> = active_video_sources(&c);
+                let wanted: Vec<(String, crate::browser::BrowserSettings)> = c
+                    .sources
+                    .iter()
+                    .filter(|s| s.id == "browser_source")
+                    .filter(|s| {
+                        !s.settings
+                            .get("shutdown")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            || active.contains(&s.name)
+                    })
+                    .map(|s| {
+                        (
+                            s.name.clone(),
+                            crate::browser::BrowserSettings::from_settings(&s.settings),
+                        )
+                    })
+                    .collect();
+                browsers.retain(|k, v| wanted.iter().any(|(n, st)| n == k && *st == v.0));
+                for (n, st) in wanted {
+                    browsers.entry(n).or_insert_with(|| {
+                        (
+                            st.clone(),
+                            crate::browser::BrowserSource::start(st),
+                            None,
+                            0,
+                        )
+                    });
+                }
+            }
+            for (name, b) in browsers.iter_mut() {
+                let f = b.1.frame.lock();
+                if f.serial != b.3
+                    && f.width > 0
+                    && f.bgra.len() == (f.width * f.height * 4) as usize
+                {
+                    let same = b.2.as_ref().map(|t| (t.1, t.2)) == Some((f.width, f.height));
+                    if same {
+                        let t = &b.2.as_ref().unwrap().0;
+                        unsafe {
+                            dev.context.UpdateSubresource(
+                                t,
+                                0,
+                                None,
+                                f.bgra.as_ptr() as _,
+                                f.width * 4,
+                                0,
+                            )
+                        };
+                    } else {
+                        b.2 = crate::text::upload(&dev, f.width, f.height, &f.bgra)
+                            .ok()
+                            .map(|t| (t, f.width, f.height));
+                    }
+                    b.3 = f.serial;
+                }
+                drop(f);
+                if let Some(t) = &b.2 {
+                    out.insert(name.clone(), t.clone());
+                }
+            }
             drop(c);
             // ffmpeg-decoded inputs: only while shown (OBS "active")
             media_check += 1;
@@ -1430,6 +1507,23 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
 }
 
 // ------------------------------------------------------------------ audio
+
+/// Sources visible in the program scene (recursing into nested scenes).
+fn active_video_sources(c: &SceneCollection) -> Vec<String> {
+    fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(sc) = c.scene(scene) else { return };
+        for it in sc.items.iter().filter(|i| i.visible) {
+            out.push(it.source.clone());
+            walk(c, &it.source, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(c, &c.current_program_scene, 0, &mut out);
+    out
+}
 
 /// Audio sources that should be captured now: global devices always, scene
 /// sources when they are in the program scene (OBS: "active" sources).

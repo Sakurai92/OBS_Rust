@@ -52,6 +52,37 @@ pub fn load(dev: &Device, path: &Path) -> Result<(ID3D11Texture2D, u32, u32)> {
     }
 }
 
+/// Decode an encoded image (PNG/JPEG...) in memory to BGRA (CPU only, so
+/// any thread can call it; the caller uploads on the graphics thread).
+pub fn decode_bytes(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let conv = factory.CreateFormatConverter()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h)?;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut buf)?;
+        Ok((buf, w, h))
+    }
+}
+
 /// One decoded animation frame: texture, size, delay in ms.
 pub type AnimFrame = (ID3D11Texture2D, u32, u32, u32);
 

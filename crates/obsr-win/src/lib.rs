@@ -9,6 +9,8 @@ pub mod ffmpeg_in;
 pub mod ffmpeg_out;
 
 #[cfg(windows)]
+pub mod browser;
+#[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub mod capture_legacy;
