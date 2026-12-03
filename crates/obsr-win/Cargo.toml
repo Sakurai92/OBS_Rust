@@ -11,6 +11,9 @@ parking_lot.workspace = true
 log.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+sha2 = "0.10"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"

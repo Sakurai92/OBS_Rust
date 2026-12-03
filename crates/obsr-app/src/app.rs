@@ -112,6 +112,9 @@ struct App {
     transform_edit: Option<i64>,
     /// Open projector windows (OBSProjector): true = program, false = preview.
     projectors: Vec<(u64, bool)>,
+    ws_cfg: obsr_win::websocket::Config,
+    ws_server: Option<obsr_win::websocket::Server>,
+    ws_dialog: bool,
     next_projector: u64,
     /// Filters window: source name and selected filter index.
     filters_for: Option<(String, usize)>,
@@ -135,7 +138,7 @@ impl App {
         install_japanese_font(&cc.egui_ctx);
         let (paths, collection, profile, note) = Paths::load_or_init();
         let engine = Engine::start(collection, profile);
-        Self {
+        let mut app = Self {
             engine,
             paths,
             preview: None,
@@ -149,6 +152,9 @@ impl App {
             name_prompt: None,
             transform_edit: None,
             projectors: Vec::new(),
+            ws_cfg: obsr_win::websocket::Config::default(),
+            ws_server: None,
+            ws_dialog: false,
             next_projector: 0,
             filters_for: None,
             rename: None,
@@ -163,7 +169,9 @@ impl App {
             dshow: (Vec::new(), Vec::new()),
             fader: FaderType::Cubic,
             last_rec_path: None,
-        }
+        };
+        app.init_websocket();
+        app
     }
 
     fn msg(&mut self, m: impl Into<String>) {
@@ -249,6 +257,104 @@ impl App {
         } else {
             format!("プロファイル「{name}」に切り替えました")
         });
+    }
+
+    fn ws_config_path() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+            .join("obs-rust/plugin_config/obs-websocket/config.json")
+    }
+
+    /// Load obs-websocket config and start the server if enabled.
+    fn init_websocket(&mut self) {
+        let path = Self::ws_config_path();
+        let mut cfg = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .map(|v| obsr_win::websocket::Config::from_json(&v))
+            .unwrap_or(obsr_win::websocket::Config {
+                enabled: false,
+                port: 4455,
+                auth_required: true,
+                password: String::new(),
+            });
+        if cfg.password.is_empty() {
+            // obs-websocket generates a random password on first run
+            cfg.password = obsr_win::random_bytes(12)
+                .iter()
+                .map(|b| (b'a' + b % 26) as char)
+                .collect();
+        }
+        self.ws_cfg = cfg;
+        self.restart_websocket();
+    }
+
+    fn restart_websocket(&mut self) {
+        self.ws_server = None;
+        if self.ws_cfg.enabled {
+            match obsr_win::websocket::Server::start(
+                self.ws_cfg.clone(),
+                std::sync::Arc::new(self.engine.handle()),
+            ) {
+                Ok(s) => self.ws_server = Some(s),
+                Err(e) => self.msg(format!("WebSocket サーバーを開始できません: {e}")),
+            }
+        }
+    }
+
+    fn websocket_window(&mut self, ctx: &egui::Context) {
+        if !self.ws_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut cfg = self.ws_cfg.clone();
+        let mut apply = false;
+        egui::Window::new("WebSocket サーバー設定")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.checkbox(&mut cfg.enabled, "WebSocket サーバーを有効にする");
+                ui.horizontal(|ui| {
+                    ui.label("サーバーポート");
+                    ui.add(egui::DragValue::new(&mut cfg.port).range(1024..=65535));
+                });
+                ui.checkbox(&mut cfg.auth_required, "認証を有効にする");
+                ui.horizontal(|ui| {
+                    ui.label("サーバーパスワード");
+                    ui.add(egui::TextEdit::singleline(&mut cfg.password).password(true));
+                    if ui.button("生成").clicked() {
+                        cfg.password = obsr_win::random_bytes(16)
+                            .iter()
+                            .map(|b| (b'a' + b % 26) as char)
+                            .collect();
+                    }
+                    if ui.button("コピー").clicked() {
+                        ui.ctx().copy_text(cfg.password.clone());
+                    }
+                });
+                ui.label(format!(
+                    "状態: {}",
+                    if self.ws_server.is_some() {
+                        "実行中"
+                    } else {
+                        "停止"
+                    }
+                ));
+                apply = ui.button("適用").clicked();
+            });
+        if apply {
+            let path = Self::ws_config_path();
+            if let Some(d) = path.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&cfg.to_json()).unwrap_or_default(),
+            );
+            self.ws_cfg = cfg;
+            self.restart_websocket();
+        } else {
+            self.ws_cfg = cfg;
+        }
+        self.ws_dialog = open;
     }
 
     /// Windowed projectors (OBSProjector, windowed mode). Double-click toggles fullscreen.
@@ -736,6 +842,12 @@ impl App {
                     } else {
                         self.msg("最後のプロファイルは削除できません");
                     }
+                    ui.close();
+                }
+            });
+            ui.menu_button("ツール(T)", |ui| {
+                if ui.button("WebSocket サーバー設定").clicked() {
+                    self.ws_dialog = true;
                     ui.close();
                 }
             });
@@ -1958,6 +2070,7 @@ impl App {
         self.filters_window(ctx);
         self.name_prompt_window(ctx);
         self.projector_windows(ctx);
+        self.websocket_window(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }

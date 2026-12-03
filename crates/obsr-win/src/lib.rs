@@ -24,6 +24,26 @@ pub mod image;
 pub mod text;
 #[cfg(windows)]
 pub mod wasapi;
+#[cfg(windows)]
+pub mod websocket_backend;
 
 #[cfg(windows)]
 pub use engine::{Engine, EngineStats, OutputKind, PreviewFrame};
+pub mod websocket;
+
+/// Non-cryptographic-grade but unpredictable bytes (RandomState is seeded
+/// from the OS RNG), used for obs-websocket salts and challenges.
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = Vec::with_capacity(n + 8);
+    let mut i = 0u64;
+    while out.len() < n {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        out.extend_from_slice(&h.finish().to_le_bytes());
+        i += 1;
+    }
+    out.truncate(n);
+    out
+}

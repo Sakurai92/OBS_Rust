@@ -89,8 +89,21 @@ pub struct Shared {
 }
 
 pub struct Engine {
-    pub shared: Arc<Shared>,
+    handle: EngineHandle,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// Cloneable control handle (used by the UI and obs-websocket).
+#[derive(Clone)]
+pub struct EngineHandle {
+    pub shared: Arc<Shared>,
+}
+
+impl std::ops::Deref for Engine {
+    type Target = EngineHandle;
+    fn deref(&self) -> &EngineHandle {
+        &self.handle
+    }
 }
 
 impl Engine {
@@ -134,9 +147,18 @@ impl Engine {
                 .spawn(move || hotkey_thread(&s3))
                 .unwrap(),
         ];
-        Self { shared, threads }
+        Self {
+            handle: EngineHandle { shared },
+            threads,
+        }
     }
 
+    pub fn handle(&self) -> EngineHandle {
+        self.handle.clone()
+    }
+}
+
+impl EngineHandle {
     pub fn is_active(&self, kind: OutputKind) -> bool {
         self.shared.outputs.lock().contains_key(&kind)
     }
