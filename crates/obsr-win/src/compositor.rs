@@ -33,7 +33,7 @@ cbuffer Item : register(b0) {
     float4 lumap;    // luma wipe: enabled, time, softness, invert
     float4 maskp;    // mask: enabled, kind (0 alpha / 1 color), clut enabled, clut amount
     float4 maskc;    // mask color (color mask) rgba
-    float4 misc;     // x: force opaque
+    float4 misc;     // x: force opaque, y: deinterlace mode, z: field (0 top / 1 bottom)
 };
 Texture2D tex : register(t0);
 Texture2D lumatex : register(t1);
@@ -49,6 +49,31 @@ float3 clut_lookup(float3 rgb) {
     float2 t0 = float2(fmod(b0, 8.0), floor(b0 / 8.0)) / 8.0 + inner;
     float2 t1 = float2(fmod(b1, 8.0), floor(b1 / 8.0)) / 8.0 + inner;
     return lerp(cluttex.SampleLevel(samp, t0, 0).rgb, cluttex.SampleLevel(samp, t1, 0).rgb, b - b0);
+}
+
+// Port of libobs/data/deinterlace_*.effect (discard / retro / blend /
+// linear; yadif uses the linear spatial interpolation).
+float4 deint(float2 uv) {
+    uint w, h;
+    tex.GetDimensions(w, h);
+    float th = 1.0 / h;
+    float row = floor(uv.y * h);
+    float field = misc.z;
+    int mode = (int)(misc.y + 0.5);
+    bool in_field = fmod(row, 2.0) == field;
+    float2 here = float2(uv.x, (row + 0.5) * th);
+    if (mode == 1 || mode == 2) {
+        float r = in_field ? row : row - 1.0 + 2.0 * field;
+        return tex.Sample(samp, float2(uv.x, (clamp(r, 0.0, h - 1.0) + 0.5) * th));
+    }
+    if (mode == 3 || mode == 4) {
+        float4 a = tex.Sample(samp, here);
+        float4 b = tex.Sample(samp, here + float2(0, in_field ? th : -th));
+        return (a + b) * 0.5;
+    }
+    if (in_field)
+        return tex.Sample(samp, here);
+    return (tex.Sample(samp, here - float2(0, th)) + tex.Sample(samp, here + float2(0, th))) * 0.5;
 }
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -109,7 +134,7 @@ float4 ps_item(VOut i) : SV_Target {
         float2 size = uvrect.zw - uvrect.xy;
         uv = uvrect.xy + frac((uv - uvrect.xy) / size + scroll.xy) * size;
     }
-    float4 c = textured ? tex.Sample(samp, uv) : color;
+    float4 c = textured ? (misc.y > 0.5 ? deint(uv) : tex.Sample(samp, uv)) : color;
     if (textured && misc.x > 0.5)
         c.a = 1.0;
     if (fx1.w > 0.5)
@@ -196,6 +221,8 @@ pub struct DrawItem<'a> {
     pub filter: ScaleFilter,
     pub blend: BlendType,
     pub opacity: f32,
+    /// Deinterlace (mode 1..=8 as in OBS, bottom field first)
+    pub deinterlace: Option<(u8, bool)>,
     /// Filter chain effect (None = no shader work).
     pub effect: Option<&'a obsr_core::video_filters::VideoEffect>,
     /// Seconds since start, for animated filters (scroll).
@@ -461,6 +488,12 @@ impl Compositor {
                 ..Default::default()
             };
             let mut cbd = cbd;
+            if let Some((m, bottom)) = it.deinterlace {
+                // 2x modes alternate the field every frame
+                let second = m % 2 == 0 && m > 2 && (it.time * 60.0) as i64 % 2 == 1;
+                cbd.misc[1] = m as f32;
+                cbd.misc[2] = (bottom ^ second) as i32 as f32;
+            }
             if let Some(e) = it.effect {
                 use obsr_core::video_filters::KeyMode;
                 cbd.m = e.matrix;
@@ -724,6 +757,7 @@ mod tests {
                 width: 32,
                 height: 32,
             },
+            deinterlace: None,
             transform: Affine2::IDENTITY,
             crop: Crop::default(),
             filter: ScaleFilter::Disable,

@@ -1844,6 +1844,26 @@ impl App {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    let order = self
+                        .engine
+                        .shared
+                        .collection
+                        .lock()
+                        .source(&n)
+                        .and_then(|s| s.extra.get("deinterlace_field_order").and_then(|v| v.as_i64()))
+                        .unwrap_or(0);
+                    for (v, l) in [(0, "上のフィールドが先"), (1, "下のフィールドが先")] {
+                        if ui.radio(order == v, l).clicked() {
+                            let n2 = n.clone();
+                            self.with_coll(|c| {
+                                if let Some(s) = c.source_mut(&n2) {
+                                    s.extra.insert("deinterlace_field_order".into(), v.into());
+                                }
+                            });
+                            ui.close();
+                        }
+                    }
                 });
             }
         }

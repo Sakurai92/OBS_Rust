@@ -510,6 +510,8 @@ struct Flat {
     effect: Option<obsr_core::video_filters::VideoEffect>,
     /// luma wipe (time, softness, invert)
     luma: Option<(f32, f32, bool)>,
+    /// deinterlace (mode, bottom field first)
+    deint: Option<(u8, bool)>,
 }
 
 /// Color from OBS' 0xAABBGGRR integer.
@@ -623,6 +625,15 @@ fn flatten(
                     color,
                     effect,
                     luma: None,
+                    deint: src
+                        .extra
+                        .get("deinterlace_mode")
+                        .and_then(|v| v.as_i64())
+                        .filter(|m| (1..=8).contains(m))
+                        .map(|m| {
+                            let order = src.extra.get("deinterlace_field_order").and_then(|v| v.as_i64());
+                            (m as u8, order == Some(1))
+                        }),
                 });
             }
         }
@@ -690,6 +701,7 @@ fn to_items<'a>(
                 blend: f.blend,
                 opacity: f.opacity,
                 effect: f.effect.as_ref(),
+                deinterlace: f.deint,
                 time,
                 luma: match (f.luma, luma_tex) {
                     (Some((t, s, i)), Some(lt)) => Some((lt, t, s, i)),
@@ -1168,6 +1180,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         color: None,
                         effect: None,
                         luma: None,
+                        deint: None,
                     });
                 }
                 if let Some(col) = fr.overlay {
@@ -1183,6 +1196,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         color: Some(([col[0], col[1], col[2], 1.0], canvas.0, canvas.1)),
                         effect: None,
                         luma: None,
+                        deint: None,
                     });
                 }
             }
