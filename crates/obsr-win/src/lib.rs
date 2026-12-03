@@ -36,6 +36,8 @@ pub mod virtualcam;
 pub mod wasapi;
 #[cfg(windows)]
 pub mod websocket_backend;
+#[cfg(windows)]
+pub mod websocket_ext;
 
 #[cfg(windows)]
 pub use engine::{Engine, EngineStats, OutputKind, PreviewFrame};

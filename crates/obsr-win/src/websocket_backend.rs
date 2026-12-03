@@ -67,7 +67,7 @@ impl EngineHandle {
             "outputPaused": kind == OutputKind::Recording && st.recording_paused,
             "outputTimecode": tc,
             "outputDuration": ms,
-            "outputBytes": 0,
+            "outputBytes": self.output_stats(kind).map(|x| x.0).unwrap_or(0),
             "outputSkippedFrames": st.skipped_frames,
             "outputTotalFrames": st.total_frames,
         })
@@ -475,10 +475,7 @@ impl Backend for EngineHandle {
                     json!({"currentProfileName": "", "profiles": []})
                 })
             }
-            _ => Err((
-                status::UNKNOWN_REQUEST_TYPE,
-                format!("Unknown request type: {rt}"),
-            )),
+            _ => self.request_ext(rt, d),
         }
     }
 }

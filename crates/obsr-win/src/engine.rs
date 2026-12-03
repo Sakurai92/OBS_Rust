@@ -91,6 +91,9 @@ pub struct Shared {
     pub hotkey_events: Mutex<Vec<String>>,
     /// Studio mode on: the graphics thread also renders `current_scene`.
     pub studio_mode: AtomicBool,
+    /// profile changed by a remote request (websocket); the frontend saves it
+    pub profile_dirty: AtomicBool,
+    pub last_replay: Mutex<Option<PathBuf>>,
     pub studio_preview: Mutex<PreviewFrame>,
     /// Multiview open: the graphics thread renders scene thumbnails
     /// (round-robin, one scene per preview tick) into `multiview`.
@@ -135,6 +138,8 @@ impl Engine {
             transition: Mutex::new(None),
             hotkey_events: Mutex::new(Vec::new()),
             studio_mode: AtomicBool::new(false),
+            profile_dirty: AtomicBool::new(false),
+            last_replay: Mutex::new(None),
             studio_preview: Mutex::new(PreviewFrame::default()),
             multiview_on: AtomicBool::new(false),
             multiview: Mutex::new(HashMap::new()),
@@ -367,6 +372,7 @@ impl EngineHandle {
         };
         let out = output_path(&p, &dir, &p.replay_prefix, &p.replay_suffix, "mkv");
         let o2 = out.clone();
+        *self.shared.last_replay.lock() = Some(out.clone());
         let secs = p.replay_buffer_seconds.max(1);
         let sh = self.shared.clone();
         std::thread::spawn(move || {
@@ -379,6 +385,13 @@ impl EngineHandle {
     }
 
     /// Scene switch with the current transition (port of TransitionToScene).
+    /// Progress 0..1 of the running transition (None when idle).
+    pub fn transition_progress(&self) -> Option<f64> {
+        self.shared.transition.lock().as_ref().map(|t| {
+            ((now_ns().saturating_sub(t.start)) as f64 / t.duration.max(1) as f64).min(1.0)
+        })
+    }
+
     pub fn transition_to(&self, scene: &str) {
         let mut c = self.shared.collection.lock();
         if c.current_program_scene == scene {

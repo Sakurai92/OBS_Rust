@@ -82,7 +82,7 @@ fn scale_filter_str(f: ScaleFilter) -> &'static str {
         ScaleFilter::Area => "area",
     }
 }
-fn blend_from(s: &str) -> BlendType {
+pub fn blend_from(s: &str) -> BlendType {
     match s {
         "additive" => BlendType::Additive,
         "subtract" => BlendType::Subtract,
@@ -93,7 +93,7 @@ fn blend_from(s: &str) -> BlendType {
         _ => BlendType::Normal,
     }
 }
-fn blend_str(bt: BlendType) -> &'static str {
+pub fn blend_str(bt: BlendType) -> &'static str {
     match bt {
         BlendType::Normal => "normal",
         BlendType::Additive => "additive",

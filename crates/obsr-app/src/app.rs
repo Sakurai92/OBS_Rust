@@ -3424,6 +3424,18 @@ impl eframe::App for App {
         self.handle_hotkeys();
         self.tools_tick();
         self.scripts_tick();
+        if self
+            .engine
+            .shared
+            .profile_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let p = self.engine.shared.profile.lock().clone();
+            let enc = *self.engine.shared.encoder.lock();
+            if let Err(e) = self.paths.save_profile(&p, enc.obs_id()) {
+                self.msg(format!("プロファイルを保存できません: {e}"));
+            }
+        }
         self.reconnect_tick();
         // VST editor state -> filter settings (obs-vst saves the chunk)
         for (path, chunk) in obsr_win::vst::take_chunk_updates() {
