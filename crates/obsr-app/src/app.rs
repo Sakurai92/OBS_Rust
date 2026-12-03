@@ -2396,6 +2396,19 @@ impl App {
                             }
                         }
                     });
+                    let m = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+                    egui::ComboBox::from_label("キャプチャ方法")
+                        .selected_text(["自動", "DXGI 画面複製", "Windows 10 (1903以降)"][m.clamp(0, 2) as usize])
+                        .show_ui(ui, |ui| {
+                            for (i, l) in ["自動", "DXGI 画面複製", "Windows 10 (1903以降)"].iter().enumerate() {
+                                if ui.selectable_label(m == i as i64, *l).clicked() {
+                                    s.insert("method".into(), (i as i64).into());
+                                }
+                            }
+                        });
+                    if m == 1 {
+                        ui.label("※ DXGI 方式ではカーソルは描画されません");
+                    }
                     let mut cursor = s.get("capture_cursor").and_then(|v| v.as_bool()).unwrap_or(true);
                     if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
                         s.insert("capture_cursor".into(), cursor.into());
@@ -2422,6 +2435,24 @@ impl App {
                     let mut cursor = s.get("cursor").and_then(|v| v.as_bool()).unwrap_or(true);
                     if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
                         s.insert("cursor".into(), cursor.into());
+                    }
+                    if src.id == "window_capture" {
+                        let m = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+                        egui::ComboBox::from_label("キャプチャ方法")
+                            .selected_text(["自動", "BitBlt", "Windows 10 (1903以降)"][m.clamp(0, 2) as usize])
+                            .show_ui(ui, |ui| {
+                                for (i, l) in ["自動", "BitBlt", "Windows 10 (1903以降)"].iter().enumerate() {
+                                    if ui.selectable_label(m == i as i64, *l).clicked() {
+                                        s.insert("method".into(), (i as i64).into());
+                                    }
+                                }
+                            });
+                        if m == 1 {
+                            let mut ca = s.get("client_area").and_then(|v| v.as_bool()).unwrap_or(true);
+                            if ui.checkbox(&mut ca, "クライアント領域").changed() {
+                                s.insert("client_area".into(), ca.into());
+                            }
+                        }
                     }
                 }
                 "wasapi_input_capture" | "wasapi_output_capture" => {

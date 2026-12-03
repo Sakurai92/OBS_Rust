@@ -4,6 +4,7 @@
 //! (frontend/utility/BasicOutputHandler.cpp, simplified).
 
 use crate::capture::{self, CaptureTarget, WgcCapture};
+use crate::capture_legacy::{AnyCapture, DxgiCapture, GdiCapture};
 use crate::clock::{now_ns, sleep_until_ns};
 use crate::compositor::{Compositor, DrawItem, DrawSource};
 use crate::d3d::Device;
@@ -696,7 +697,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     }));
     *shared.video.lock() = Some(video.clone());
     let interval = video.info().frame_time_ns();
-    let mut captures: HashMap<String, (String, Option<WgcCapture>)> = HashMap::new();
+    let mut captures: HashMap<String, (String, Option<AnyCapture>)> = HashMap::new();
     // decoded images by path (image_source / slideshow)
     type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     let mut images: HashMap<PathBuf, Option<(Tex, u32, u32)>> = HashMap::new();
@@ -880,7 +881,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .iter()
             .filter_map(|(k, (_, c))| {
                 c.as_ref()
-                    .and_then(|c| c.frame())
+                    .and_then(|c| c.frame(&dev))
                     .map(|(_, w, h)| (k.clone(), (w, h)))
             })
             .collect();
@@ -1073,13 +1074,35 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         .and_then(capture::find_window)
                         .map(|w| CaptureTarget::Window(w.hwnd))
                 };
-                let cap = target.and_then(|t| match WgcCapture::start(&dev, t, cursor) {
-                    Ok(c) => Some(c),
+                // OBS "method": monitor 0 auto / 1 DXGI / 2 WGC; window 0 auto / 1 BitBlt / 2 WGC
+                let method = settings.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+                let wgc = |t| match WgcCapture::start(&dev, t, cursor) {
+                    Ok(c) => Some(AnyCapture::Wgc(c)),
                     Err(e) => {
                         log::warn!("capture {name}: {e}");
                         None
                     }
-                });
+                };
+                let cap = match (target, f.source_id.as_str(), method) {
+                    (Some(CaptureTarget::Monitor(m)), "monitor_capture", 1) => {
+                        match DxgiCapture::start(&dev, m) {
+                            Ok(c) => Some(AnyCapture::Dxgi(c)),
+                            Err(e) => {
+                                log::warn!("DXGI capture {name}: {e}, falling back to WGC");
+                                wgc(CaptureTarget::Monitor(m))
+                            }
+                        }
+                    }
+                    (Some(CaptureTarget::Window(h)), "window_capture", 1) => {
+                        let client = settings
+                            .get("client_area")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        Some(AnyCapture::Gdi(GdiCapture::start(h, cursor, client)))
+                    }
+                    (Some(t), _, _) => wgc(t),
+                    (None, _, _) => None,
+                };
                 captures.insert(name.to_string(), (f.settings_key.clone(), cap));
             }
         }
@@ -1096,7 +1119,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 }
                 let cur = captures
                     .get(&f.source)
-                    .and_then(|(_, c)| c.as_ref().and_then(|c| c.frame()))
+                    .and_then(|(_, c)| c.as_ref().and_then(|c| c.frame(&dev)))
                     .or_else(|| image_frames.get(&f.source).cloned());
                 let Some((t, w, h)) = cur else { continue };
                 let (_, _, fmt) = crate::d3d::texture_size(&t);
@@ -1144,7 +1167,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             ),
         > = captures
             .iter()
-            .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
+            .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame(&dev)).map(|f| (k.as_str(), f)))
             .collect();
         for (k, (_, _, cur)) in &delay_bufs {
             frames.insert(k.as_str(), cur.clone());
