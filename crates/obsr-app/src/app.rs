@@ -106,6 +106,9 @@ struct App {
     props: Option<String>,
     name_prompt: Option<(NameAction, String)>,
     transform_edit: Option<i64>,
+    /// Open projector windows (OBSProjector): true = program, false = preview.
+    projectors: Vec<(u64, bool)>,
+    next_projector: u64,
     /// Filters window: source name and selected filter index.
     filters_for: Option<(String, usize)>,
     rename: Option<(String, String)>,
@@ -141,6 +144,8 @@ impl App {
             props: None,
             name_prompt: None,
             transform_edit: None,
+            projectors: Vec::new(),
+            next_projector: 0,
             filters_for: None,
             rename: None,
             new_scene: None,
@@ -240,6 +245,68 @@ impl App {
         } else {
             format!("プロファイル「{name}」に切り替えました")
         });
+    }
+
+    /// Windowed projectors (OBSProjector, windowed mode). Double-click toggles fullscreen.
+    fn projector_windows(&mut self, ctx: &egui::Context) {
+        let mut closed = Vec::new();
+        let studio = self.studio();
+        for &(id, program) in &self.projectors {
+            let tex = if program || !studio {
+                self.preview.as_ref()
+            } else {
+                self.preview.as_ref()
+            };
+            // in studio mode the program image lives in program_tex
+            let tex = if studio && program {
+                self.program_tex.as_ref().or(tex)
+            } else {
+                tex
+            };
+            let tex_id = tex.map(|t| (t.id(), t.size_vec2()));
+            let title = if program {
+                "番組プロジェクター"
+            } else {
+                "プレビュープロジェクター"
+            };
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of(("projector", id)),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([960.0, 540.0]),
+                |vui, _| {
+                    let ctx = vui.ctx().clone();
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(Color32::BLACK))
+                        .show(vui, |ui| {
+                            if let Some((t, sz)) = tex_id {
+                                let avail = ui.available_size();
+                                let sc = (avail.x / sz.x).min(avail.y / sz.y);
+                                let r = Rect::from_center_size(ui.max_rect().center(), sz * sc);
+                                ui.painter().image(
+                                    t,
+                                    r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            let resp = ui.interact(
+                                ui.max_rect(),
+                                ui.scope_id().with("proj"),
+                                Sense::click(),
+                            );
+                            if resp.double_clicked() {
+                                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                            }
+                        });
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        closed.push(id);
+                    }
+                },
+            );
+        }
+        self.projectors.retain(|(i, _)| !closed.contains(i));
     }
 
     /// Edit Transform dialog (frontend/dialogs/OBSBasicTransform.cpp).
@@ -669,6 +736,17 @@ impl App {
                 }
             });
             ui.menu_button("表示(V)", |ui| {
+                if ui.button("番組のウィンドウプロジェクター").clicked() {
+                    self.projectors.push((self.next_projector, true));
+                    self.next_projector += 1;
+                    ui.close();
+                }
+                if ui.button("プレビューのウィンドウプロジェクター").clicked() {
+                    self.projectors.push((self.next_projector, false));
+                    self.next_projector += 1;
+                    ui.close();
+                }
+                ui.separator();
                 ui.label("音量メーターの種類");
                 ui.radio_value(&mut self.fader, FaderType::Cubic, "3次（既定）");
                 ui.radio_value(&mut self.fader, FaderType::Iec, "IEC 60268-18");
@@ -1834,6 +1912,7 @@ impl App {
         self.props_window(ctx);
         self.filters_window(ctx);
         self.name_prompt_window(ctx);
+        self.projector_windows(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }
