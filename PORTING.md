@@ -9,7 +9,7 @@
 |---|---|---|---|
 | obs-scene.c（変換・バウンディングボックス・切り取り・ヒットテスト） | `obsr-core/scene.rs` | ✅ | `update_item_transform` / `calculate_bounds_data` を移植。グループの再サイズは未対応 |
 | obs-scene.c（入れ子シーン） | `obsr-win/engine.rs` | ✅ | 深さ8まで |
-| obs-scene.c（グループ） | — | 🟡 | 読み込み・描画のみ。グループ化/解除の操作は未対応 |
+| obs-scene.c（グループ） | — | ✅ | 読み込み・描画・グループ化/解除 |
 | media-io/video-io.c | `obsr-core/video_io.rs` | ✅ | **省メモリ**: 生フレームキャッシュを使う時だけ確保 |
 | media-io/audio-io.c, obs-audio.c | `obsr-core/audio.rs` | 🟡 | ミックス・トラック・遅延開始は移植。適応バッファリングは簡略化 |
 | obs-audio-controls.c（フェーダー曲線・dB） | `obsr-core/audio.rs` | ✅ | 3次 / IEC / 対数 |
@@ -37,16 +37,16 @@
 | プラグイン | 状態 | メモ |
 |---|---|---|
 | win-capture: 画面キャプチャ（WGC） | ✅ | OBSの`monitor_id`（デバイスパス）照合は簡略。合わなければプライマリ |
-| win-capture: 画面キャプチャ（DXGI複製） | ⬜ | WGCで代替 |
+| win-capture: 画面キャプチャ（DXGI複製） | ✅ | WGC/DXGI 切替可 |
 | win-capture: ウィンドウキャプチャ（WGC） | ✅ | `title:class:exe` 形式で互換 |
-| win-capture: ウィンドウキャプチャ（BitBlt） | ⬜ | WGCで代替 |
-| win-capture: ゲームキャプチャ（フック） | 🟡 | ウィンドウキャプチャで代替（DLLインジェクションは未移植） |
+| win-capture: ウィンドウキャプチャ（BitBlt） | ✅ | WGC/BitBlt 切替可（カーソル含む） |
+| win-capture: ゲームキャプチャ（フック） | 🟡 | D3D11/DXGI の Present フックのみ（D3D9/OpenGL/Vulkan 未対応、アンチチート対策なし） |
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
 | 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
 | win-dshow: 映像キャプチャデバイス | 🟡 | ffmpeg の dshow 入力経由（映像・音声） |
 | win-asio | ⬜ | |
-| image-source: 画像 / スライドショー / 色ソース | 🟡 | WIC。GIFアニメは1フレーム目のみ、スライドショーの切替効果なし |
+| image-source: 画像 / スライドショー / 色ソース | ✅ | WIC。GIFアニメ・スライドショー切替効果あり |
 | obs-text（GDI+テキスト） | 🟡 | GDIで描画。主要プロパティ（フォント/色/外枠/背景/ファイル読込） |
 | obs-ffmpeg: メディアソース | 🟡 | ffmpeg.exe でデコード（ループ・再起動・音声） |
 | obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe。一時停止・分割対応 |
@@ -82,12 +82,13 @@
 | 変換メニュー / 変換の編集ダイアログ | ✅ |
 | ソースのプロパティ / フィルター画面 | ✅ 対応ソース・フィルタのみ |
 | 設定（配信/出力/映像/ホットキー/WebSocket） | 🟡 主要項目 |
-| 設定（一般/音声/アクセシビリティ/詳細） | ⬜ |
+| 設定（一般/音声/詳細） | 🟡 主要項目（アクセシビリティなし） |
 | スタジオモード / プロジェクター | ✅ |
-| マルチビュー | ⬜ |
+| マルチビュー | ✅ |
 | シーンコレクション・プロファイルの切替/新規/複製/名前変更/削除 | ✅ |
 | 録画一時停止・分割 / リプレイ保存 | ✅ |
-| 自動構成ウィザード / アップデータ / テーマ | ⬜ |
+| 自動構成ウィザード / テーマ | ✅（帯域テストなし・テーマはライト/ダーク） |
+| アップデータ | ⬜ |
 
 ## メモリ削減の方針
 
