@@ -18,6 +18,8 @@ pub mod engine;
 #[cfg(windows)]
 pub mod hotkeys;
 #[cfg(windows)]
+pub mod image;
+#[cfg(windows)]
 pub mod wasapi;
 
 #[cfg(windows)]

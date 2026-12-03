@@ -54,7 +54,7 @@ pub fn source_caps(id: &str) -> (SourceKind, u32) {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Filter {
     pub id: String,
     pub name: String,

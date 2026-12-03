@@ -1,0 +1,422 @@
+//! Filters window (frontend/dialogs/OBSBasicFilters.cpp) with property
+//! pages generated from the same keys/defaults as obs-filters' get_properties.
+
+use super::App;
+use eframe::egui::{self, Color32};
+use obsr_core::source::Filter;
+use obsr_core::SceneCollection;
+use serde_json::{Map, Value};
+
+#[derive(Clone, Copy)]
+enum P {
+    /// key, label, min, max, default, step
+    Num(&'static str, &'static str, f64, f64, f64, f64),
+    Int(&'static str, &'static str, i64, i64, i64),
+    Bool(&'static str, &'static str, bool),
+    /// 0xAABBGGRR
+    Color(&'static str, &'static str, i64),
+    Choice(
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+    ),
+}
+
+pub struct Spec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub audio: bool,
+    props: &'static [P],
+}
+
+const KEY_TYPES: &[(&str, &str)] = &[
+    ("green", "緑"),
+    ("blue", "青"),
+    ("magenta", "マゼンタ"),
+    ("custom", "カスタム"),
+];
+
+pub const SPECS: &[Spec] = &[
+    Spec {
+        id: "gain_filter",
+        label: "ゲイン",
+        audio: true,
+        props: &[P::Num("db", "ゲイン (dB)", -30.0, 30.0, 0.0, 0.1)],
+    },
+    Spec {
+        id: "noise_gate_filter",
+        label: "ノイズゲート",
+        audio: true,
+        props: &[
+            P::Num("close_threshold", "閉じる閾値 (dB)", -96.0, 0.0, -32.0, 1.0),
+            P::Num("open_threshold", "開く閾値 (dB)", -96.0, 0.0, -26.0, 1.0),
+            P::Int("attack_time", "アタックタイム (ms)", 0, 10000, 25),
+            P::Int("hold_time", "ホールドタイム (ms)", 0, 10000, 200),
+            P::Int("release_time", "リリースタイム (ms)", 0, 10000, 150),
+        ],
+    },
+    Spec {
+        id: "compressor_filter",
+        label: "コンプレッサー",
+        audio: true,
+        props: &[
+            P::Num("ratio", "比率 (X:1)", 1.0, 32.0, 10.0, 0.5),
+            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -18.0, 0.1),
+            P::Int("attack_time", "アタックタイム (ms)", 1, 500, 6),
+            P::Int("release_time", "リリースタイム (ms)", 1, 1000, 60),
+            P::Num("output_gain", "出力ゲイン (dB)", -32.0, 32.0, 0.0, 0.1),
+        ],
+    },
+    Spec {
+        id: "limiter_filter",
+        label: "リミッター",
+        audio: true,
+        props: &[
+            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -6.0, 0.1),
+            P::Int("release_time", "リリースタイム (ms)", 1, 1000, 60),
+        ],
+    },
+    Spec {
+        id: "expander_filter",
+        label: "エキスパンダー",
+        audio: true,
+        props: &[
+            P::Num("ratio", "比率 (X:1)", 1.0, 20.0, 2.0, 0.1),
+            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -40.0, 0.1),
+            P::Int("attack_time", "アタックタイム (ms)", 1, 100, 10),
+            P::Int("release_time", "リリースタイム (ms)", 1, 1000, 50),
+            P::Num("output_gain", "出力ゲイン (dB)", -32.0, 32.0, 0.0, 0.1),
+            P::Choice(
+                "detector",
+                "検出",
+                &[("RMS", "RMS"), ("peak", "ピーク")],
+                "RMS",
+            ),
+        ],
+    },
+    Spec {
+        id: "upward_compressor_filter",
+        label: "アップワードコンプレッサー",
+        audio: true,
+        props: &[
+            P::Num("ratio", "比率 (X:1)", 0.0, 1.0, 0.5, 0.01),
+            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -20.0, 0.1),
+            P::Int("attack_time", "アタックタイム (ms)", 1, 100, 10),
+            P::Int("release_time", "リリースタイム (ms)", 1, 1000, 50),
+            P::Num("output_gain", "出力ゲイン (dB)", -32.0, 32.0, 0.0, 0.1),
+            P::Num("knee_width", "ニー幅 (dB)", 0.0, 20.0, 10.0, 1.0),
+        ],
+    },
+    Spec {
+        id: "basic_eq_filter",
+        label: "3バンドイコライザー",
+        audio: true,
+        props: &[
+            P::Num("low", "低音 (dB)", -20.0, 20.0, 0.0, 0.1),
+            P::Num("mid", "中音 (dB)", -20.0, 20.0, 0.0, 0.1),
+            P::Num("high", "高音 (dB)", -20.0, 20.0, 0.0, 0.1),
+        ],
+    },
+    Spec {
+        id: "invert_polarity_filter",
+        label: "極性反転",
+        audio: true,
+        props: &[],
+    },
+    Spec {
+        id: "async_delay_filter",
+        label: "映像/音声の遅延（非同期）",
+        audio: true,
+        props: &[P::Int("delay_ms", "遅延 (ms)", 0, 20000, 0)],
+    },
+    Spec {
+        id: "color_filter_v2",
+        label: "色補正",
+        audio: false,
+        props: &[
+            P::Num("gamma", "ガンマ", -3.0, 3.0, 0.0, 0.01),
+            P::Num("contrast", "コントラスト", -4.0, 4.0, 0.0, 0.01),
+            P::Num("brightness", "明るさ", -1.0, 1.0, 0.0, 0.0001),
+            P::Num("saturation", "彩度", -1.0, 5.0, 0.0, 0.01),
+            P::Num("hue_shift", "色相シフト", -180.0, 180.0, 0.0, 0.01),
+            P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.0001),
+            P::Color("color_multiply", "乗算する色", 0x00FFFFFF),
+            P::Color("color_add", "加算する色", 0x00000000),
+        ],
+    },
+    Spec {
+        id: "chroma_key_filter_v2",
+        label: "クロマキー",
+        audio: false,
+        props: &[
+            P::Choice("key_color_type", "キーの色の種類", KEY_TYPES, "green"),
+            P::Color("key_color", "キーの色", 0x00FF00),
+            P::Int("similarity", "類似性 (1-1000)", 1, 1000, 400),
+            P::Int("smoothness", "滑らかさ (1-1000)", 1, 1000, 80),
+            P::Int("spill", "キーカラー流出低減 (1-1000)", 1, 1000, 100),
+            P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.0001),
+        ],
+    },
+    Spec {
+        id: "color_key_filter_v2",
+        label: "カラーキー",
+        audio: false,
+        props: &[
+            P::Choice(
+                "key_color_type",
+                "キーの色の種類",
+                &[
+                    ("green", "緑"),
+                    ("blue", "青"),
+                    ("red", "赤"),
+                    ("magenta", "マゼンタ"),
+                    ("custom", "カスタム"),
+                ],
+                "green",
+            ),
+            P::Color("key_color", "キーの色", 0x00FF00),
+            P::Int("similarity", "類似性 (1-1000)", 1, 1000, 80),
+            P::Int("smoothness", "滑らかさ (1-1000)", 1, 1000, 50),
+            P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.0001),
+        ],
+    },
+    Spec {
+        id: "luma_key_filter_v2",
+        label: "ルマキー",
+        audio: false,
+        props: &[
+            P::Num("luma_max", "最大輝度", 0.0, 1.0, 1.0, 0.0001),
+            P::Num("luma_max_smooth", "最大輝度の平滑化", 0.0, 1.0, 0.0, 0.0001),
+            P::Num("luma_min", "最小輝度", 0.0, 1.0, 0.0, 0.0001),
+            P::Num("luma_min_smooth", "最小輝度の平滑化", 0.0, 1.0, 0.0, 0.0001),
+        ],
+    },
+    Spec {
+        id: "sharpness_filter_v2",
+        label: "シャープ",
+        audio: false,
+        props: &[P::Num("sharpness", "シャープネス", 0.0, 1.0, 0.08, 0.0001)],
+    },
+    Spec {
+        id: "scroll_filter",
+        label: "スクロール",
+        audio: false,
+        props: &[
+            P::Num("speed_x", "水平速度", -500.0, 500.0, 0.0, 1.0),
+            P::Num("speed_y", "垂直速度", -500.0, 500.0, 0.0, 1.0),
+        ],
+    },
+    Spec {
+        id: "crop_filter",
+        label: "クロップ/パッド",
+        audio: false,
+        props: &[
+            P::Bool("relative", "相対的", true),
+            P::Int("left", "左", 0, 8192, 0),
+            P::Int("top", "上", 0, 8192, 0),
+            P::Int("right", "右", 0, 8192, 0),
+            P::Int("bottom", "下", 0, 8192, 0),
+            P::Int("cx", "幅（相対的でない時）", 0, 8192, 0),
+            P::Int("cy", "高さ（相対的でない時）", 0, 8192, 0),
+        ],
+    },
+];
+
+fn spec(id: &str) -> Option<&'static Spec> {
+    // v1 ids load with the v2 page
+    let id = match id {
+        "color_filter" => "color_filter_v2",
+        "chroma_key_filter" => "chroma_key_filter_v2",
+        "color_key_filter" => "color_key_filter_v2",
+        "luma_key_filter" => "luma_key_filter_v2",
+        "sharpness_filter" => "sharpness_filter_v2",
+        x => x,
+    };
+    SPECS.iter().find(|s| s.id == id)
+}
+
+fn filters_mut<'a>(c: &'a mut SceneCollection, name: &str) -> Option<&'a mut Vec<Filter>> {
+    if c.sources.iter().any(|s| s.name == name) {
+        return c.source_mut(name).map(|s| &mut s.filters);
+    }
+    c.global_audio
+        .iter_mut()
+        .find(|(_, s)| s.name == name)
+        .map(|(_, s)| &mut s.filters)
+}
+
+fn props_ui(ui: &mut egui::Ui, props: &[P], s: &mut Map<String, Value>) {
+    for p in props {
+        ui.horizontal(|ui| match *p {
+            P::Num(k, l, min, max, d, step) => {
+                ui.label(l);
+                let mut v = s.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
+                if ui
+                    .add(egui::Slider::new(&mut v, min..=max).step_by(step))
+                    .changed()
+                {
+                    s.insert(k.into(), v.into());
+                }
+            }
+            P::Int(k, l, min, max, d) => {
+                ui.label(l);
+                let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+                if ui.add(egui::Slider::new(&mut v, min..=max)).changed() {
+                    s.insert(k.into(), v.into());
+                }
+            }
+            P::Bool(k, l, d) => {
+                let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                if ui.checkbox(&mut v, l).changed() {
+                    s.insert(k.into(), v.into());
+                }
+            }
+            P::Color(k, l, d) => {
+                ui.label(l);
+                let v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d) as u32;
+                let mut c = Color32::from_rgb(
+                    (v & 0xff) as u8,
+                    (v >> 8 & 0xff) as u8,
+                    (v >> 16 & 0xff) as u8,
+                );
+                if ui.color_edit_button_srgba(&mut c).changed() {
+                    let [r, g, b, _] = c.to_srgba_unmultiplied();
+                    let packed = (v & 0xFF00_0000) | (b as u32) << 16 | (g as u32) << 8 | r as u32;
+                    s.insert(k.into(), (packed as i64).into());
+                }
+            }
+            P::Choice(k, l, opts, d) => {
+                let cur = s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+                let label = opts
+                    .iter()
+                    .find(|(v, _)| *v == cur)
+                    .map(|(_, l)| *l)
+                    .unwrap_or(&cur);
+                egui::ComboBox::from_label(l)
+                    .selected_text(label.to_string())
+                    .show_ui(ui, |ui| {
+                        for (v, lab) in opts {
+                            if ui.selectable_label(cur == *v, *lab).clicked() {
+                                s.insert(k.to_string(), (*v).into());
+                            }
+                        }
+                    });
+            }
+        });
+    }
+}
+
+impl App {
+    pub(super) fn filters_window(&mut self, ctx: &egui::Context) {
+        let Some((name, mut sel)) = self.filters_for.clone() else {
+            return;
+        };
+        let (mut filters, has_audio, has_video) = {
+            let c = self.engine.shared.collection.lock();
+            let src = c.source(&name).or_else(|| {
+                c.global_audio
+                    .iter()
+                    .find(|(_, s)| s.name == name)
+                    .map(|(_, s)| s)
+            });
+            let Some(src) = src else {
+                drop(c);
+                self.filters_for = None;
+                return;
+            };
+            (src.filters.clone(), src.has_audio(), src.has_video())
+        };
+        let before = filters.clone();
+        let mut open = true;
+        egui::Window::new(format!("'{name}' のフィルタ"))
+            .open(&mut open)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    let ui = &mut cols[0];
+                    let mut action: Option<(usize, i32)> = None;
+                    for (i, f) in filters.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut f.enabled, "");
+                            if ui.selectable_label(sel == i, &f.name).clicked() {
+                                sel = i;
+                            }
+                            if ui.small_button("▲").clicked() {
+                                action = Some((i, -1));
+                            }
+                            if ui.small_button("▼").clicked() {
+                                action = Some((i, 1));
+                            }
+                            if ui.small_button("🗑").clicked() {
+                                action = Some((i, 0));
+                            }
+                        });
+                    }
+                    match action {
+                        Some((i, 0)) => {
+                            filters.remove(i);
+                            sel = sel.min(filters.len().saturating_sub(1));
+                        }
+                        Some((i, d)) => {
+                            let j = (i as i32 + d).clamp(0, filters.len() as i32 - 1) as usize;
+                            filters.swap(i, j);
+                            sel = j;
+                        }
+                        None => {}
+                    }
+                    ui.menu_button("＋ フィルタを追加", |ui| {
+                        for sp in SPECS.iter().filter(|s| (s.audio && has_audio) || (!s.audio && has_video)) {
+                            if ui.button(sp.label).clicked() {
+                                let mut n = sp.label.to_string();
+                                let mut k = 2;
+                                while filters.iter().any(|f| f.name == n) {
+                                    n = format!("{} {k}", sp.label);
+                                    k += 1;
+                                }
+                                filters.push(Filter {
+                                    id: sp.id.into(),
+                                    name: n,
+                                    enabled: true,
+                                    settings: Map::new(),
+                                });
+                                sel = filters.len() - 1;
+                                ui.close();
+                            }
+                        }
+                    });
+                    let ui = &mut cols[1];
+                    if let Some(f) = filters.get_mut(sel) {
+                        ui.horizontal(|ui| {
+                            ui.label("名前");
+                            ui.text_edit_singleline(&mut f.name);
+                        });
+                        ui.separator();
+                        match spec(&f.id) {
+                            Some(sp) => {
+                                props_ui(ui, sp.props, &mut f.settings);
+                                if ui.button("既定値").clicked() {
+                                    f.settings.clear();
+                                }
+                            }
+                            None => {
+                                ui.colored_label(
+                                    Color32::YELLOW,
+                                    format!("フィルタ '{}' はまだ移植されていません。設定は保持されます。", f.id),
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        if filters != before {
+            let n = name.clone();
+            self.with_coll(|c| {
+                if let Some(v) = filters_mut(c, &n) {
+                    *v = filters;
+                }
+            });
+        }
+        self.filters_for = if open { Some((name, sel)) } else { None };
+    }
+}

@@ -1,4 +1,6 @@
 use crate::paths::Paths;
+
+mod filters_ui;
 use eframe::egui::{
     self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EVec2,
 };
@@ -36,6 +38,8 @@ const ADDABLE: &[(&str, &str)] = &[
     ("wasapi_input_capture", "音声入力キャプチャ"),
     ("wasapi_output_capture", "音声出力キャプチャ"),
     ("color_source_v3", "色ソース"),
+    ("image_source", "画像"),
+    ("slideshow_v2", "画像スライドショー"),
     ("scene", "シーン"),
 ];
 
@@ -68,6 +72,8 @@ struct App {
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
+    /// Filters window: source name and selected filter index.
+    filters_for: Option<(String, usize)>,
     rename: Option<(String, String)>,
     new_scene: Option<String>,
     message: Option<(String, Instant)>,
@@ -95,6 +101,7 @@ impl App {
             drag: None,
             settings: None,
             props: None,
+            filters_for: None,
             rename: None,
             new_scene: None,
             message: note.map(|n| (n, Instant::now())),
@@ -432,6 +439,12 @@ impl App {
                         self.selected_item = None;
                     }
                     r.context_menu(|ui| {
+                        if ui.button("フィルタ").clicked() {
+                            if let Some(n) = self.selected_source_name() {
+                                self.filters_for = Some((n, 0));
+                            }
+                            ui.close();
+                        }
                         if ui.button("名前を変更").clicked() {
                             self.rename = Some((name.clone(), name.clone()));
                             ui.close();
@@ -832,6 +845,9 @@ impl App {
                         let mute = ui
                             .toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" })
                             .changed();
+                        if ui.small_button("⚙").on_hover_text("フィルタ").clicked() {
+                            self.filters_for = Some((s.name.clone(), 0));
+                        }
                         if changed || mute {
                             let vol = obsr_core::audio::db_to_mul(self.fader.def_to_db(def));
                             let name = s.name.clone();
@@ -1040,6 +1056,7 @@ impl App {
             }
         }
         self.props_window(ctx);
+        self.filters_window(ctx);
         self.settings_window(ctx);
     }
 
@@ -1134,6 +1151,64 @@ impl App {
                                 s.insert(key.into(), v.into());
                             }
                         });
+                    }
+                }
+                "image_source" => {
+                    let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    ui.horizontal(|ui| {
+                        ui.label("画像ファイル");
+                        ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
+                        if ui.button("参照").clicked() {
+                            if let Some(f) = rfd::FileDialog::new()
+                                .add_filter("画像", &["bmp", "tga", "png", "jpeg", "jpg", "gif", "psd", "webp", "jxr", "tif", "tiff"])
+                                .pick_file()
+                            {
+                                s.insert("file".into(), f.display().to_string().into());
+                            }
+                        }
+                    });
+                }
+                id if id.starts_with("slideshow") => {
+                    let mut files: Vec<serde_json::Value> = s.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let before = files.clone();
+                    ui.label("画像ファイル / フォルダー");
+                    let mut remove = None;
+                    for (i, f) in files.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(f.get("value").and_then(|v| v.as_str()).unwrap_or(""));
+                            if ui.small_button("🗑").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        files.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("ファイルを追加").clicked() {
+                            for f in rfd::FileDialog::new().pick_files().unwrap_or_default() {
+                                files.push(serde_json::json!({"value": f.display().to_string(), "hidden": false, "selected": false}));
+                            }
+                        }
+                        if ui.button("フォルダーを追加").clicked() {
+                            if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                                files.push(serde_json::json!({"value": f.display().to_string(), "hidden": false, "selected": false}));
+                            }
+                        }
+                    });
+                    if files != before {
+                        s.insert("files".into(), files.into());
+                    }
+                    let mut slide = s.get("slide_time").and_then(|v| v.as_i64()).unwrap_or(8000);
+                    ui.horizontal(|ui| {
+                        ui.label("スライド間の時間");
+                        if ui.add(egui::DragValue::new(&mut slide).range(50..=3_600_000).suffix(" ms")).changed() {
+                            s.insert("slide_time".into(), slide.into());
+                        }
+                    });
+                    let mut lp = s.get("loop").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if ui.checkbox(&mut lp, "ループ").changed() {
+                        s.insert("loop".into(), lp.into());
                     }
                 }
                 other => {

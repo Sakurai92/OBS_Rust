@@ -429,6 +429,10 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     *shared.video.lock() = Some(video.clone());
     let interval = video.info().frame_time_ns();
     let mut captures: HashMap<String, (String, Option<WgcCapture>)> = HashMap::new();
+    // decoded images by path (image_source / slideshow)
+    type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+    let mut images: HashMap<PathBuf, Option<(Tex, u32, u32)>> = HashMap::new();
+    let t_start = now_ns();
     let mut next = now_ns();
     let mut frame_count = 0u64;
     let mut fps_t0 = now_ns();
@@ -448,8 +452,37 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         }
         let t0 = now_ns();
 
+        // ---- image sources: resolve current file, decode on first use
+        let image_frames: HashMap<String, (Tex, u32, u32)> = {
+            let c = shared.collection.lock();
+            let ms = (now_ns() - t_start) / 1_000_000;
+            let mut out = HashMap::new();
+            let mut used = Vec::new();
+            for src in c
+                .sources
+                .iter()
+                .filter(|s| s.id == "image_source" || s.id.starts_with("slideshow"))
+            {
+                let Some(path) = crate::image::current_file(&src.id, &src.settings, ms) else {
+                    continue;
+                };
+                let img = images.entry(path.clone()).or_insert_with(|| {
+                    crate::image::load(&dev, &path)
+                        .map_err(|e| log::warn!("image {}: {e}", path.display()))
+                        .ok()
+                });
+                if let Some(i) = img {
+                    out.insert(src.name.clone(), i.clone());
+                }
+                used.push(path);
+            }
+            // MEMORY: free images no source shows any more
+            images.retain(|k, _| used.contains(k));
+            out
+        };
+
         // ---- snapshot scene(s) to draw
-        let sizes: HashMap<String, (u32, u32)> = captures
+        let mut sizes: HashMap<String, (u32, u32)> = captures
             .iter()
             .filter_map(|(k, (_, c))| {
                 c.as_ref()
@@ -457,6 +490,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     .map(|(_, w, h)| (k.clone(), (w, h)))
             })
             .collect();
+        for (k, (_, w, h)) in &image_frames {
+            sizes.insert(k.clone(), (*w, *h));
+        }
         let mut flat = Vec::new();
         {
             let mut c = shared.collection.lock();
@@ -607,7 +643,9 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         height: h,
                     }
                 } else {
-                    let (t, w, h) = frames.get(f.source.as_str())?;
+                    let (t, w, h) = frames
+                        .get(f.source.as_str())
+                        .or_else(|| image_frames.get(&f.source))?;
                     DrawSource::Texture {
                         texture: t,
                         width: *w,
