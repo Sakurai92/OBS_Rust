@@ -231,7 +231,7 @@ impl App {
         app.scripts_load();
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
-        cc.egui_ctx.set_theme(app.general.theme_preference());
+        general::apply_theme(&cc.egui_ctx, &app.general);
         app.init_websocket();
         app
     }
@@ -2966,6 +2966,7 @@ impl App {
                     hotkeys_tab(ui, &mut d, &self.engine.shared.collection, &mut self.dirty);
                     ui.ctx().request_repaint();
                 }
+                let theme_list = if d.tab == 4 { general::theme_list() } else { Vec::new() };
                 let p = &mut d.profile;
                 let g = &mut d.general;
                 egui::Grid::new("settings")
@@ -2994,16 +2995,15 @@ impl App {
                             ui.label("テーマ");
                             egui::ComboBox::from_id_salt("theme")
                                 .selected_text(
-                                    general::THEMES
+                                    theme_list
                                         .iter()
                                         .find(|t| t.0 == g.theme)
-                                        .map(|t| t.1)
-                                        .unwrap_or(g.theme.as_str())
-                                        .to_string(),
+                                        .map(|t| t.1.clone())
+                                        .unwrap_or_else(|| g.theme.clone()),
                                 )
                                 .show_ui(ui, |ui| {
-                                    for (id, l) in general::THEMES {
-                                        ui.selectable_value(&mut g.theme, id.to_string(), l);
+                                    for (id, l) in &theme_list {
+                                        ui.selectable_value(&mut g.theme, id.clone(), l);
                                     }
                                 });
                             ui.end_row();
@@ -3414,7 +3414,7 @@ impl App {
             *self.engine.shared.profile.lock() = live;
             self.general = d.general.clone();
             self.general.save();
-            ctx.set_theme(self.general.theme_preference());
+            general::apply_theme(ctx, &self.general);
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));
             }

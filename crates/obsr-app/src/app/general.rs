@@ -215,6 +215,63 @@ pub const THEMES: [(&str, &str); 3] = [
     ("com.obsproject.System", "システム"),
 ];
 
+/// Built-in themes plus every .obt/.ovt found on disk: (id, label).
+pub fn theme_list() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = THEMES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let found = obsr_core::theme::scan(&crate::paths::theme_dirs());
+    let mut extra: Vec<_> = found
+        .values()
+        .filter(|t| !v.iter().any(|(id, _)| *id == t.id))
+        .map(|t| (t.id.clone(), if t.name.is_empty() { t.id.clone() } else { t.name.clone() }))
+        .collect();
+    extra.sort();
+    v.extend(extra);
+    v
+}
+
+/// Apply the theme: light/dark base plus the colors from the OBS theme
+/// variables when the theme file is found.
+pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
+    use eframe::egui::{Color32, Visuals};
+    ctx.set_theme(g.theme_preference());
+    let themes = obsr_core::theme::scan(&crate::paths::theme_dirs());
+    if !themes.contains_key(&g.theme) {
+        return;
+    }
+    let (vars, dark) = obsr_core::theme::resolved(&themes, &g.theme);
+    let col = |n: &str| obsr_core::theme::color(&vars, n).map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    if let Some(c) = col("bg_window") {
+        v.panel_fill = c;
+        v.window_fill = c;
+    }
+    if let Some(c) = col("bg_base") {
+        v.faint_bg_color = c;
+    }
+    if let Some(c) = col("input_bg").or_else(|| col("bg_preview")) {
+        v.extreme_bg_color = c;
+    }
+    if let Some(c) = col("text") {
+        v.override_text_color = Some(c);
+    }
+    if let Some(c) = col("primary") {
+        v.selection.bg_fill = c;
+        v.hyperlink_color = c;
+    }
+    if let Some(c) = col("button_bg") {
+        v.widgets.inactive.weak_bg_fill = c;
+        v.widgets.inactive.bg_fill = c;
+    }
+    if let Some(c) = col("button_bg_hover") {
+        v.widgets.hovered.weak_bg_fill = c;
+    }
+    if let Some(c) = col("border_color") {
+        v.window_stroke.color = c;
+    }
+    ctx.set_theme(if dark { eframe::egui::Theme::Dark } else { eframe::egui::Theme::Light });
+    ctx.set_visuals_of(if dark { eframe::egui::Theme::Dark } else { eframe::egui::Theme::Light }, v);
+}
+
 impl GeneralSettings {
     pub fn theme_preference(&self) -> eframe::egui::ThemePreference {
         if self.theme.contains("System") {

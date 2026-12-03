@@ -268,3 +268,20 @@ pub fn services_json_paths() -> Vec<PathBuf> {
     }
     v
 }
+
+/// Theme folders: installed OBS themes, then the user's (OBS and obs-rust).
+pub fn theme_dirs() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for base in [
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        Some(PathBuf::from("C:\\Program Files")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        v.push(base.join("obs-studio/data/obs-studio/themes"));
+    }
+    v.push(obs_root().join("themes"));
+    v.push(rust_root().join("themes"));
+    v
+}

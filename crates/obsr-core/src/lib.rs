@@ -17,6 +17,7 @@ pub mod profile;
 pub mod noise_suppress;
 pub mod scene;
 pub mod scripting;
+pub mod theme;
 pub mod services;
 pub mod source;
 pub mod transition;
