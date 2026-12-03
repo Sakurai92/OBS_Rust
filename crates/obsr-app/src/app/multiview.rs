@@ -195,8 +195,11 @@ impl App {
                                 Color32::from_gray(60)
                             };
                             draw(r, *tex, name, border);
-                            let resp =
-                                ui.interact(r, egui::Id::unique(("mvcell", i)), egui::Sense::click());
+                            let resp = ui.interact(
+                                r,
+                                egui::Id::unique(("mvcell", i)),
+                                egui::Sense::click(),
+                            );
                             if resp.double_clicked() {
                                 clicked = Some((name.clone(), true));
                             } else if resp.clicked() {

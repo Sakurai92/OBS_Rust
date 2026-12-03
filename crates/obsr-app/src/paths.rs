@@ -142,6 +142,11 @@ impl Paths {
                 "type": "whip_custom",
                 "settings": {"server": p.stream_server, "bearer_token": p.stream_key}
             })
+        } else if p.stream_service_type == "rtmp_common" {
+            serde_json::json!({
+                "type": "rtmp_common",
+                "settings": {"service": p.stream_service_name, "server": p.stream_server, "key": p.stream_key}
+            })
         } else {
             serde_json::json!({
                 "type": "rtmp_custom",
@@ -247,4 +252,19 @@ impl Paths {
             log::error!("save collection: {e}");
         }
     }
+}
+
+/// services.json candidates: OBS' updated copy, then the installed one.
+pub fn services_json_paths() -> Vec<PathBuf> {
+    let mut v = vec![obs_root().join("plugin_config/rtmp-services/services.json")];
+    for base in [
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        Some(PathBuf::from("C:\\Program Files")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        v.push(base.join("obs-studio/data/obs-plugins/rtmp-services/services.json"));
+    }
+    v
 }

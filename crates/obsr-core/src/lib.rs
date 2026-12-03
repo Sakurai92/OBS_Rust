@@ -13,6 +13,7 @@ pub mod hotkey;
 pub mod math;
 pub mod profile;
 pub mod scene;
+pub mod services;
 pub mod source;
 pub mod transition;
 pub mod video_filters;

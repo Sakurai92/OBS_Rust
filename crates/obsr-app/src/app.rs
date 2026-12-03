@@ -128,6 +128,8 @@ struct SettingsDraft {
     /// otherwise the source name.
     capturing: Option<(String, String)>,
     general: general::GeneralSettings,
+    services: Vec<obsr_core::services::Service>,
+    show_all_services: bool,
 }
 
 struct App {
@@ -1081,6 +1083,8 @@ impl App {
             tab: 4,
             capturing: None,
             general: self.general.clone(),
+            services: obsr_core::services::load(&crate::paths::services_json_paths()),
+            show_all_services: false,
         });
     }
 
@@ -2823,29 +2827,79 @@ impl App {
                         }
                         0 => {
                             ui.label("サービス");
-                            let whip = p.stream_service_type == "whip_custom";
-                            egui::ComboBox::from_id_salt("svc_type")
-                                .selected_text(if whip {
-                                    "WHIP"
-                                } else {
-                                    "カスタム (RTMP/SRT)"
-                                })
-                                .show_ui(ui, |ui| {
-                                    if ui.selectable_label(!whip, "カスタム (RTMP/SRT)").clicked()
-                                    {
-                                        p.stream_service_type = "rtmp_custom".into();
-                                    }
-                                    if ui.selectable_label(whip, "WHIP").clicked() {
-                                        p.stream_service_type = "whip_custom".into();
-                                    }
-                                });
+                            let cur_label = match p.stream_service_type.as_str() {
+                                "whip_custom" => "WHIP".to_string(),
+                                "rtmp_common" => p.stream_service_name.clone(),
+                                _ => "カスタム (RTMP/SRT)".to_string(),
+                            };
+                            let services = &d.services;
+                            let show_all = &mut d.show_all_services;
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("svc_type")
+                                    .selected_text(cur_label)
+                                    .height(400.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(p.stream_service_type == "rtmp_custom", "カスタム (RTMP/SRT)")
+                                            .clicked()
+                                        {
+                                            p.stream_service_type = "rtmp_custom".into();
+                                        }
+                                        if ui.selectable_label(p.stream_service_type == "whip_custom", "WHIP").clicked() {
+                                            p.stream_service_type = "whip_custom".into();
+                                        }
+                                        ui.separator();
+                                        for sv in services.iter().filter(|s| s.common || *show_all) {
+                                            let sel = p.stream_service_type == "rtmp_common" && p.stream_service_name == sv.name;
+                                            if ui.selectable_label(sel, &sv.name).clicked() {
+                                                p.stream_service_type = "rtmp_common".into();
+                                                p.stream_service_name = sv.name.clone();
+                                                if let Some((_, url)) = sv.servers.first() {
+                                                    p.stream_server = url.clone();
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.checkbox(show_all, "すべて表示");
+                            });
                             ui.end_row();
+                            let svc = services
+                                .iter()
+                                .find(|s| p.stream_service_type == "rtmp_common" && s.name == p.stream_service_name);
                             ui.label("サーバー");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut p.stream_server)
-                                    .hint_text("rtmp://live.twitch.tv/app")
-                                    .desired_width(320.0),
-                            );
+                            if let Some(sv) = svc {
+                                let cur = sv
+                                    .servers
+                                    .iter()
+                                    .find(|(_, u)| *u == p.stream_server)
+                                    .map(|(n, _)| n.clone())
+                                    .unwrap_or_else(|| p.stream_server.clone());
+                                egui::ComboBox::from_id_salt("svc_server")
+                                    .selected_text(cur)
+                                    .show_ui(ui, |ui| {
+                                        for (n, u) in &sv.servers {
+                                            if ui.selectable_label(*u == p.stream_server, n).clicked() {
+                                                p.stream_server = u.clone();
+                                            }
+                                        }
+                                    });
+                                if let Some(max) = sv.max_video_bitrate {
+                                    if p.video_bitrate_kbps > max {
+                                        ui.end_row();
+                                        ui.label("");
+                                        ui.colored_label(
+                                            Color32::YELLOW,
+                                            format!("推奨の最大映像ビットレートは {max} Kbps です"),
+                                        );
+                                    }
+                                }
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut p.stream_server)
+                                        .hint_text("rtmp://live.twitch.tv/app")
+                                        .desired_width(320.0),
+                                );
+                            }
                             ui.end_row();
                             ui.label(if p.stream_service_type == "whip_custom" {
                                 "Bearer トークン"

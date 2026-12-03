@@ -82,6 +82,8 @@ pub struct Profile {
     pub stream_key: String,
     /// service.json "type": rtmp_common, rtmp_custom or whip_custom
     pub stream_service_type: String,
+    /// rtmp_common: service name (settings.service)
+    pub stream_service_name: String,
     /// basic.ini [Hotkeys]: frontend hotkey name -> JSON `{"bindings":[...]}`.
     pub hotkeys: BTreeMap<String, String>,
     /// [Output] DelayEnable / DelaySec (Settings > Advanced > Stream Delay)
@@ -139,6 +141,7 @@ impl Default for Profile {
             color_range: "Partial".into(),
             scale_type: "bicubic".into(),
             stream_service_type: "rtmp_custom".into(),
+            stream_service_name: String::new(),
             hotkeys: BTreeMap::new(),
             delay_enable: false,
             delay_sec: 20,
@@ -388,6 +391,11 @@ impl Profile {
                 .get("type")
                 .and_then(|x| x.as_str())
                 .unwrap_or("rtmp_custom")
+                .to_string();
+            p.stream_service_name = svc
+                .pointer("/settings/service")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
                 .to_string();
             let key_ptr = if p.stream_service_type == "whip_custom" {
                 "/settings/bearer_token"
