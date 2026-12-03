@@ -6,8 +6,8 @@
 //! Setting keys and defaults are the same as OBS, so filters saved by OBS
 //! in a scene collection work unchanged.
 //!
-//! Not ported here: noise_suppress_filter (RNNoise / Speex / NVIDIA AFX need
-//! external models/SDKs) and VST (obs-vst). Those pass audio through.
+//! noise_suppress_filter lives in noise_suppress.rs (RNNoise); VST comes
+//! from the platform factory (obsr-win vst.rs).
 
 use crate::audio::{db_to_mul, mul_to_db};
 use crate::source::Filter;
@@ -126,6 +126,7 @@ enum Kind {
     },
     /// Platform filter (VST, noise suppression...) from the registered factory.
     External(External),
+    Rnnoise(std::sync::Arc<parking_lot::Mutex<crate::noise_suppress::NoiseSuppress>>),
     Passthrough,
 }
 
@@ -293,6 +294,16 @@ impl AudioFilter {
                 frames: (num(s, "delay_ms", 0.0).max(0.0) * rate as f64 / 1000.0) as usize,
                 lines: Vec::new(),
             },
+            "noise_suppress_filter" | "noise_suppress_filter_v2" => {
+                let method = if id == "noise_suppress_filter" {
+                    "speex".to_string()
+                } else {
+                    string(s, "method", "rnnoise").to_string()
+                };
+                Kind::Rnnoise(std::sync::Arc::new(parking_lot::Mutex::new(
+                    crate::noise_suppress::NoiseSuppress::new(&method, num(s, "suppress_level", -30.0), rate),
+                )))
+            }
             other => FACTORY
                 .read()
                 .and_then(|f| f(other, s, rate))
@@ -316,6 +327,7 @@ impl AudioFilter {
         match &mut self.kind {
             Kind::Passthrough => {}
             Kind::External(e) => e.0.lock().process(planes),
+            Kind::Rnnoise(n) => n.lock().process(planes),
             Kind::Gain(g) => {
                 for p in planes.iter_mut() {
                     p.iter_mut().for_each(|s| *s *= *g);

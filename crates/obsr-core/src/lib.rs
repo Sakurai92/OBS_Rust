@@ -14,6 +14,7 @@ pub mod hotkey;
 pub mod lut;
 pub mod math;
 pub mod profile;
+pub mod noise_suppress;
 pub mod scene;
 pub mod scripting;
 pub mod services;

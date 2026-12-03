@@ -129,6 +129,20 @@ pub const SPECS: &[Spec] = &[
         props: &[],
     },
     Spec {
+        id: "noise_suppress_filter_v2",
+        label: "ノイズ抑制",
+        audio: true,
+        props: &[
+            P::Choice(
+                "method",
+                "方式",
+                &[("speex", "Speex (低CPU, 低品質)"), ("rnnoise", "RNNoise (高品質, 高CPU)")],
+                "rnnoise",
+            ),
+            P::Int("suppress_level", "抑制レベル (dB, Speex)", -60, 0, -30),
+        ],
+    },
+    Spec {
         id: "async_delay_filter",
         label: "映像/音声の遅延（非同期）",
         audio: true,
