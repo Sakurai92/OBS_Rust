@@ -1,6 +1,6 @@
 //! Auto-Configuration Wizard (window-basic-auto-config.cpp): usage →
-//! video → stream info → test → apply. The bandwidth test is replaced by
-//! the upload speed the user enters; encoders are really tried.
+//! video → stream info (bandwidth test) → test → apply. Encoders are
+//! really tried.
 
 use super::App;
 use eframe::egui;
@@ -16,6 +16,58 @@ pub struct Wizard {
     upload_mbps: f32,
     probe: Option<Arc<Mutex<Option<Vec<VideoEncoder>>>>>,
     result: Option<(Recommendation, VideoEncoder)>,
+    /// bandwidth test: measured kbps (None while running), error text
+    bw: Option<Arc<Mutex<Option<Result<u32, String>>>>>,
+}
+
+/// Bandwidth test (AutoConfigTestPage::TestBandwidthThread): stream a
+/// CBR test pattern to the configured server for 10 s and measure what
+/// ffmpeg managed to send. Twitch keys get `?bandwidthtest=true` so the
+/// stream does not go live.
+fn bandwidth_test(url: String, key: String, service: String, kbps: u32) -> Result<u32, String> {
+    let ffmpeg = obsr_win::ffmpeg_out::find_ffmpeg();
+    let key = if service.to_lowercase().contains("twitch") {
+        format!("{key}?bandwidthtest=true")
+    } else {
+        key
+    };
+    let target = if key.is_empty() {
+        url
+    } else {
+        format!("{}/{}", url.trim_end_matches('/'), key)
+    };
+    let br = format!("{kbps}k");
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner", "-loglevel", "error", "-re",
+        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+        "-t", "10", "-c:v", "libx264", "-preset", "ultrafast",
+        "-b:v", &br, "-minrate", &br, "-maxrate", &br, "-bufsize", &br,
+        "-x264-params", "nal-hrd=cbr:force-cfr=1",
+        "-c:a", "aac", "-b:a", "128k",
+        "-progress", "pipe:1", "-f", "flv", &target,
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let start = std::time::Instant::now();
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let bytes: u64 = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("total_size="))
+        .filter_map(|v| v.trim().parse().ok())
+        .last()
+        .unwrap_or(0);
+    let secs = start.elapsed().as_secs_f64().max(1.0);
+    if !out.status.success() && bytes == 0 {
+        return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("接続に失敗しました").to_string());
+    }
+    Ok((bytes as f64 * 8.0 / secs / 1000.0) as u32)
 }
 
 impl Wizard {
@@ -28,6 +80,7 @@ impl Wizard {
             upload_mbps: 10.0,
             probe: None,
             result: None,
+            bw: None,
         }
     }
 }
@@ -121,9 +174,37 @@ impl App {
                                 .suffix(" Mbps"),
                         );
                     });
-                    ui.label(
-                        "※ 回線速度テストの代わりに、測定済みのアップロード速度を入力してください",
-                    );
+                    let running = w.bw.as_ref().map(|b| b.lock().unwrap().is_none()).unwrap_or(false);
+                    if running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("帯域テスト中… (約10秒)");
+                        });
+                        ui.ctx().request_repaint();
+                    } else if ui.button("帯域テストを実行").clicked() {
+                        let p = self.engine.shared.profile.lock().clone();
+                        let slot = Arc::new(Mutex::new(None));
+                        let s2 = slot.clone();
+                        let cap = service_max.unwrap_or(10000).max(2500);
+                        std::thread::spawn(move || {
+                            let r = bandwidth_test(p.stream_server, p.stream_key, p.stream_service_name, cap);
+                            *s2.lock().unwrap() = Some(r);
+                        });
+                        w.bw = Some(slot);
+                    }
+                    if let Some(b) = &w.bw {
+                        match &*b.lock().unwrap() {
+                            Some(Ok(k)) => {
+                                ui.label(format!("測定結果: {k} Kbps"));
+                                w.upload_mbps = (*k as f32 / 1000.0).max(0.5);
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(egui::Color32::RED, format!("帯域テスト失敗: {e}"));
+                            }
+                            None => {}
+                        }
+                    }
+                    ui.label("※ Twitch 以外のサービスではテスト中に実際に配信されます");
                     ui.horizontal(|ui| {
                         if ui.button("戻る").clicked() {
                             w.page = 1;
