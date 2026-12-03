@@ -425,6 +425,16 @@ impl App {
             };
             (src.filters.clone(), src.has_audio(), src.has_video())
         };
+        let audio_names: Vec<String> = {
+            let c = self.engine.shared.collection.lock();
+            c.sources
+                .iter()
+                .filter(|s| s.has_audio())
+                .map(|s| s.name.clone())
+                .chain(c.global_audio.iter().map(|(_, s)| s.name.clone()))
+                .collect()
+        };
+        let src_name = name.clone();
         let before = filters.clone();
         let mut open = true;
         egui::Window::new(format!("'{name}' のフィルタ"))
@@ -493,6 +503,27 @@ impl App {
                         match spec(&f.id) {
                             Some(sp) => {
                                 props_ui(ui, sp.props, &mut f.settings);
+                                if f.id == "compressor_filter" {
+                                    // sidechain/ducking source (compressor-filter.c)
+                                    let cur = f
+                                        .settings
+                                        .get("sidechain_source")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("none")
+                                        .to_string();
+                                    egui::ComboBox::from_label("サイドチェーン/ダッキングのソース")
+                                        .selected_text(if cur == "none" { "なし".to_string() } else { cur.clone() })
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(cur == "none", "なし").clicked() {
+                                                f.settings.insert("sidechain_source".into(), "none".into());
+                                            }
+                                            for n in &audio_names {
+                                                if *n != src_name && ui.selectable_label(cur == *n, n).clicked() {
+                                                    f.settings.insert("sidechain_source".into(), n.clone().into());
+                                                }
+                                            }
+                                        });
+                                }
                                 if ui.button("既定値").clicked() {
                                     f.settings.clear();
                                 }

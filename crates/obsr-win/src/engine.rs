@@ -807,11 +807,15 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 if let Some(i) = img.as_ref().and_then(|f| crate::image::anim_frame(f, ms)) {
                     out.insert(src.name.clone(), i);
                 }
-                if let Some((prev, p, kind)) =
-                    crate::image::slideshow_transition(&src.settings, ms).filter(|_| src.id.starts_with("slideshow"))
+                if let Some((prev, p, kind)) = crate::image::slideshow_transition(&src.settings, ms)
+                    .filter(|_| src.id.starts_with("slideshow"))
                 {
-                    let pi = images.entry(prev.clone()).or_insert_with(|| crate::image::load_anim(&dev, &prev).ok());
-                    if let Some((t, w, h)) = pi.as_ref().and_then(|f| crate::image::anim_frame(f, ms)) {
+                    let pi = images
+                        .entry(prev.clone())
+                        .or_insert_with(|| crate::image::load_anim(&dev, &prev).ok());
+                    if let Some((t, w, h)) =
+                        pi.as_ref().and_then(|f| crate::image::anim_frame(f, ms))
+                    {
                         slide_fx.insert(src.name.clone(), (t, w, h, p, kind));
                     }
                     used.push(prev);
@@ -1236,9 +1240,24 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 .chain(e.clut.iter().map(|c| &c.0));
             for p in paths {
                 if !aux_tex.contains_key(p) {
-                    let t = crate::image::load(&dev, std::path::Path::new(p))
-                        .ok()
-                        .map(|x| x.0);
+                    let t = if p.to_ascii_lowercase().ends_with(".cube") {
+                        std::fs::read_to_string(p)
+                            .ok()
+                            .and_then(|t| obsr_core::lut::parse_cube(&t))
+                            .and_then(|(n, d)| {
+                                crate::text::upload(
+                                    &dev,
+                                    512,
+                                    512,
+                                    &obsr_core::lut::cube_to_tiles(n, &d),
+                                )
+                                .ok()
+                            })
+                    } else {
+                        crate::image::load(&dev, std::path::Path::new(p))
+                            .ok()
+                            .map(|x| x.0)
+                    };
                     aux_tex.insert(p.clone(), t);
                 }
             }

@@ -438,6 +438,86 @@ impl SceneCollection {
         }
     }
 
+    /// OBSBasic::GroupItems: move items of `scene` into a new group source
+    /// (placed where the first item was in the draw order). Items keep their
+    /// canvas positions (the group item sits at 0,0 with scale 1).
+    pub fn group_items(&mut self, scene: &str, ids: &[i64], group: &str) -> Option<i64> {
+        if ids.is_empty() || self.source(group).is_some() {
+            return None;
+        }
+        let sc = self.scene_mut(scene)?;
+        let pos = sc.items.iter().position(|i| ids.contains(&i.id))?;
+        let moved: Vec<SceneItem> = sc
+            .items
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .cloned()
+            .collect();
+        sc.items.retain(|i| !ids.contains(&i.id));
+        let gid = sc.next_id;
+        sc.next_id += 1;
+        let mut gi = SceneItem::new(gid, group);
+        gi.last_width = u32::MAX;
+        sc.items.insert(pos.min(sc.items.len()), gi);
+        let mut g = Scene::new(group);
+        for (n, mut it) in moved.into_iter().enumerate() {
+            it.id = n as i64 + 1;
+            it.last_width = u32::MAX;
+            g.items.push(it);
+        }
+        g.next_id = g.items.len() as i64 + 1;
+        self.sources.push(Source::new("group", group));
+        self.scenes.push(g);
+        Some(gid)
+    }
+
+    /// OBSBasic::UngroupItems: put a group's items back into `scene` with
+    /// the group transform applied (position/scale), then delete the group.
+    pub fn ungroup(&mut self, scene: &str, group_item: i64) -> bool {
+        let Some(sc) = self.scene(scene) else {
+            return false;
+        };
+        let Some(gi) = sc.items.iter().find(|i| i.id == group_item).cloned() else {
+            return false;
+        };
+        if !matches!(
+            self.source(&gi.source).map(|s| s.kind),
+            Some(SourceKind::Group)
+        ) {
+            return false;
+        }
+        let name = gi.source.clone();
+        let children = self
+            .scene(&name)
+            .map(|g| g.items.clone())
+            .unwrap_or_default();
+        let sc = self.scene_mut(scene).unwrap();
+        let pos = sc.items.iter().position(|i| i.id == group_item).unwrap();
+        sc.items.remove(pos);
+        for (k, mut it) in children.into_iter().enumerate() {
+            it.pos = crate::Vec2::new(
+                gi.pos.x + it.pos.x * gi.scale.x,
+                gi.pos.y + it.pos.y * gi.scale.y,
+            );
+            it.scale = crate::Vec2::new(it.scale.x * gi.scale.x, it.scale.y * gi.scale.y);
+            it.rot += gi.rot;
+            it.id = sc.next_id;
+            sc.next_id += 1;
+            it.last_width = u32::MAX;
+            sc.items.insert(pos + k, it);
+        }
+        // the group source goes away if no other scene uses it
+        if !self
+            .scenes
+            .iter()
+            .any(|s| s.items.iter().any(|i| i.source == name))
+        {
+            self.scenes.retain(|s| s.name != name);
+            self.sources.retain(|s| s.name != name);
+        }
+        true
+    }
+
     /// Rename a source and update every scene item that references it.
     pub fn rename_source(&mut self, old: &str, new: &str) -> bool {
         if self.source(new).is_some() {
@@ -570,5 +650,31 @@ mod tests {
         let mut c = SceneCollection::from_json(SAMPLE).unwrap();
         assert!(c.rename_source("Display", "Screen"));
         assert_eq!(c.scene("Scene").unwrap().items[0].source, "Screen");
+    }
+
+    #[test]
+    fn group_and_ungroup_keep_positions() {
+        let mut c = SceneCollection::new_default("t");
+        let sc = c.current_scene.clone();
+        c.sources.push(Source::new("color_source_v3", "A"));
+        c.sources.push(Source::new("color_source_v3", "B"));
+        let (a, b) = {
+            let s = c.scene_mut(&sc).unwrap();
+            let a = s.add("A").id;
+            s.item_mut(a).unwrap().pos = crate::Vec2::new(100.0, 50.0);
+            let b = s.add("B").id;
+            (a, b)
+        };
+        let g = c.group_items(&sc, &[a, b], "Group").unwrap();
+        assert_eq!(c.scene(&sc).unwrap().items.len(), 1);
+        assert_eq!(c.scene("Group").unwrap().items.len(), 2);
+        assert!(matches!(c.source("Group").unwrap().kind, SourceKind::Group));
+        c.scene_mut(&sc).unwrap().item_mut(g).unwrap().pos = crate::Vec2::new(10.0, 0.0);
+        assert!(c.ungroup(&sc, g));
+        let s = c.scene(&sc).unwrap();
+        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.items[0].source, "A");
+        assert_eq!(s.items[0].pos, crate::Vec2::new(110.0, 50.0));
+        assert!(c.source("Group").is_none());
     }
 }

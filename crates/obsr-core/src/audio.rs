@@ -446,6 +446,10 @@ impl AudioMixer {
             if !src.out_valid {
                 continue;
             }
+            {
+                let planes: Vec<&[f32]> = src.output.chunks(AUDIO_OUTPUT_FRAMES).collect();
+                crate::audio_filters::store_sidechain(&src.name, &planes);
+            }
             if src.monitoring != 0 {
                 for ch in 0..self.channels {
                     let sch = if src.channels == 1 {

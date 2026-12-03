@@ -245,14 +245,25 @@ pub fn slideshow_transition(
     if files.len() < 2 {
         return None;
     }
-    let kind = match settings.get("transition").and_then(|x| x.as_str()).unwrap_or("fade") {
+    let kind = match settings
+        .get("transition")
+        .and_then(|x| x.as_str())
+        .unwrap_or("fade")
+    {
         "cut" => return None,
         "swipe" => 1,
         "slide" => 2,
         _ => 0,
     };
-    let slide = settings.get("slide_time").and_then(|x| x.as_u64()).unwrap_or(8000).max(50);
-    let tr = settings.get("transition_speed").and_then(|x| x.as_u64()).unwrap_or(700);
+    let slide = settings
+        .get("slide_time")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(8000)
+        .max(50);
+    let tr = settings
+        .get("transition_speed")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(700);
     if tr == 0 {
         return None;
     }
@@ -262,7 +273,10 @@ pub fn slideshow_transition(
     if idx == 0 || t >= tr {
         return None;
     }
-    let looped = settings.get("loop").and_then(|x| x.as_bool()).unwrap_or(true);
+    let looped = settings
+        .get("loop")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
     if !looped && idx >= files.len() {
         return None;
     }

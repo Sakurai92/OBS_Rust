@@ -11,6 +11,7 @@ pub mod audio_filters;
 pub mod autoconfig;
 pub mod collection;
 pub mod hotkey;
+pub mod lut;
 pub mod math;
 pub mod profile;
 pub mod scene;

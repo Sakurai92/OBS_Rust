@@ -108,6 +108,8 @@ enum Kind {
         output_gain: f32,
         env: Envelope,
         buf: Vec<f32>,
+        /// compressor sidechain source name
+        sidechain: Option<String>,
     },
     Eq {
         low: f32,
@@ -195,6 +197,9 @@ impl AudioFilter {
                     false,
                 ),
                 buf: Vec::new(),
+                sidechain: Some(string(s, "sidechain_source", "none"))
+                    .filter(|n| !n.is_empty() && *n != "none")
+                    .map(String::from),
             },
             "limiter_filter" => Kind::Dynamics {
                 mode: DynMode::Limiter,
@@ -205,6 +210,7 @@ impl AudioFilter {
                 // ATK_TIME 0.001 ms in limiter-filter.c
                 env: Envelope::new(rate, 0.001, num(s, "release_time", 60.0) as f32, false),
                 buf: Vec::new(),
+                sidechain: None,
             },
             "expander_filter" | "upward_compressor_filter" => {
                 let upward = id == "upward_compressor_filter";
@@ -225,6 +231,7 @@ impl AudioFilter {
                         string(s, "detector", "RMS") == "RMS",
                     ),
                     buf: Vec::new(),
+                    sidechain: None,
                 }
             }
             "basic_eq_filter" => {
@@ -315,8 +322,32 @@ impl AudioFilter {
                 output_gain,
                 env,
                 buf,
+                sidechain,
             } => {
-                env.analyze(planes, buf);
+                // compressor sidechain: the envelope follows another source
+                let used = sidechain.as_ref().is_some_and(|name| {
+                    SIDECHAIN.with(|sc| {
+                        let sc = sc.borrow();
+                        let Some(src) = sc.get(name) else {
+                            return false;
+                        };
+                        let mut tmp: Vec<Vec<f32>> = src
+                            .iter()
+                            .map(|p| {
+                                let mut v = p[p.len().saturating_sub(n)..].to_vec();
+                                v.resize(n, 0.0);
+                                v
+                            })
+                            .collect();
+                        let mut refs: Vec<&mut [f32]> =
+                            tmp.iter_mut().map(|v| v.as_mut_slice()).collect();
+                        env.analyze(&mut refs, buf);
+                        true
+                    })
+                });
+                if !used {
+                    env.analyze(planes, buf);
+                }
                 for i in 0..n {
                     let env_db = mul_to_db(buf[i]).max(-120.0);
                     let gain_db = dyn_gain(*mode, env_db, *threshold, *ratio, *knee);
@@ -380,6 +411,32 @@ impl AudioFilter {
             }
         }
     }
+}
+
+thread_local! {
+    /// Latest output of every source on the audio thread, for compressor
+    /// sidechains (OBS: obs_source_add_audio_capture_callback on the
+    /// sidechain source). MEMORY: buffers are reused tick to tick.
+    static SIDECHAIN: std::cell::RefCell<std::collections::HashMap<String, Vec<Vec<f32>>>> =
+        Default::default();
+}
+
+/// Record a source's processed audio (planar, one tick) for sidechains.
+pub fn store_sidechain(name: &str, planes: &[&[f32]]) {
+    SIDECHAIN.with(|sc| {
+        let mut sc = sc.borrow_mut();
+        let e = sc.entry(name.to_string()).or_default();
+        e.resize_with(planes.len(), Vec::new);
+        for (d, s) in e.iter_mut().zip(planes) {
+            d.clear();
+            d.extend_from_slice(s);
+        }
+    });
+}
+
+/// Forget sources that no longer exist.
+pub fn retain_sidechains(keep: &dyn Fn(&str) -> bool) {
+    SIDECHAIN.with(|sc| sc.borrow_mut().retain(|k, _| keep(k)));
 }
 
 thread_local! {
@@ -467,6 +524,25 @@ impl AudioFilterChain {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compressor_follows_sidechain() {
+        let set = json!({"threshold": -20.0, "ratio": 10.0, "attack_time": 1, "release_time": 50, "sidechain_source": "Mic"});
+        let mut f = AudioFilter::new("compressor_filter", set.as_object().unwrap(), 48_000);
+        // quiet main signal, loud sidechain -> ducked
+        let loud = vec![0.9f32; 1024];
+        store_sidechain("Mic", &[&loud]);
+        let mut a = vec![0.05f32; 1024];
+        f.process(&mut [&mut a[..]]);
+        assert!(a[1000] < 0.02, "ducked: {}", a[1000]);
+        // silent sidechain -> untouched
+        let quiet = vec![0.0f32; 1024];
+        store_sidechain("Mic", &[&quiet]);
+        let mut f = AudioFilter::new("compressor_filter", set.as_object().unwrap(), 48_000);
+        let mut b = vec![0.05f32; 1024];
+        f.process(&mut [&mut b[..]]);
+        assert!((b[1000] - 0.05).abs() < 1e-4);
+    }
 
     fn filt(id: &str, s: Value) -> AudioFilter {
         AudioFilter::new(id, s.as_object().unwrap(), 48_000)

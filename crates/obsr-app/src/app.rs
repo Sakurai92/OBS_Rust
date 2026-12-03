@@ -1889,6 +1889,87 @@ impl App {
                 ui.close();
             }
         });
+        // groups (OBSBasic::GroupItems / UngroupItems / move into group)
+        let (is_group, groups) = {
+            let c = self.engine.shared.collection.lock();
+            let sc = c.scene(&c.current_scene);
+            let src = sc
+                .and_then(|s| s.items.iter().find(|i| i.id == id))
+                .map(|i| i.source.clone());
+            let is_group = src
+                .as_ref()
+                .and_then(|n| c.source(n))
+                .map(|s| s.kind == SourceKind::Group)
+                .unwrap_or(false);
+            let groups: Vec<String> = sc
+                .map(|s| {
+                    s.items
+                        .iter()
+                        .filter(|i| {
+                            i.id != id
+                                && c.source(&i.source)
+                                    .map(|x| x.kind == SourceKind::Group)
+                                    .unwrap_or(false)
+                        })
+                        .map(|i| i.source.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (is_group, groups)
+        };
+        if is_group {
+            if ui.button("グループ解除").clicked() {
+                self.with_coll(|c| {
+                    let cur = c.current_scene.clone();
+                    c.ungroup(&cur, id);
+                });
+                self.selected_item = None;
+                ui.close();
+            }
+        } else {
+            if ui.button("グループ化").clicked() {
+                self.with_coll(|c| {
+                    let mut n = 1;
+                    while c.source(&format!("グループ {n}")).is_some() {
+                        n += 1;
+                    }
+                    let cur = c.current_scene.clone();
+                    c.group_items(&cur, &[id], &format!("グループ {n}"));
+                });
+                self.selected_item = None;
+                ui.close();
+            }
+            if !groups.is_empty() {
+                ui.menu_button("グループに移動", |ui| {
+                    for g in &groups {
+                        if ui.button(g).clicked() {
+                            self.with_coll(|c| {
+                                let cur = c.current_scene.clone();
+                                let Some(it) = c
+                                    .scene(&cur)
+                                    .and_then(|s| s.items.iter().find(|i| i.id == id))
+                                    .cloned()
+                                else {
+                                    return;
+                                };
+                                if let Some(gs) = c.scene_mut(g) {
+                                    let mut it = it;
+                                    it.id = gs.next_id;
+                                    gs.next_id += 1;
+                                    it.last_width = u32::MAX;
+                                    gs.items.push(it);
+                                }
+                                if let Some(s) = c.scene_mut(&cur) {
+                                    s.remove(id);
+                                }
+                            });
+                            self.selected_item = None;
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
         if ui.button("削除").clicked() {
             self.with_coll(|c| {
                 let cur = c.current_scene.clone();
