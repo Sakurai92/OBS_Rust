@@ -2230,6 +2230,17 @@ impl App {
                                     .desired_width(320.0),
                             );
                             ui.end_row();
+                            ui.label("配信遅延");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut p.delay_enable, "有効");
+                                ui.add_enabled(
+                                    p.delay_enable,
+                                    egui::DragValue::new(&mut p.delay_sec)
+                                        .range(1..=1800)
+                                        .suffix(" 秒"),
+                                );
+                            });
+                            ui.end_row();
                         }
                         1 => {
                             ui.label("映像エンコーダ");

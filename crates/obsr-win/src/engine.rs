@@ -184,7 +184,17 @@ impl Engine {
                 } else {
                     format!("{}/{}", p.stream_server.trim_end_matches('/'), p.stream_key)
                 };
-                (Target::Stream { url }, None)
+                if p.delay_enable && p.delay_sec > 0 {
+                    (
+                        Target::DelayedStream {
+                            url,
+                            delay_sec: p.delay_sec,
+                        },
+                        None,
+                    )
+                } else {
+                    (Target::Stream { url }, None)
+                }
             }
             OutputKind::ReplayBuffer => {
                 let dir = replay_dir();

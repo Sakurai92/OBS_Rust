@@ -87,6 +87,9 @@ pub enum Target {
     /// (port of replay-buffer behaviour of obs-ffmpeg-mux.c; MEMORY: kept on
     /// disk instead of an in-RAM packet queue).
     Segments { dir: PathBuf, wrap: u32 },
+    /// Stream with delay (port of obs-output-delay.c): encoded MPEG-TS is
+    /// held for `delay_sec` before a relay ffmpeg sends it to `url`.
+    DelayedStream { url: String, delay_sec: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +253,9 @@ impl OutputConfig {
                 );
                 a.push(dir.join("seg%05d.ts").display().to_string());
             }
+            Target::DelayedStream { .. } => {
+                a.extend(["-f", "mpegts", "pipe:1"].iter().map(|s| s.to_string()));
+            }
             Target::Stream { url } => {
                 let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
                     "mpegts"
@@ -303,9 +309,17 @@ impl FfmpegOutput {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let mut cmd = Command::new(&cfg.ffmpeg);
+        let delayed = match &cfg.target {
+            Target::DelayedStream { url, delay_sec } => Some((url.clone(), *delay_sec)),
+            _ => None,
+        };
         cmd.args(cfg.args(port))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if delayed.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -332,6 +346,9 @@ impl FfmpegOutput {
                     }
                 }
             });
+        }
+        if let (Some((url, delay)), Some(out)) = (delayed, child.stdout.take()) {
+            spawn_delay_relay(&cfg.ffmpeg, url, delay, out)?;
         }
         let stdin = child.stdin.take();
         // ffmpeg connects to the audio socket as its first input.
@@ -449,6 +466,95 @@ impl FfmpegOutput {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Holds encoded MPEG-TS for `delay` seconds, then forwards it to a relay
+/// ffmpeg that remuxes to the stream URL. On end of input the remaining data
+/// is still sent after its delay (OBS: "preserve stream cutoff point").
+fn spawn_delay_relay(
+    ffmpeg: &std::path::Path,
+    url: String,
+    delay: u32,
+    mut src: std::process::ChildStdout,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
+        "mpegts"
+    } else {
+        "flv"
+    };
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        "-c",
+        "copy",
+        "-f",
+        fmt,
+        &url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut relay = cmd.spawn()?;
+    let mut sink = relay.stdin.take();
+    let queue = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::<(
+        std::time::Instant,
+        Vec<u8>,
+    )>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let (q2, d2) = (queue.clone(), done.clone());
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = src.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            q2.lock()
+                .push_back((std::time::Instant::now(), buf[..n].to_vec()));
+        }
+        d2.store(true, Ordering::Relaxed);
+    });
+    std::thread::spawn(move || {
+        let delay = Duration::from_secs(delay as u64);
+        loop {
+            let next = {
+                let mut q = queue.lock();
+                match q.front() {
+                    Some((t, _)) if t.elapsed() >= delay => q.pop_front(),
+                    _ => None,
+                }
+            };
+            match next {
+                Some((_, data)) => {
+                    if let Some(w) = sink.as_mut() {
+                        if w.write_all(&data).is_err() {
+                            sink = None;
+                        }
+                    }
+                }
+                None => {
+                    if done.load(Ordering::Relaxed) && queue.lock().is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        drop(sink);
+        let _ = relay.wait();
+    });
+    Ok(())
 }
 
 /// Save the newest `seconds` of replay segments to `out` (stream copy).
@@ -621,5 +727,79 @@ mod tests {
         let s = String::from_utf8_lossy(&probe.stdout);
         assert!(s.contains("video") && s.contains("audio"), "{s}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+    /// Stream delay + replay segments end-to-end with real ffmpeg (skipped if missing).
+    #[test]
+    fn delayed_stream_and_replay() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("obsr-delay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |target: Target| {
+            let cfg = OutputConfig {
+                ffmpeg: "ffmpeg".into(),
+                target,
+                width: 160,
+                height: 120,
+                fps_num: 30,
+                fps_den: 1,
+                sample_rate: 48000,
+                channels: 2,
+                encoder: VideoEncoder::X264,
+                video_bitrate_kbps: 300,
+                audio_bitrate_kbps: 96,
+            };
+            let out = FfmpegOutput::start(&cfg).unwrap();
+            let y = vec![100u8; 160 * 120];
+            let uv = vec![128u8; 160 * 60];
+            let tone = vec![0.1f32; 2 * AUDIO_OUTPUT_FRAMES];
+            let o2 = out.clone();
+            let a = std::thread::spawn(move || {
+                for _ in 0..141 {
+                    o2.write_audio(&tone);
+                }
+            });
+            for _ in 0..90 {
+                out.write_video(&[y.clone(), uv.clone()]);
+            }
+            a.join().unwrap();
+            out.stop();
+        };
+        let flv = dir.join("delayed.flv");
+        let t0 = std::time::Instant::now();
+        run(Target::DelayedStream {
+            url: flv.display().to_string(),
+            delay_sec: 1,
+        });
+        // relay finishes after the delay
+        for _ in 0..100 {
+            if std::fs::metadata(&flv)
+                .map(|m| m.len() > 1000)
+                .unwrap_or(false)
+                && t0.elapsed().as_secs() >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(std::fs::metadata(&flv).unwrap().len() > 1000);
+
+        let seg = dir.join("seg");
+        std::fs::create_dir_all(&seg).unwrap();
+        run(Target::Segments {
+            dir: seg.clone(),
+            wrap: 10,
+        });
+        let replay = dir.join("replay.mkv");
+        save_replay(std::path::Path::new("ffmpeg"), &seg, 5, &replay).unwrap();
+        assert!(std::fs::metadata(&replay).unwrap().len() > 1000);
     }
 }

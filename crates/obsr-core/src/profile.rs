@@ -82,6 +82,9 @@ pub struct Profile {
     pub stream_key: String,
     /// basic.ini [Hotkeys]: frontend hotkey name -> JSON `{"bindings":[...]}`.
     pub hotkeys: BTreeMap<String, String>,
+    /// [Output] DelayEnable / DelaySec (Settings > Advanced > Stream Delay)
+    pub delay_enable: bool,
+    pub delay_sec: u32,
 }
 
 impl Default for Profile {
@@ -106,6 +109,8 @@ impl Default for Profile {
             stream_server: String::new(),
             stream_key: String::new(),
             hotkeys: BTreeMap::new(),
+            delay_enable: false,
+            delay_sec: 20,
         }
     }
 }
@@ -114,6 +119,11 @@ impl Profile {
     /// Read the keys OBS writes to basic.ini. `service` is the profile's service.json if present.
     pub fn from_ini(ini: &Ini, service: Option<&serde_json::Value>) -> Self {
         let mut p = Profile::default();
+        p.delay_enable = ini
+            .get("Output", "DelayEnable")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        p.delay_sec = ini.get_u32("Output", "DelaySec").unwrap_or(20);
         if let Some(h) = ini.sections.get("Hotkeys") {
             p.hotkeys = h.clone();
         }
@@ -232,6 +242,8 @@ impl Profile {
         ini.set("SimpleOutput", "ABitrate", self.audio_bitrate_kbps);
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
+        ini.set("Output", "DelayEnable", self.delay_enable);
+        ini.set("Output", "DelaySec", self.delay_sec);
         for (k, v) in &self.hotkeys {
             ini.set("Hotkeys", k, v);
         }
