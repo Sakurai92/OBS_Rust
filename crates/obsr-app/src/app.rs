@@ -69,6 +69,8 @@ struct App {
     paths: Paths,
     preview: Option<TextureHandle>,
     preview_serial: u64,
+    program_tex: Option<TextureHandle>,
+    program_serial: u64,
     selected_item: Option<i64>,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
@@ -98,6 +100,8 @@ impl App {
             paths,
             preview: None,
             preview_serial: 0,
+            program_tex: None,
+            program_serial: 0,
             selected_item: None,
             drag: None,
             settings: None,
@@ -169,9 +173,17 @@ impl App {
                 "OBSBasic.StopStreaming" | "OBSBasic.ForceStopStreaming" if st => {
                     self.toggle_output(OutputKind::Streaming)
                 }
+                "OBSBasic.Transition" if self.studio() => {
+                    let ps = self.engine.shared.collection.lock().current_scene.clone();
+                    self.engine.transition_to(&ps);
+                }
                 _ => {
                     if let Some(scene) = e.strip_prefix("OBSBasic.SelectScene:") {
-                        self.engine.transition_to(scene);
+                        let sc = scene.to_string();
+                        self.with_coll(|c| c.current_scene = sc.clone());
+                        if !self.studio() {
+                            self.engine.transition_to(&sc);
+                        }
                     }
                 }
             }
@@ -258,8 +270,64 @@ impl App {
     // ------------------------------------------------------------ preview
 
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        if self.studio() {
+            ui.columns(2, |cols| {
+                cols[0].label("プレビュー");
+                self.edit_preview(&mut cols[0]);
+                cols[1].label("番組");
+                self.program_view(&mut cols[1]);
+            });
+            return;
+        }
+        self.edit_preview(ui);
+    }
+
+    fn studio(&self) -> bool {
+        self.engine
+            .shared
+            .studio_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Program output in studio mode (read-only).
+    fn program_view(&mut self, ui: &mut egui::Ui) {
+        let p = self.engine.shared.preview.lock().clone();
+        if p.width > 0
+            && p.rgba.len() == (p.width * p.height * 4) as usize
+            && p.serial != self.program_serial
+        {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [p.width as usize, p.height as usize],
+                &p.rgba,
+            );
+            match &mut self.program_tex {
+                Some(t) => t.set(img, TextureOptions::LINEAR),
+                None => {
+                    self.program_tex = Some(ui.ctx().load_texture(
+                        "program",
+                        img,
+                        TextureOptions::LINEAR,
+                    ))
+                }
+            }
+            self.program_serial = p.serial;
+        }
+        let avail = ui.available_size();
+        let ar = p.height.max(1) as f32 / p.width.max(1) as f32;
+        let w = avail.x.min(avail.y / ar.max(0.01));
+        if let Some(t) = &self.program_tex {
+            ui.image((t.id(), EVec2::new(w, w * ar)));
+        }
+    }
+
+    fn edit_preview(&mut self, ui: &mut egui::Ui) {
+        let studio = self.studio();
         let (fw, fh, rgba, serial) = {
-            let p = self.engine.shared.preview.lock();
+            let p = if studio {
+                self.engine.shared.studio_preview.lock()
+            } else {
+                self.engine.shared.preview.lock()
+            };
             if p.serial != self.preview_serial {
                 (p.width, p.height, Some(p.rgba.clone()), p.serial)
             } else {
@@ -436,7 +504,9 @@ impl App {
                     let r = ui.selectable_label(*name == current, name);
                     if r.clicked() && *name != current {
                         self.with_coll(|c| c.current_scene = name.clone());
-                        self.engine.transition_to(name);
+                        if !self.studio() {
+                            self.engine.transition_to(name);
+                        }
                         self.selected_item = None;
                     }
                     r.context_menu(|ui| {
@@ -882,20 +952,166 @@ impl App {
             let c = self.engine.shared.collection.lock();
             (c.current_transition.clone(), c.transition_duration_ms)
         };
-        let label = |n: &str| {
-            if n == "Cut" {
-                "カット"
-            } else {
-                "フェード"
-            }
+        let label = |n: &str| match n {
+            "Cut" => "カット".to_string(),
+            "Fade" => "フェード".to_string(),
+            x => x.to_string(),
         };
+        let custom: Vec<String> = self
+            .engine
+            .shared
+            .collection
+            .lock()
+            .transitions
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
         let before = (cur.clone(), dur);
         egui::ComboBox::from_id_salt("transition")
             .selected_text(label(&cur))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut cur, "Fade".to_string(), "フェード");
                 ui.selectable_value(&mut cur, "Cut".to_string(), "カット");
+                for n in &custom {
+                    if n != "Fade" && n != "Cut" {
+                        ui.selectable_value(&mut cur, n.clone(), n);
+                    }
+                }
             });
+        ui.menu_button("＋ トランジションを追加", |ui| {
+            for (id, l) in [
+                ("swipe_transition", "スワイプ"),
+                ("slide_transition", "スライド"),
+                ("fade_to_color_transition", "色へフェード"),
+            ] {
+                if ui.button(l).clicked() {
+                    let mut name = l.to_string();
+                    let mut k = 2;
+                    while custom.contains(&name) {
+                        name = format!("{l} {k}");
+                        k += 1;
+                    }
+                    let n2 = name.clone();
+                    self.with_coll(|c| {
+                        c.transitions.push(obsr_core::collection::Transition {
+                            id: id.into(),
+                            name: n2,
+                            settings: Default::default(),
+                        })
+                    });
+                    cur = name;
+                    ui.close();
+                }
+            }
+        });
+        let tsel = self
+            .engine
+            .shared
+            .collection
+            .lock()
+            .transitions
+            .iter()
+            .find(|t| t.name == cur)
+            .cloned();
+        if let Some(t) = tsel {
+            let mut st = t.settings.clone();
+            match t.id.as_str() {
+                "swipe_transition" | "slide_transition" => {
+                    let d = st
+                        .get("direction")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("left")
+                        .to_string();
+                    egui::ComboBox::from_label("方向")
+                        .selected_text(&d)
+                        .show_ui(ui, |ui| {
+                            for (v, l) in [
+                                ("left", "左"),
+                                ("right", "右"),
+                                ("up", "上"),
+                                ("down", "下"),
+                            ] {
+                                if ui.selectable_label(d == v, l).clicked() {
+                                    st.insert("direction".into(), v.into());
+                                }
+                            }
+                        });
+                    if t.id == "swipe_transition" {
+                        let mut si = st
+                            .get("swipe_in")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if ui.checkbox(&mut si, "スワイプイン").changed() {
+                            st.insert("swipe_in".into(), si.into());
+                        }
+                    }
+                }
+                "fade_to_color_transition" => {
+                    let v = st
+                        .get("color")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0xFF000000) as u32;
+                    let mut c = Color32::from_rgb(
+                        (v & 0xff) as u8,
+                        (v >> 8 & 0xff) as u8,
+                        (v >> 16 & 0xff) as u8,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("色");
+                        if ui.color_edit_button_srgba(&mut c).changed() {
+                            let [r, g, b, _] = c.to_srgba_unmultiplied();
+                            st.insert(
+                                "color".into(),
+                                ((0xFF00_0000u32 | (b as u32) << 16 | (g as u32) << 8 | r as u32)
+                                    as i64)
+                                    .into(),
+                            );
+                        }
+                    });
+                    let mut sp = st
+                        .get("switch_point")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(50);
+                    if ui
+                        .add(egui::Slider::new(&mut sp, 0..=100).text("切替点 (%)"))
+                        .changed()
+                    {
+                        st.insert("switch_point".into(), sp.into());
+                    }
+                }
+                _ => {}
+            }
+            if st != t.settings {
+                let n = t.name.clone();
+                self.with_coll(|c| {
+                    if let Some(x) = c.transitions.iter_mut().find(|x| x.name == n) {
+                        x.settings = st;
+                    }
+                });
+            }
+        }
+        // studio mode (OBSBasic::SetPreviewProgramMode)
+        let mut studio = self.studio();
+        if ui.toggle_value(&mut studio, "スタジオモード").changed() {
+            self.engine
+                .shared
+                .studio_mode
+                .store(studio, std::sync::atomic::Ordering::Relaxed);
+            if !studio {
+                let prog = self
+                    .engine
+                    .shared
+                    .collection
+                    .lock()
+                    .current_program_scene
+                    .clone();
+                self.with_coll(|c| c.current_scene = prog);
+            }
+        }
+        if studio && ui.button("トランジション ▶").clicked() {
+            let ps = self.engine.shared.collection.lock().current_scene.clone();
+            self.engine.transition_to(&ps);
+        }
         ui.horizontal(|ui| {
             ui.label("期間");
             ui.add(
@@ -1487,30 +1703,59 @@ fn install_japanese_font(ctx: &egui::Context) {
 /// Properties of the Text (GDI+) source (obs-text.cpp get_properties).
 fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::{json, Value};
-    let mut from_file = s.get("read_from_file").and_then(|v| v.as_bool()).unwrap_or(false);
-    if ui.checkbox(&mut from_file, "ファイルから読み取り").changed() {
+    let mut from_file = s
+        .get("read_from_file")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if ui
+        .checkbox(&mut from_file, "ファイルから読み取り")
+        .changed()
+    {
         s.insert("read_from_file".into(), from_file.into());
     }
     if from_file {
-        let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cur = s
+            .get("file")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         ui.horizontal(|ui| {
-            ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
+            ui.label(if cur.is_empty() {
+                "（未選択）"
+            } else {
+                &cur
+            });
             if ui.button("参照").clicked() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("テキスト", &["txt"]).pick_file() {
+                if let Some(f) = rfd::FileDialog::new()
+                    .add_filter("テキスト", &["txt"])
+                    .pick_file()
+                {
                     s.insert("file".into(), f.display().to_string().into());
                 }
             }
         });
     } else {
-        let mut t = s.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut t = s
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         ui.label("テキスト");
         if ui.text_edit_multiline(&mut t).changed() {
             s.insert("text".into(), t.into());
         }
     }
-    let mut font = s.get("font").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let mut font = s
+        .get("font")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
     let before = font.clone();
-    let mut face = font.get("face").and_then(|v| v.as_str()).unwrap_or("Arial").to_string();
+    let mut face = font
+        .get("face")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Arial")
+        .to_string();
     let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(36);
     let mut flags = font.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
     ui.horizontal(|ui| {
@@ -1518,7 +1763,10 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
         if ui.text_edit_singleline(&mut face).changed() {
             font.insert("face".into(), face.clone().into());
         }
-        if ui.add(egui::DragValue::new(&mut size).range(1..=1024)).changed() {
+        if ui
+            .add(egui::DragValue::new(&mut size).range(1..=1024))
+            .changed()
+        {
             font.insert("size".into(), size.into());
         }
     });
@@ -1535,41 +1783,78 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
         font.entry("style").or_insert(json!("Regular"));
         s.insert("font".into(), Value::Object(font));
     }
-    let color_row = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, ck: &str, ok: &str, label: &str, dc: i64, dop: i64| {
+    let color_row = |ui: &mut egui::Ui,
+                     s: &mut serde_json::Map<String, serde_json::Value>,
+                     ck: &str,
+                     ok: &str,
+                     label: &str,
+                     dc: i64,
+                     dop: i64| {
         ui.horizontal(|ui| {
             ui.label(label);
             let v = s.get(ck).and_then(|v| v.as_i64()).unwrap_or(dc) as u32;
-            let mut c = Color32::from_rgb((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8);
+            let mut c = Color32::from_rgb(
+                (v & 0xff) as u8,
+                (v >> 8 & 0xff) as u8,
+                (v >> 16 & 0xff) as u8,
+            );
             if ui.color_edit_button_srgba(&mut c).changed() {
                 let [r, g, b, _] = c.to_srgba_unmultiplied();
-                s.insert(ck.into(), (((b as u32) << 16 | (g as u32) << 8 | r as u32) as i64).into());
+                s.insert(
+                    ck.into(),
+                    (((b as u32) << 16 | (g as u32) << 8 | r as u32) as i64).into(),
+                );
             }
             let mut op = s.get(ok).and_then(|v| v.as_i64()).unwrap_or(dop);
-            if ui.add(egui::Slider::new(&mut op, 0..=100).text("不透明度")).changed() {
+            if ui
+                .add(egui::Slider::new(&mut op, 0..=100).text("不透明度"))
+                .changed()
+            {
                 s.insert(ok.into(), op.into());
             }
         });
     };
     color_row(ui, s, "color", "opacity", "色", 0xFFFFFF, 100);
     color_row(ui, s, "bk_color", "bk_opacity", "背景色", 0, 0);
-    let mut align = s.get("align").and_then(|v| v.as_str()).unwrap_or("left").to_string();
-    egui::ComboBox::from_label("配置").selected_text(match align.as_str() { "center" => "中央", "right" => "右", _ => "左" }).show_ui(ui, |ui| {
-        for (v, l) in [("left", "左"), ("center", "中央"), ("right", "右")] {
-            if ui.selectable_label(align == v, l).clicked() {
-                align = v.into();
-                s.insert("align".into(), v.into());
+    let mut align = s
+        .get("align")
+        .and_then(|v| v.as_str())
+        .unwrap_or("left")
+        .to_string();
+    egui::ComboBox::from_label("配置")
+        .selected_text(match align.as_str() {
+            "center" => "中央",
+            "right" => "右",
+            _ => "左",
+        })
+        .show_ui(ui, |ui| {
+            for (v, l) in [("left", "左"), ("center", "中央"), ("right", "右")] {
+                if ui.selectable_label(align == v, l).clicked() {
+                    align = v.into();
+                    s.insert("align".into(), v.into());
+                }
             }
-        }
-    });
+        });
     let mut outline = s.get("outline").and_then(|v| v.as_bool()).unwrap_or(false);
     if ui.checkbox(&mut outline, "輪郭").changed() {
         s.insert("outline".into(), outline.into());
     }
     if outline {
         let mut sz = s.get("outline_size").and_then(|v| v.as_i64()).unwrap_or(2);
-        if ui.add(egui::Slider::new(&mut sz, 1..=20).text("輪郭のサイズ")).changed() {
+        if ui
+            .add(egui::Slider::new(&mut sz, 1..=20).text("輪郭のサイズ"))
+            .changed()
+        {
             s.insert("outline_size".into(), sz.into());
         }
-        color_row(ui, s, "outline_color", "outline_opacity", "輪郭の色", 0xFFFFFF, 100);
+        color_row(
+            ui,
+            s,
+            "outline_color",
+            "outline_opacity",
+            "輪郭の色",
+            0xFFFFFF,
+            100,
+        );
     }
 }

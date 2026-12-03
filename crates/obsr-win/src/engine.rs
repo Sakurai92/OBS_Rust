@@ -80,6 +80,9 @@ pub struct Shared {
     /// Frontend hotkey presses for the UI thread ("OBSBasic.StartRecording",
     /// "OBSBasic.SelectScene:<scene>", ...). Drained by the app each frame.
     pub hotkey_events: Mutex<Vec<String>>,
+    /// Studio mode on: the graphics thread also renders `current_scene`.
+    pub studio_mode: AtomicBool,
+    pub studio_preview: Mutex<PreviewFrame>,
 }
 
 pub struct Engine {
@@ -103,6 +106,8 @@ impl Engine {
             mixer: Mutex::new(None),
             transition: Mutex::new(None),
             hotkey_events: Mutex::new(Vec::new()),
+            studio_mode: AtomicBool::new(false),
+            studio_preview: Mutex::new(PreviewFrame::default()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -410,6 +415,47 @@ fn flatten(
     }
 }
 
+type TexT = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+fn to_items<'a>(
+    flat: &'a [Flat],
+    frames: &'a HashMap<&str, (TexT, u32, u32)>,
+    image_frames: &'a HashMap<String, (TexT, u32, u32)>,
+) -> Vec<DrawItem<'a>> {
+    let time = now_ns() as f64 / 1e9;
+    flat.iter()
+        .filter(|f| f.opacity > 0.0)
+        .filter_map(|f| {
+            let source = if let Some((rgba, w, h)) = f.color {
+                DrawSource::Color {
+                    rgba,
+                    width: w,
+                    height: h,
+                }
+            } else {
+                let (t, w, h) = frames
+                    .get(f.source.as_str())
+                    .or_else(|| image_frames.get(&f.source))?;
+                DrawSource::Texture {
+                    texture: t,
+                    width: *w,
+                    height: *h,
+                }
+            };
+            Some(DrawItem {
+                source,
+                transform: f.transform,
+                crop: f.crop,
+                filter: f.filter,
+                blend: f.blend,
+                opacity: f.opacity,
+                effect: f.effect.as_ref(),
+                time,
+            })
+        })
+        .collect()
+}
+
 fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     crate::wasapi::com_init();
     let dev = Device::new()?;
@@ -483,7 +529,11 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             images.retain(|k, _| used.contains(k));
             // text sources: re-render only when the style changes
             let mut live = Vec::new();
-            for src in c.sources.iter().filter(|s| s.id.starts_with("text_gdiplus") || s.id.starts_with("text_ft2")) {
+            for src in c
+                .sources
+                .iter()
+                .filter(|s| s.id.starts_with("text_gdiplus") || s.id.starts_with("text_ft2"))
+            {
                 let st = crate::text::TextStyle::from_settings(&src.settings);
                 let e = texts.entry(src.name.clone()).or_insert((st.clone(), None));
                 if e.1.is_none() || e.0 != st {
@@ -651,38 +701,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             .iter()
             .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame()).map(|f| (k.as_str(), f)))
             .collect();
-        let items: Vec<DrawItem> = flat
-            .iter()
-            .filter(|f| f.opacity > 0.0)
-            .filter_map(|f| {
-                let source = if let Some((rgba, w, h)) = f.color {
-                    DrawSource::Color {
-                        rgba,
-                        width: w,
-                        height: h,
-                    }
-                } else {
-                    let (t, w, h) = frames
-                        .get(f.source.as_str())
-                        .or_else(|| image_frames.get(&f.source))?;
-                    DrawSource::Texture {
-                        texture: t,
-                        width: *w,
-                        height: *h,
-                    }
-                };
-                Some(DrawItem {
-                    source,
-                    transform: f.transform,
-                    crop: f.crop,
-                    filter: f.filter,
-                    blend: f.blend,
-                    opacity: f.opacity,
-                    effect: f.effect.as_ref(),
-                    time: now_ns() as f64 / 1e9,
-                })
-            })
-            .collect();
+        let items = to_items(&flat, &frames, &image_frames);
         comp.render_scene(&items)?;
         drop(items);
         let live: Vec<_> = frames.values().map(|(t, _, _)| t.clone()).collect();
@@ -711,6 +730,35 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 rgba,
                 serial: preview_serial,
             };
+            // studio mode: render the preview scene into the (already
+            // converted) canvas and read it back separately
+            if shared.studio_mode.load(Ordering::Relaxed) {
+                let mut pf = Vec::new();
+                {
+                    let mut c = shared.collection.lock();
+                    let ps = c.current_scene.clone();
+                    flatten(
+                        &mut c,
+                        &ps,
+                        Affine2::IDENTITY,
+                        1.0,
+                        &sizes,
+                        canvas,
+                        0,
+                        &mut pf,
+                    );
+                }
+                let items = to_items(&pf, &frames, &image_frames);
+                comp.render_scene(&items)?;
+                drop(items);
+                let (w, h, rgba) = comp.preview(960)?;
+                *shared.studio_preview.lock() = PreviewFrame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    serial: preview_serial,
+                };
+            }
         }
 
         // ---- stats
