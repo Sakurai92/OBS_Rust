@@ -393,6 +393,9 @@ mod tests {
     }
 
     fn find_hook_dll() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("OBSR_HOOK_DLL").map(PathBuf::from) {
+            return p.exists().then_some(p);
+        }
         let exe = std::env::current_exe().ok()?;
         let deps = exe.parent()?;
         [

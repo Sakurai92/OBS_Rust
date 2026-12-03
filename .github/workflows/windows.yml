@@ -15,10 +15,14 @@ jobs:
       - name: Install ffmpeg (for output tests)
         run: choco install ffmpeg -y --no-progress
       - name: Build hook DLL (used by the game capture test)
-        run: cargo build -p obsr-hook --release
+        run: |
+          cargo build -p obsr-hook --release
+          New-Item -ItemType Directory -Force hookbin | Out-Null
+          Copy-Item target/release/obsr_hook.dll hookbin/
       - name: Test
         env:
           OBSR_REQUIRE_D3D: "1"
+          OBSR_HOOK_DLL: ${{ github.workspace }}\hookbin\obsr_hook.dll
         run: cargo test --workspace --release
       - name: Build
         run: cargo build --workspace --release

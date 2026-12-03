@@ -1,0 +1,363 @@
+//! Tools → Scripts (frontend/forms/OBSBasic scripts-tool): load .lua files,
+//! show their properties and drive timers / frontend events.
+
+use super::App;
+use eframe::egui;
+use obsr_core::scripting::{events, FrontendHost, PropKind, Script};
+use obsr_core::SceneCollection;
+use obsr_win::engine::OutputKind;
+use serde_json::{Map, Value};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub enum Req {
+    Output(OutputKind, bool),
+    ReplaySave,
+    Program(String),
+}
+
+pub struct Host {
+    coll: Arc<obsr_win::engine::Shared>,
+    active: Cell<[bool; 3]>,
+    studio: Cell<bool>,
+    reqs: RefCell<Vec<Req>>,
+}
+
+fn kind(w: &str) -> OutputKind {
+    match w {
+        "streaming" => OutputKind::Streaming,
+        "recording" => OutputKind::Recording,
+        _ => OutputKind::ReplayBuffer,
+    }
+}
+fn idx(k: OutputKind) -> usize {
+    match k {
+        OutputKind::Streaming => 0,
+        OutputKind::Recording => 1,
+        OutputKind::ReplayBuffer => 2,
+    }
+}
+
+impl FrontendHost for Host {
+    fn collection(&self) -> parking_lot::MutexGuard<'_, SceneCollection> {
+        self.coll.collection.lock()
+    }
+    fn output_active(&self, w: &str) -> bool {
+        self.active.get()[idx(kind(w))]
+    }
+    fn output_set(&self, w: &str, on: bool) {
+        self.reqs.borrow_mut().push(Req::Output(kind(w), on));
+    }
+    fn replay_save(&self) {
+        self.reqs.borrow_mut().push(Req::ReplaySave);
+    }
+    fn set_program_scene(&self, s: &str) {
+        self.reqs.borrow_mut().push(Req::Program(s.to_string()));
+    }
+    fn studio_mode(&self) -> bool {
+        self.studio.get()
+    }
+}
+
+#[derive(Default)]
+pub struct Scripts {
+    pub open: bool,
+    host: Option<Rc<Host>>,
+    pub list: Vec<Script>,
+    selected: usize,
+    last: Option<Instant>,
+    prev_active: [bool; 3],
+    prev_scene: String,
+    prev_studio: bool,
+    log: Vec<String>,
+}
+
+impl App {
+    fn script_host(&mut self) -> Rc<Host> {
+        let coll = self.engine.shared.clone();
+        self.scripts
+            .host
+            .get_or_insert_with(|| {
+                Rc::new(Host {
+                    coll,
+                    active: Cell::new([false; 3]),
+                    studio: Cell::new(false),
+                    reqs: RefCell::new(Vec::new()),
+                })
+            })
+            .clone()
+    }
+
+    /// Load the scripts stored in the current collection.
+    pub(super) fn scripts_load(&mut self) {
+        for s in &mut self.scripts.list {
+            s.unload();
+        }
+        self.scripts.list.clear();
+        let saved = obsr_core::scripting::saved_scripts(&self.engine.shared.collection.lock());
+        let host = self.script_host();
+        for (p, settings) in saved {
+            self.scripts.list.push(Script::load(&p, settings, host.clone()));
+        }
+    }
+
+    pub(super) fn scripts_store(&mut self) {
+        let v: Vec<(String, Map<String, Value>)> = self
+            .scripts
+            .list
+            .iter_mut()
+            .map(|s| (s.path.clone(), s.save()))
+            .collect();
+        if v.is_empty() && obsr_core::scripting::saved_scripts(&self.engine.shared.collection.lock()).is_empty() {
+            return;
+        }
+        obsr_core::scripting::store_scripts(&mut self.engine.shared.collection.lock(), &v);
+    }
+
+    pub(super) fn scripts_tick(&mut self) {
+        if self.scripts.list.is_empty() {
+            return;
+        }
+        let host = self.script_host();
+        let act = [
+            self.engine.is_active(OutputKind::Streaming),
+            self.engine.is_active(OutputKind::Recording),
+            self.engine.is_active(OutputKind::ReplayBuffer),
+        ];
+        host.active.set(act);
+        host.studio.set(self.studio());
+        // frontend events from state changes
+        let mut evs = Vec::new();
+        let p = self.scripts.prev_active;
+        for (i, (on, off)) in [
+            (events::STREAMING_STARTED, events::STREAMING_STOPPED),
+            (events::RECORDING_STARTED, events::RECORDING_STOPPED),
+            (events::REPLAY_BUFFER_STARTED, events::REPLAY_BUFFER_STOPPED),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if act[i] != p[i] {
+                evs.push(if act[i] { on } else { off });
+            }
+        }
+        self.scripts.prev_active = act;
+        let scene = self.engine.shared.collection.lock().current_program_scene.clone();
+        if scene != self.scripts.prev_scene {
+            if !self.scripts.prev_scene.is_empty() {
+                evs.push(events::SCENE_CHANGED);
+            }
+            self.scripts.prev_scene = scene;
+        }
+        let st = self.studio();
+        if st != self.scripts.prev_studio {
+            evs.push(if st { events::STUDIO_MODE_ENABLED } else { events::STUDIO_MODE_DISABLED });
+            self.scripts.prev_studio = st;
+        }
+        let dt = self.scripts.last.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        self.scripts.last = Some(Instant::now());
+        for s in &mut self.scripts.list {
+            for e in &evs {
+                s.event(*e);
+            }
+            s.tick(dt);
+            for l in s.take_log() {
+                log::info!("[script {}] {l}", s.path);
+                self.scripts.log.push(l);
+            }
+        }
+        if self.scripts.log.len() > 500 {
+            self.scripts.log.drain(..250);
+        }
+        let reqs: Vec<Req> = host.reqs.borrow_mut().drain(..).collect();
+        for r in reqs {
+            self.dirty = true;
+            match r {
+                Req::Output(k, on) => {
+                    if self.engine.is_active(k) != on {
+                        self.toggle_output(k);
+                    }
+                }
+                Req::ReplaySave => self.save_replay(),
+                Req::Program(s) => self.engine.transition_to(&s),
+            }
+        }
+    }
+
+    pub(super) fn scripts_window(&mut self, ctx: &egui::Context) {
+        if !self.scripts.open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("スクリプト")
+            .open(&mut open)
+            .default_size([640.0, 420.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("＋ 追加").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Lua", &["lua"]).pick_file() {
+                            let host = self.script_host();
+                            let path = p.display().to_string();
+                            self.scripts.list.push(Script::load(&path, Map::new(), host));
+                            self.scripts.selected = self.scripts.list.len() - 1;
+                            self.dirty = true;
+                        }
+                    }
+                    if ui.button("－ 削除").clicked() && self.scripts.selected < self.scripts.list.len() {
+                        let mut s = self.scripts.list.remove(self.scripts.selected);
+                        s.unload();
+                        self.scripts.selected = 0;
+                        self.dirty = true;
+                    }
+                    if ui.button("⟳ 再読み込み").clicked() && self.scripts.selected < self.scripts.list.len() {
+                        let i = self.scripts.selected;
+                        let host = self.script_host();
+                        let mut old = self.scripts.list.remove(i);
+                        let st = old.save();
+                        old.unload();
+                        self.scripts.list.insert(i, Script::load(&old.path, st, host));
+                    }
+                });
+                ui.separator();
+                ui.columns(2, |cols| {
+                    for (i, s) in self.scripts.list.iter().enumerate() {
+                        let name = std::path::Path::new(&s.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        if cols[0].selectable_label(i == self.scripts.selected, name).clicked() {
+                            self.scripts.selected = i;
+                        }
+                    }
+                    let ui = &mut cols[1];
+                    let Some(s) = self.scripts.list.get_mut(self.scripts.selected) else {
+                        return;
+                    };
+                    if let Some(e) = &s.error {
+                        ui.colored_label(egui::Color32::RED, e);
+                    }
+                    if !s.description.is_empty() {
+                        ui.label(&s.description);
+                        ui.separator();
+                    }
+                    let mut settings = s.settings.clone();
+                    let mut changed = false;
+                    let mut press = None;
+                    let def = |m: &Map<String, Value>, k: &str| {
+                        m.get(k).cloned().or_else(|| obsr_core::scripting::default_of(m, k))
+                    };
+                    for p in s.properties() {
+                        let cur = def(&settings, &p.name);
+                        ui.horizontal(|ui| {
+                            match &p.kind {
+                                PropKind::Bool => {
+                                    let mut b = cur.and_then(|v| v.as_bool()).unwrap_or(false);
+                                    if ui.checkbox(&mut b, &p.desc).changed() {
+                                        settings.insert(p.name.clone(), b.into());
+                                        changed = true;
+                                    }
+                                }
+                                PropKind::Button => {
+                                    if ui.button(&p.desc).clicked() {
+                                        press = Some(p.name.clone());
+                                    }
+                                }
+                                PropKind::Int { min, max, .. } => {
+                                    ui.label(&p.desc);
+                                    let mut v = cur.and_then(|v| v.as_i64()).unwrap_or(0);
+                                    if ui.add(egui::DragValue::new(&mut v).range(*min..=*max)).changed() {
+                                        settings.insert(p.name.clone(), v.into());
+                                        changed = true;
+                                    }
+                                }
+                                PropKind::Float { min, max, step, .. } => {
+                                    ui.label(&p.desc);
+                                    let mut v = cur.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                    if ui.add(egui::DragValue::new(&mut v).range(*min..=*max).speed(*step)).changed() {
+                                        settings.insert(p.name.clone(), v.into());
+                                        changed = true;
+                                    }
+                                }
+                                PropKind::List { items, .. } => {
+                                    ui.label(&p.desc);
+                                    let v = cur.map(|v| match v {
+                                        Value::String(s) => s,
+                                        o => o.to_string(),
+                                    }).unwrap_or_default();
+                                    let shown = items.iter().find(|(_, x)| *x == v).map(|(l, _)| l.clone()).unwrap_or(v.clone());
+                                    egui::ComboBox::from_id_salt(&p.name).selected_text(shown).show_ui(ui, |ui| {
+                                        for (l, x) in items {
+                                            if ui.selectable_label(*x == v, l).clicked() {
+                                                let val = x.parse::<i64>().map(Value::from).ok()
+                                                    .filter(|_| !matches!(def(&settings, &p.name), Some(Value::String(_))))
+                                                    .unwrap_or_else(|| Value::String(x.clone()));
+                                                settings.insert(p.name.clone(), val);
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                }
+                                PropKind::Color => {
+                                    ui.label(&p.desc);
+                                    let c = cur.and_then(|v| v.as_i64()).unwrap_or(0xffffffff) as u32;
+                                    let mut rgb = [(c & 0xff) as u8, (c >> 8 & 0xff) as u8, (c >> 16 & 0xff) as u8];
+                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                        let v = 0xff000000u32 | rgb[0] as u32 | (rgb[1] as u32) << 8 | (rgb[2] as u32) << 16;
+                                        settings.insert(p.name.clone(), (v as i64).into());
+                                        changed = true;
+                                    }
+                                }
+                                PropKind::Text { multiline, password } => {
+                                    ui.label(&p.desc);
+                                    let mut t = cur.and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                                    let r = if *multiline {
+                                        ui.text_edit_multiline(&mut t)
+                                    } else {
+                                        ui.add(egui::TextEdit::singleline(&mut t).password(*password))
+                                    };
+                                    if r.changed() {
+                                        settings.insert(p.name.clone(), t.into());
+                                        changed = true;
+                                    }
+                                }
+                                PropKind::Path { filter } => {
+                                    ui.label(&p.desc);
+                                    let mut t = cur.and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                                    let mut ch = ui.text_edit_singleline(&mut t).changed();
+                                    if ui.button("参照").clicked() {
+                                        let _ = filter;
+                                        if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                            t = f.display().to_string();
+                                            ch = true;
+                                        }
+                                    }
+                                    if ch {
+                                        settings.insert(p.name.clone(), t.into());
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if changed {
+                        s.update(settings);
+                    }
+                    if let Some(b) = press {
+                        s.press_button(&b);
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
+                        for l in &self.scripts.log {
+                            ui.monospace(l);
+                        }
+                    });
+                });
+            });
+        if !open {
+            self.scripts.open = false;
+            self.dirty = true;
+        }
+    }
+}

@@ -11,3 +11,4 @@ serde_json.workspace = true
 parking_lot.workspace = true
 log.workspace = true
 thiserror.workspace = true
+mlua = { version = "0.10", features = ["lua54", "vendored"] }

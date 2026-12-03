@@ -3,6 +3,7 @@ use crate::paths::Paths;
 mod filters_ui;
 mod general;
 mod multiview;
+mod scripts;
 mod tools;
 mod wizard;
 use eframe::egui::{
@@ -176,6 +177,7 @@ struct App {
     mv: multiview::MultiviewState,
     wizard: Option<wizard::Wizard>,
     vst_plugins: Option<Vec<String>>,
+    scripts: scripts::Scripts,
 }
 
 impl App {
@@ -221,7 +223,9 @@ impl App {
             mv: Default::default(),
             wizard: None,
             vst_plugins: None,
+            scripts: Default::default(),
         };
+        app.scripts_load();
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
         cc.egui_ctx.set_theme(app.general.theme_preference());
@@ -240,6 +244,7 @@ impl App {
     }
 
     fn save_now(&mut self) {
+        self.scripts_store();
         self.tools
             .store_switcher(&mut self.engine.shared.collection.lock());
         let c = self.engine.shared.collection.lock().clone();
@@ -268,6 +273,7 @@ impl App {
         let c = self.paths.use_collection(name);
         self.tools.load_switcher(&c);
         *self.engine.shared.collection.lock() = c;
+        self.scripts_load();
         self.selected_item = None;
         self.dirty = true;
         self.msg(format!("シーンコレクション「{name}」に切り替えました"));
@@ -1044,6 +1050,10 @@ impl App {
                 }
                 if ui.button("自動シーン切替").clicked() {
                     self.tools.switcher_open = true;
+                    ui.close();
+                }
+                if ui.button("スクリプト").clicked() {
+                    self.scripts.open = true;
                     ui.close();
                 }
                 if ui.button("ログビューア").clicked() {
@@ -2466,6 +2476,7 @@ impl App {
         self.wizard_window(ctx);
         self.websocket_window(ctx);
         self.tools_windows(ctx);
+        self.scripts_window(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }
@@ -3325,6 +3336,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_hotkeys();
         self.tools_tick();
+        self.scripts_tick();
         self.reconnect_tick();
         // VST editor state -> filter settings (obs-vst saves the chunk)
         for (path, chunk) in obsr_win::vst::take_chunk_updates() {

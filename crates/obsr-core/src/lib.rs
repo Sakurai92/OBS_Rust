@@ -15,6 +15,7 @@ pub mod lut;
 pub mod math;
 pub mod profile;
 pub mod scene;
+pub mod scripting;
 pub mod services;
 pub mod source;
 pub mod transition;
