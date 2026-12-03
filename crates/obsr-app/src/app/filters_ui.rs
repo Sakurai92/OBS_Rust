@@ -584,8 +584,10 @@ impl App {
                             None => {
                                 ui.colored_label(
                                     Color32::YELLOW,
-                                    format!("フィルタ '{}' はまだ移植されていません。設定は保持されます。", f.id),
+                                    format!("フィルタ '{}' は未対応のため効果はありません。設定値は編集・保持できます。", f.id),
                                 );
+                                let mut k = String::new();
+                                super::generic_settings_editor(ui, &mut f.settings, &mut k);
                             }
                         }
                     }

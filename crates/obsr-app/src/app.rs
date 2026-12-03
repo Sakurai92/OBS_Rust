@@ -180,6 +180,7 @@ struct App {
     vst_plugins: Option<Vec<String>>,
     scripts: scripts::Scripts,
     stats: stats::Stats,
+    generic_new_key: String,
 }
 
 impl App {
@@ -227,6 +228,7 @@ impl App {
             vst_plugins: None,
             scripts: Default::default(),
             stats: Default::default(),
+            generic_new_key: String::new(),
         };
         app.scripts_load();
         app.tools
@@ -2891,8 +2893,8 @@ impl App {
                     ui.label("※ Microsoft Edge WebView2 で描画します（CEF の代替）。音声の取り込みには未対応です。");
                 }
                 other => {
-                    ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' はまだ移植されていません。設定は保持されます。"));
-                    ui.add(egui::Label::new(egui::RichText::new(serde_json::to_string_pretty(&s).unwrap_or_default()).monospace()).wrap());
+                    ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' の専用画面はありません。設定値を直接編集できます。"));
+                    generic_settings_editor(ui, &mut s, &mut self.generic_new_key);
                 }
             }
             // sync offset for audio sources (Advanced Audio Properties)
@@ -3911,4 +3913,67 @@ fn hotkeys_tab(
                 }
             }
         });
+}
+
+/// Generic properties view (obs_properties for unknown kinds): edits the
+/// settings object by value type; nested objects/arrays as JSON text.
+fn generic_settings_editor(
+    ui: &mut egui::Ui,
+    s: &mut serde_json::Map<String, serde_json::Value>,
+    new_key: &mut String,
+) {
+    use serde_json::Value;
+    let mut remove = None;
+    egui::Grid::new("generic_props").num_columns(3).striped(true).show(ui, |ui| {
+        let keys: Vec<String> = s.keys().cloned().collect();
+        for k in keys {
+            ui.label(&k);
+            let v = s.get_mut(&k).unwrap();
+            match v {
+                Value::Bool(b) => {
+                    ui.checkbox(b, "");
+                }
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        let mut x = i;
+                        if ui.add(egui::DragValue::new(&mut x)).changed() {
+                            *v = x.into();
+                        }
+                    } else {
+                        let mut x = n.as_f64().unwrap_or(0.0);
+                        if ui.add(egui::DragValue::new(&mut x).speed(0.01)).changed() {
+                            *v = x.into();
+                        }
+                    }
+                }
+                Value::String(t) => {
+                    ui.text_edit_singleline(t);
+                }
+                other => {
+                    let mut t = serde_json::to_string(other).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut t).changed() {
+                        if let Ok(nv) = serde_json::from_str::<Value>(&t) {
+                            *other = nv;
+                        }
+                    }
+                }
+            }
+            if ui.small_button("🗑").clicked() {
+                remove = Some(k.clone());
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(k) = remove {
+        s.remove(&k);
+    }
+    ui.horizontal(|ui| {
+        ui.label("キーを追加");
+        ui.text_edit_singleline(new_key);
+        for (l, v) in [("文字列", Value::String(String::new())), ("数値", Value::from(0)), ("真偽", Value::Bool(false))] {
+            if ui.small_button(l).clicked() && !new_key.is_empty() {
+                s.insert(std::mem::take(new_key), v);
+            }
+        }
+    });
 }
