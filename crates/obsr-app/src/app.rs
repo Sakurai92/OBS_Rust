@@ -147,6 +147,29 @@ impl App {
         }
     }
 
+    /// Frontend hotkeys fired by the engine's global hotkey thread
+    /// (OBSBasic::InitHotkeys callbacks).
+    fn handle_hotkeys(&mut self) {
+        let evs: Vec<String> = std::mem::take(&mut *self.engine.shared.hotkey_events.lock());
+        for e in evs {
+            let rec = self.engine.is_active(OutputKind::Recording);
+            let st = self.engine.is_active(OutputKind::Streaming);
+            match e.as_str() {
+                "OBSBasic.StartRecording" if !rec => self.toggle_output(OutputKind::Recording),
+                "OBSBasic.StopRecording" if rec => self.toggle_output(OutputKind::Recording),
+                "OBSBasic.StartStreaming" if !st => self.toggle_output(OutputKind::Streaming),
+                "OBSBasic.StopStreaming" | "OBSBasic.ForceStopStreaming" if st => {
+                    self.toggle_output(OutputKind::Streaming)
+                }
+                _ => {
+                    if let Some(scene) = e.strip_prefix("OBSBasic.SelectScene:") {
+                        self.engine.transition_to(scene);
+                    }
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------ menu
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -1327,6 +1350,7 @@ fn move_in(v: &mut [String], name: &str, delta: i32) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_hotkeys();
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("docks")

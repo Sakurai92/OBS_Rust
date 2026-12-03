@@ -184,6 +184,10 @@ pub struct SourceAudio {
     out_valid: bool,
     out_start: usize,
     pub levels: Levels,
+    /// Audio filters (obs-filters), applied before volume like libobs.
+    pub filters: crate::audio_filters::AudioFilterChain,
+    /// Push-to-talk / push-to-mute.
+    pub push: crate::hotkey::PushToState,
 }
 
 /// Max samples kept per channel before dropping old audio (1 s @ 48k), mirrors MAX_BUF_SIZE intent.
@@ -206,6 +210,8 @@ impl SourceAudio {
             out_valid: false,
             out_start: 0,
             levels: Levels::default(),
+            filters: Default::default(),
+            push: Default::default(),
         }
     }
 
@@ -284,29 +290,42 @@ impl SourceAudio {
         if self.output.len() != self.channels * AUDIO_OUTPUT_FRAMES {
             self.output = vec![0.0; self.channels * AUDIO_OUTPUT_FRAMES];
         }
-        let vol = if self.muted { 0.0 } else { self.volume };
+        // raw samples -> filter chain -> volume/balance (libobs order)
+        for ch in 0..self.channels {
+            let out = &mut self.output[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
+            out[..start_point].fill(0.0);
+            for (o, s) in out[start_point..]
+                .iter_mut()
+                .zip(self.input[ch].drain(..want))
+            {
+                *o = s;
+            }
+        }
+        if !self.filters.is_empty() {
+            let mut planes: Vec<&mut [f32]> = self
+                .output
+                .chunks_mut(AUDIO_OUTPUT_FRAMES)
+                .map(|c| &mut c[start_point..])
+                .collect();
+            self.filters.process(&mut planes);
+        }
+        let silenced = self.muted || self.push.muted(start);
+        let vol = if silenced { 0.0 } else { self.volume };
         let (bl, br) = balance_gains(self.balance);
         self.levels.peak_db.resize(self.channels, f32::NEG_INFINITY);
         self.levels.rms_db.resize(self.channels, f32::NEG_INFINITY);
         for ch in 0..self.channels {
             let g = vol
-                * if self.channels == 2 {
-                    if ch == 0 {
-                        bl
-                    } else {
-                        br
-                    }
-                } else {
-                    1.0
+                * match (self.channels, ch) {
+                    (2, 0) => bl,
+                    (2, _) => br,
+                    _ => 1.0,
                 };
-            let out = &mut self.output[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
-            out[..start_point].fill(0.0);
+            let out = &mut self.output
+                [ch * AUDIO_OUTPUT_FRAMES + start_point..(ch + 1) * AUDIO_OUTPUT_FRAMES];
             let (mut peak, mut sum) = (0f32, 0f64);
-            for (o, s) in out[start_point..]
-                .iter_mut()
-                .zip(self.input[ch].drain(..want))
-            {
-                let v = s * g;
+            for o in out.iter_mut() {
+                let v = *o * g;
                 *o = v;
                 peak = peak.max(v.abs());
                 sum += (v * v) as f64;

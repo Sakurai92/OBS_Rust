@@ -80,6 +80,8 @@ pub struct Profile {
     pub replay_buffer_seconds: u32,
     pub stream_server: String,
     pub stream_key: String,
+    /// basic.ini [Hotkeys]: frontend hotkey name -> JSON `{"bindings":[...]}`.
+    pub hotkeys: BTreeMap<String, String>,
 }
 
 impl Default for Profile {
@@ -103,6 +105,7 @@ impl Default for Profile {
             replay_buffer_seconds: 20,
             stream_server: String::new(),
             stream_key: String::new(),
+            hotkeys: BTreeMap::new(),
         }
     }
 }
@@ -111,6 +114,9 @@ impl Profile {
     /// Read the keys OBS writes to basic.ini. `service` is the profile's service.json if present.
     pub fn from_ini(ini: &Ini, service: Option<&serde_json::Value>) -> Self {
         let mut p = Profile::default();
+        if let Some(h) = ini.sections.get("Hotkeys") {
+            p.hotkeys = h.clone();
+        }
         let v = "Video";
         p.base_width = ini.get_u32(v, "BaseCX").unwrap_or(p.base_width);
         p.base_height = ini.get_u32(v, "BaseCY").unwrap_or(p.base_height);
@@ -226,6 +232,9 @@ impl Profile {
         ini.set("SimpleOutput", "ABitrate", self.audio_bitrate_kbps);
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
+        for (k, v) in &self.hotkeys {
+            ini.set("Hotkeys", k, v);
+        }
     }
 }
 
@@ -243,5 +252,16 @@ mod tests {
         assert_eq!((p.fps_num, p.fps_den), (60000, 1001));
         assert_eq!(p.video_bitrate_kbps, 8000);
         assert_eq!(p.stream_key, "k");
+    }
+
+    #[test]
+    fn frontend_hotkeys() {
+        let ini = Ini::parse(
+            "[Hotkeys]\nOBSBasic.StartRecording={\"bindings\":[{\"key\":\"OBS_KEY_F9\"}]}\n",
+        );
+        let p = Profile::from_ini(&ini, None);
+        let v: serde_json::Value =
+            serde_json::from_str(&p.hotkeys["OBSBasic.StartRecording"]).unwrap();
+        assert_eq!(crate::hotkey::parse_bindings(v.get("bindings")).len(), 1);
     }
 }

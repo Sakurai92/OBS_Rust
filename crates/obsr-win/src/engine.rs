@@ -77,6 +77,9 @@ pub struct Shared {
     outputs: Mutex<HashMap<OutputKind, ActiveOutput>>,
     mixer: Mutex<Option<AudioMixer>>,
     transition: Mutex<Option<Transition>>,
+    /// Frontend hotkey presses for the UI thread ("OBSBasic.StartRecording",
+    /// "OBSBasic.SelectScene:<scene>", ...). Drained by the app each frame.
+    pub hotkey_events: Mutex<Vec<String>>,
 }
 
 pub struct Engine {
@@ -99,9 +102,11 @@ impl Engine {
             outputs: Mutex::new(HashMap::new()),
             mixer: Mutex::new(None),
             transition: Mutex::new(None),
+            hotkey_events: Mutex::new(Vec::new()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
+        let s3 = shared.clone();
         let threads = vec![
             std::thread::Builder::new()
                 .name("libobs: graphics thread".into())
@@ -115,6 +120,10 @@ impl Engine {
             std::thread::Builder::new()
                 .name("audio-io: audio thread".into())
                 .spawn(move || audio_thread(&s2))
+                .unwrap(),
+            std::thread::Builder::new()
+                .name("obs-hotkey-thread".into())
+                .spawn(move || hotkey_thread(&s3))
                 .unwrap(),
         ];
         Self { shared, threads }
@@ -768,6 +777,9 @@ fn audio_thread(shared: &Arc<Shared>) {
                 a.mixers = s.mixers;
                 a.balance = s.balance;
                 a.sync_offset = s.sync;
+                a.filters.sync(rate, &s.filters);
+                a.push
+                    .configure(&obsr_core::hotkey::PushToState::from_source_json(&s.extra));
             }
         }
 
@@ -795,6 +807,101 @@ fn audio_thread(shared: &Arc<Shared>) {
         *shared.levels.lock() = levels;
     }
     let _ = mul_to_db(1.0);
+}
+
+// ---------------------------------------------------------------- hotkeys
+
+const SEP: char = '\u{1}';
+
+/// Collect every binding from the collection (per-source "hotkeys") and the
+/// profile ([Hotkeys] in basic.ini), like obs_hotkeys_load / OBSBasic::LoadHotkey.
+fn collect_bindings(shared: &Shared) -> Vec<(String, Vec<obsr_core::hotkey::KeyCombo>)> {
+    use obsr_core::hotkey::parse_bindings;
+    let mut out = Vec::new();
+    for (name, json) in &shared.profile.lock().hotkeys {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            let b = parse_bindings(v.get("bindings"));
+            if !b.is_empty() {
+                out.push((name.clone(), b));
+            }
+        }
+    }
+    let c = shared.collection.lock();
+    let all = c
+        .sources
+        .iter()
+        .chain(c.global_audio.iter().map(|(_, s)| s));
+    for src in all {
+        let Some(h) = src.extra.get("hotkeys").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (hk, v) in h {
+            let b = parse_bindings(Some(v));
+            if !b.is_empty() {
+                out.push((format!("{}{SEP}{}", src.name, hk), b));
+            }
+        }
+    }
+    out
+}
+
+fn hotkey_thread(shared: &Arc<Shared>) {
+    use obsr_core::hotkey::HotkeyManager;
+    let mut mgr = HotkeyManager::new();
+    let mut last_sig = String::new();
+    let mut n = 0u32;
+    while !shared.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        n += 1;
+        if n % 40 == 1 {
+            let b = collect_bindings(shared);
+            let sig = format!("{b:?}");
+            if sig != last_sig {
+                mgr.clear();
+                for (a, combos) in &b {
+                    mgr.set(a, combos);
+                }
+                last_sig = sig;
+            }
+        }
+        for ev in mgr.poll(&crate::hotkeys::AsyncKeys) {
+            let now = now_ns();
+            match ev.action.split_once(SEP) {
+                Some((src, hk)) => match hk {
+                    "libobs.push-to-talk" | "libobs.push-to-mute" => {
+                        if let Some(m) = shared.mixer.lock().as_mut() {
+                            if let Some(a) = m.source_mut(src) {
+                                if hk == "libobs.push-to-talk" {
+                                    a.push.set_push_to_talk_pressed(ev.pressed, now);
+                                } else {
+                                    a.push.set_push_to_mute_pressed(ev.pressed, now);
+                                }
+                            }
+                        }
+                    }
+                    "libobs.mute" | "libobs.unmute" if ev.pressed => {
+                        let mut c = shared.collection.lock();
+                        let muted = hk == "libobs.mute";
+                        if let Some(s) = c.source_mut(src) {
+                            s.muted = muted;
+                        } else if let Some((_, s)) =
+                            c.global_audio.iter_mut().find(|(_, s)| s.name == src)
+                        {
+                            s.muted = muted;
+                        }
+                    }
+                    "OBSBasic.SelectScene" if ev.pressed => shared
+                        .hotkey_events
+                        .lock()
+                        .push(format!("OBSBasic.SelectScene:{src}")),
+                    _ if ev.pressed => shared.hotkey_events.lock().push(format!("{hk}:{src}")),
+                    _ => {}
+                },
+                None if ev.pressed => shared.hotkey_events.lock().push(ev.action),
+                None => {}
+            }
+        }
+    }
 }
 
 /// Working set of this process in bytes (what Task Manager shows as memory).
