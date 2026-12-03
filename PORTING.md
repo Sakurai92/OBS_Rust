@@ -37,61 +37,52 @@
 | プラグイン | 状態 | メモ |
 |---|---|---|
 | win-capture: 画面キャプチャ（WGC） | ✅ | OBSの`monitor_id`（デバイスパス）照合は簡略。合わなければプライマリ |
-| win-capture: 画面キャプチャ（DXGI複製） | ⬜ | |
+| win-capture: 画面キャプチャ（DXGI複製） | ⬜ | WGCで代替 |
 | win-capture: ウィンドウキャプチャ（WGC） | ✅ | `title:class:exe` 形式で互換 |
-| win-capture: ウィンドウキャプチャ（BitBlt） | ⬜ | |
-| win-capture: ゲームキャプチャ（フック） | 🟡 | いまはウィンドウキャプチャで代替 |
+| win-capture: ウィンドウキャプチャ（BitBlt） | ⬜ | WGCで代替 |
+| win-capture: ゲームキャプチャ（フック） | 🟡 | ウィンドウキャプチャで代替（DLLインジェクションは未移植） |
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
-| win-wasapi: アプリケーション音声キャプチャ | ⬜ | |
-| win-dshow: 映像キャプチャデバイス（キャプボ/カメラ） | ⬜ | 次の優先候補 |
+| win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
+| 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
+| win-dshow: 映像キャプチャデバイス | 🟡 | ffmpeg の dshow 入力経由（映像・音声） |
 | win-asio | ⬜ | |
-| image-source: 画像 / 画像スライドショー / 色ソース | 🟡 | WICで読み込み。GIFアニメは1フレーム目のみ、スライドショーの切替効果は未対応 |
-| obs-text（GDI+テキスト） / text-freetype2 | ⬜ | |
-| obs-ffmpeg: メディアソース | ⬜ | |
-| obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe で代替 |
-| obs-ffmpeg: リプレイバッファ | ⬜ | |
-| obs-nvenc | 🟡 | ffmpeg の h264/hevc/av1_nvenc で代替 |
-| obs-qsv11 | 🟡 | ffmpeg の h264_qsv で代替 |
-| AMF（obs-ffmpeg内） | 🟡 | ffmpeg の h264_amf で代替 |
-| obs-x264 | 🟡 | ffmpeg の libx264 で代替 |
-| obs-outputs: RTMP/RTMPS | 🟡 | ffmpeg の flv 出力で代替 |
-| obs-outputs: SRT/RIST（obs-ffmpeg） | 🟡 | SRTは ffmpeg 経由 |
-| obs-webrtc（WHIP） | ⬜ | |
-| rtmp-services（サービス一覧） | ⬜ | 現在はサーバーURL直接入力 |
-| obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | `obsr-core/video_filters.rs`。**省メモリ**: 1パスのシェーダーにまとめ、フィルタごとのテクスチャなし |
-| obs-filters（映像）: scale / mask / clut / gpu_delay / hdr_tonemap / sdr_on_hdr / render_delay | ⬜ | 設定はJSONに保持される |
-| obs-filters（音声）: gain / noise_gate / compressor / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ✅ | `obsr-core/audio_filters.rs`。サイドチェーンは未対応 |
-| obs-filters（音声）: noise_suppress（RNNoise / Speex / NVIDIA） | ⬜ | モデル・SDKが必要 |
-| nv-filters（NVIDIA背景除去など） | ⬜ | |
-| obs-transitions: fade / cut | ✅ | |
-| obs-transitions: swipe / slide / fade_to_color | ✅ | |
-| obs-transitions: wipe（ルマ） / stinger | ⬜ | フェードで代替 |
-| obs-browser（CEF） | ⬜ | メモリ最大の部品。軽量化方針を検討 |
-| obs-websocket | ⬜ | |
-| obs-vst / obs-vst3 | ⬜ | |
-| frontend-tools（自動シーン切替・出力タイマー・スクリプト） | ⬜ | |
-| decklink / aja | ⬜ | |
-| 仮想カメラ（win-dshow内） | ⬜ | |
+| image-source: 画像 / スライドショー / 色ソース | 🟡 | WIC。GIFアニメは1フレーム目のみ、スライドショーの切替効果なし |
+| obs-text（GDI+テキスト） | 🟡 | GDIで描画。主要プロパティ（フォント/色/外枠/背景/ファイル読込） |
+| obs-ffmpeg: メディアソース | 🟡 | ffmpeg.exe でデコード（ループ・再起動・音声） |
+| obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe。一時停止・分割対応 |
+| obs-ffmpeg: リプレイバッファ | 🟡 | segment muxer でディスク上に保持 |
+| 配信遅延（obs-output-delay） | 🟡 | MPEG-TS リレー |
+| obs-nvenc / qsv11 / AMF / x264 | 🟡 | ffmpeg のエンコーダで代替（テクスチャ直接エンコードなし） |
+| obs-outputs: RTMP/RTMPS / SRT | 🟡 | ffmpeg 経由 |
+| obs-webrtc（WHIP） | 🟡 | ffmpeg 8+ の `whip` muxer（Opus、Bフレームなし）。Bearer トークン対応 |
+| rtmp-services（サービス一覧） | ⬜ | サーバーURL直接入力（カスタム/WHIP） |
+| obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | 1パスのシェーダーにまとめ、フィルタごとのテクスチャなし |
+| obs-filters（映像）: mask（画像マスク/ブレンド） / clut（LUT適用、PNG） / scale（解像度） | 🟡 | maskはアルファ/色チャンネル。LUTは512x512 PNGのみ（.cube未対応）。scaleは解像度指定のみ |
+| obs-filters（映像）: gpu_delay / render_delay / hdr_tonemap / sdr_on_hdr | ⬜ | 設定はJSONに保持 |
+| obs-filters（音声）: gain / noise_gate / compressor / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ✅ | サイドチェーン未対応 |
+| obs-filters（音声）: noise_suppress / nv-filters | ⬜ | モデル・SDKが必要 |
+| obs-transitions: cut / fade / swipe / slide / fade_to_color / luma wipe / stinger | ✅ | ルマ画像はOBSインストール先から、無ければ生成。スティンガーは切替点まで旧シーン |
+| obs-browser（CEF） | ⬜ | |
+| obs-websocket v5 | 🟡 | 認証・主要リクエスト・イベント。config.json 互換 |
+| obs-vst / vst3 / スクリプト / プラグイン読込 | ⬜ | |
+| frontend-tools | 🟡 | 出力タイマー・自動シーン切替（設定保存なし）・ログビューア。スクリプトなし |
+| decklink / aja / 仮想カメラ | ⬜ | |
 | linux-* / mac-* / coreaudio-encoder / oss-audio / sndio | ➖ | |
 
 ## フロントエンド（Qt → egui）
 
 | 機能 | 状態 |
 |---|---|
-| メイン画面（プレビュー＋シーン/ソース/音声ミキサー/トランジション/コントロール） | ✅ |
-| プレビュー上の選択・ドラッグ移動・矢印キー移動 | ✅ |
-| プレビュー上の拡大縮小・回転・切り取りハンドル | ⬜ |
-| 変換メニュー（リセット/画面に合わせる/引き伸ばす/中央/回転/反転） | ✅ |
-| 変換の編集ダイアログ | ⬜ |
-| ソースのプロパティ（対応ソースのみ） | ✅ |
-| フィルター画面 | ✅ 移植済みフィルタのプロパティ付き |
-| 詳細オーディオプロパティ | 🟡 同期オフセットのみ |
-| 設定（配信/出力/映像） | 🟡 主要項目のみ |
-| 設定（一般/音声/ホットキー/アクセシビリティ/詳細） | ⬜ |
-| スタジオモード | ⬜ |
-| マルチビュー / プロジェクター | ⬜ |
-| シーンコレクション・プロファイルの切替/複製 | ⬜（初回起動時にOBSから自動取り込み） |
-| 統計ドック・ログビューア | 🟡 ステータスバーのみ |
+| メイン画面（プレビュー＋シーン/ソース/ミキサー/トランジション/コントロール） | ✅ |
+| プレビュー上の選択・移動・拡大縮小ハンドル | ✅（回転ハンドルなし） |
+| 変換メニュー / 変換の編集ダイアログ | ✅ |
+| ソースのプロパティ / フィルター画面 | ✅ 対応ソース・フィルタのみ |
+| 設定（配信/出力/映像/ホットキー/WebSocket） | 🟡 主要項目 |
+| 設定（一般/音声/アクセシビリティ/詳細） | ⬜ |
+| スタジオモード / プロジェクター | ✅ |
+| マルチビュー | ⬜ |
+| シーンコレクション・プロファイルの切替/新規/複製/名前変更/削除 | ✅ |
+| 録画一時停止・分割 / リプレイ保存 | ✅ |
 | 自動構成ウィザード / アップデータ / テーマ | ⬜ |
 
 ## メモリ削減の方針
