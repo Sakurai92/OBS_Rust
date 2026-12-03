@@ -209,3 +209,170 @@ fn run(device_id: &str, loopback: bool, stop: &AtomicBool, sink: &mut AudioSink)
 }
 
 pub use obsr_core::audio::Resampler;
+
+/// Audio monitoring output (port of libobs/audio-monitoring/win32/wasapi-output.c).
+/// The mixer pushes planar f32 at its rate; a render thread plays it on the
+/// default output device. Latency is kept low by dropping excess (> 200 ms).
+pub struct WasapiMonitor {
+    stop: Arc<AtomicBool>,
+    queue: Arc<parking_lot::Mutex<(u32, Vec<std::collections::VecDeque<f32>>)>>,
+    thread: Option<JoinHandle<()>>,
+    resampler: Option<Resampler>,
+    tmp: Vec<Vec<f32>>,
+}
+
+impl WasapiMonitor {
+    pub fn start(device_id: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(parking_lot::Mutex::new((0u32, Vec::new())));
+        let (s2, q2) = (stop.clone(), queue.clone());
+        let thread = std::thread::Builder::new()
+            .name("wasapi: monitor".into())
+            .spawn(move || {
+                com_init();
+                while !s2.load(Ordering::Relaxed) {
+                    if let Err(e) = render(&device_id, &s2, &q2) {
+                        log::warn!("monitor: {e}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            })
+            .expect("spawn monitor");
+        Self {
+            stop,
+            queue,
+            thread: Some(thread),
+            resampler: None,
+            tmp: Vec::new(),
+        }
+    }
+
+    /// Push planar samples at `rate`.
+    pub fn push(&mut self, rate: u32, planes: &[&[f32]]) {
+        let (dev_rate, dev_ch) = {
+            let q = self.queue.lock();
+            (q.0, q.1.len())
+        };
+        if dev_rate == 0 || dev_ch == 0 || planes.is_empty() {
+            return;
+        }
+        let r = self
+            .resampler
+            .get_or_insert_with(|| Resampler::new(rate, dev_rate, planes.len()));
+        if r.rate() != rate {
+            *r = Resampler::new(rate, dev_rate, planes.len());
+        }
+        r.process(planes, &mut self.tmp);
+        let mut q = self.queue.lock();
+        let max = dev_rate as usize / 5;
+        for ch in 0..dev_ch {
+            let src = &self.tmp[ch.min(self.tmp.len() - 1)];
+            let dst = &mut q.1[ch];
+            dst.extend(src.iter().copied());
+            if dst.len() > max {
+                let over = dst.len() - max;
+                dst.drain(..over);
+            }
+        }
+    }
+}
+
+impl Drop for WasapiMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn render(
+    device_id: &str,
+    stop: &AtomicBool,
+    queue: &parking_lot::Mutex<(u32, Vec<std::collections::VecDeque<f32>>)>,
+) -> Result<()> {
+    let e = enumerator()?;
+    let dev = unsafe {
+        if device_id.is_empty() || device_id == "default" {
+            e.GetDefaultAudioEndpoint(eRender, eConsole)?
+        } else {
+            let w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+            e.GetDevice(PCWSTR(w.as_ptr()))?
+        }
+    };
+    let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None)? };
+    let fmt = unsafe { client.GetMixFormat()? };
+    let (channels, rate, bits, is_float) = unsafe {
+        let f = &*fmt;
+        let mut is_float = f.wFormatTag as u32 == WAVE_FORMAT_IEEE_FLOAT;
+        if f.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE {
+            let ext = &*(fmt as *const WAVEFORMATEXTENSIBLE);
+            let sub: GUID = ext.SubFormat;
+            is_float = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        }
+        (
+            f.nChannels as usize,
+            f.nSamplesPerSec,
+            f.wBitsPerSample,
+            is_float,
+        )
+    };
+    unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            500_000,
+            0,
+            fmt,
+            None,
+        )?;
+        CoTaskMemFree(Some(fmt as _));
+    }
+    let event = unsafe { CreateEventW(None, false, false, None)? };
+    unsafe { client.SetEventHandle(event)? };
+    let rc: IAudioRenderClient = unsafe { client.GetService()? };
+    let buf_frames = unsafe { client.GetBufferSize()? };
+    {
+        let mut q = queue.lock();
+        q.0 = rate;
+        q.1 = vec![Default::default(); channels];
+    }
+    unsafe { client.Start()? };
+    let result = (|| -> Result<()> {
+        while !stop.load(Ordering::Relaxed) {
+            unsafe { WaitForSingleObject(event, 100) };
+            let pad = unsafe { client.GetCurrentPadding()? };
+            let avail = buf_frames.saturating_sub(pad);
+            if avail == 0 {
+                continue;
+            }
+            let data = unsafe { rc.GetBuffer(avail)? };
+            let mut q = queue.lock();
+            for i in 0..avail as usize {
+                for ch in 0..channels {
+                    let v = q.1[ch].pop_front().unwrap_or(0.0);
+                    let idx = i * channels + ch;
+                    unsafe {
+                        if is_float && bits == 32 {
+                            *(data as *mut f32).add(idx) = v;
+                        } else if bits == 16 {
+                            *(data as *mut i16).add(idx) = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        } else if bits == 32 {
+                            *(data as *mut i32).add(idx) =
+                                (v.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0) as i32;
+                        }
+                    }
+                }
+            }
+            drop(q);
+            unsafe { rc.ReleaseBuffer(avail, 0)? };
+        }
+        Ok(())
+    })();
+    unsafe {
+        let _ = client.Stop();
+        let _ = CloseHandle(event);
+    }
+    queue.lock().0 = 0;
+    result
+}

@@ -1513,6 +1513,22 @@ impl App {
             // sync offset for audio sources (Advanced Audio Properties)
             if src.has_audio() {
                 ui.separator();
+                let mut mt = src.monitoring_type;
+                egui::ComboBox::from_label("音声モニタリング")
+                    .selected_text(match mt { 1 => "モニターのみ（出力はミュート）", 2 => "モニターと出力", _ => "モニターオフ" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut mt, 0, "モニターオフ");
+                        ui.selectable_value(&mut mt, 1, "モニターのみ（出力はミュート）");
+                        ui.selectable_value(&mut mt, 2, "モニターと出力");
+                    });
+                if mt != src.monitoring_type {
+                    let n = name.clone();
+                    self.with_coll(|c| {
+                        if let Some(x) = c.source_mut(&n) {
+                            x.monitoring_type = mt;
+                        }
+                    });
+                }
                 let mut ms = (src.sync / 1_000_000) as i32;
                 ui.horizontal(|ui| {
                     ui.label("同期オフセット");
@@ -1615,7 +1631,11 @@ impl App {
                                 });
                             ui.end_row();
                             ui.label("リプレイバッファの最大時間");
-                            ui.add(egui::DragValue::new(&mut p.replay_buffer_seconds).range(1..=21600).suffix(" 秒"));
+                            ui.add(
+                                egui::DragValue::new(&mut p.replay_buffer_seconds)
+                                    .range(1..=21600)
+                                    .suffix(" 秒"),
+                            );
                             ui.end_row();
                             ui.label("録画ファイルのパス");
                             ui.horizontal(|ui| {

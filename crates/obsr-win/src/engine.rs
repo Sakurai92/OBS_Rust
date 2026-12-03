@@ -912,6 +912,8 @@ fn audio_thread(shared: &Arc<Shared>) {
     let mut caps: HashMap<String, (String, WasapiCapture)> = HashMap::new();
     let mut sync_counter = 0u32;
     let rate = p.sample_rate;
+    // started on first monitored source, dropped when none (MEMORY)
+    let mut monitor: Option<crate::wasapi::WasapiMonitor> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
         sleep_until_ns(tick_end + LATENCY_NS);
@@ -968,6 +970,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 a.balance = s.balance;
                 a.sync_offset = s.sync;
                 a.filters.sync(rate, &s.filters);
+                a.monitoring = s.monitoring_type;
                 a.push
                     .configure(&obsr_core::hotkey::PushToState::from_source_json(&s.extra));
             }
@@ -992,6 +995,17 @@ fn audio_thread(shared: &Arc<Shared>) {
             }
             for s in &m.sources {
                 levels.insert(s.name.clone(), s.levels.peak_db.clone());
+            }
+            match m.monitor_mix() {
+                Some(mix) => {
+                    let mon = monitor.get_or_insert_with(|| {
+                        crate::wasapi::WasapiMonitor::start("default".into())
+                    });
+                    let planes: Vec<&[f32]> =
+                        mix.chunks(obsr_core::audio::AUDIO_OUTPUT_FRAMES).collect();
+                    mon.push(rate, &planes);
+                }
+                None => monitor = None,
             }
         }
         *shared.levels.lock() = levels;
