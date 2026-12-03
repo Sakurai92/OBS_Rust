@@ -62,6 +62,9 @@ struct SettingsDraft {
     profile: Profile,
     encoder: VideoEncoder,
     tab: u8,
+    /// Hotkey being recorded: (target, name). target "" = frontend (profile),
+    /// otherwise the source name.
+    capturing: Option<(String, String)>,
 }
 
 struct App {
@@ -264,6 +267,7 @@ impl App {
             profile: self.engine.shared.profile.lock().clone(),
             encoder: *self.engine.shared.encoder.lock(),
             tab: 0,
+            capturing: None,
         });
     }
 
@@ -1480,13 +1484,19 @@ impl App {
                     ui.selectable_value(&mut d.tab, 0, "配信");
                     ui.selectable_value(&mut d.tab, 1, "出力");
                     ui.selectable_value(&mut d.tab, 2, "映像");
+                    ui.selectable_value(&mut d.tab, 3, "ホットキー");
                 });
                 ui.separator();
+                if d.tab == 3 {
+                    hotkeys_tab(ui, &mut d, &self.engine.shared.collection, &mut self.dirty);
+                    ui.ctx().request_repaint();
+                }
                 let p = &mut d.profile;
                 egui::Grid::new("settings")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| match d.tab {
+                        3 => {}
                         0 => {
                             ui.label("サーバー");
                             ui.add(
@@ -1857,4 +1867,206 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
             100,
         );
     }
+}
+
+/// Settings > Hotkeys (OBSBasicSettings::LoadHotkeySettings): frontend
+/// hotkeys go to the profile, scene / audio-source hotkeys into the
+/// collection's per-source "hotkeys" like OBS.
+fn hotkeys_tab(
+    ui: &mut egui::Ui,
+    d: &mut SettingsDraft,
+    coll: &parking_lot::Mutex<SceneCollection>,
+    dirty: &mut bool,
+) {
+    use obsr_core::hotkey::{
+        bindings_json, parse_bindings, KeyCombo, KeyState, FRONTEND_HOTKEYS, SCENE_HOTKEYS,
+        SOURCE_HOTKEYS_AUDIO,
+    };
+    // record a key press
+    if let Some((target, name)) = d.capturing.clone() {
+        if let Some(key) = obsr_win::hotkeys::pressed_key() {
+            let ks = obsr_win::hotkeys::AsyncKeys;
+            let combo = KeyCombo {
+                key,
+                shift: ks.shift(),
+                control: ks.control(),
+                alt: ks.alt(),
+                command: ks.command(),
+            };
+            if combo.key == "OBS_KEY_ESCAPE" {
+                // Esc cancels, like OBS' hotkey edit
+            } else if target.is_empty() {
+                d.profile.hotkeys.insert(
+                    name.clone(),
+                    serde_json::json!({"bindings": [combo.to_json()]}).to_string(),
+                );
+            } else {
+                let mut c = coll.lock();
+                let src = if c.sources.iter().any(|s| s.name == target) {
+                    c.source_mut(&target)
+                } else {
+                    c.global_audio
+                        .iter_mut()
+                        .find(|(_, s)| s.name == target)
+                        .map(|(_, s)| s)
+                };
+                if let Some(src) = src {
+                    let h = src
+                        .extra
+                        .entry("hotkeys")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(o) = h.as_object_mut() {
+                        o.insert(name.clone(), bindings_json(&[combo]));
+                    }
+                    *dirty = true;
+                }
+            }
+            d.capturing = None;
+        }
+    }
+    let row = |ui: &mut egui::Ui,
+               d: &mut SettingsDraft,
+               target: &str,
+               name: &str,
+               label: &str,
+               cur: Vec<KeyCombo>|
+     -> bool {
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.add_sized([220.0, 18.0], egui::Label::new(label));
+            let capturing = d
+                .capturing
+                .as_ref()
+                .map(|(t, n)| t == target && n == name)
+                .unwrap_or(false);
+            let text = if capturing {
+                "キーを押してください…".to_string()
+            } else if cur.is_empty() {
+                "（なし）".to_string()
+            } else {
+                cur.iter().map(|k| k.label()).collect::<Vec<_>>().join(", ")
+            };
+            if ui
+                .add_sized([200.0, 18.0], egui::Button::new(text))
+                .clicked()
+            {
+                d.capturing = Some((target.to_string(), name.to_string()));
+            }
+            if ui.small_button("✖").on_hover_text("クリア").clicked() {
+                clear = true;
+            }
+        });
+        clear
+    };
+    egui::ScrollArea::vertical()
+        .max_height(420.0)
+        .show(ui, |ui| {
+            ui.strong("全般");
+            for (name, label) in FRONTEND_HOTKEYS {
+                let cur = d
+                    .profile
+                    .hotkeys
+                    .get(*name)
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                    .map(|v| parse_bindings(v.get("bindings")))
+                    .unwrap_or_default();
+                if row(ui, d, "", name, label, cur) {
+                    d.profile.hotkeys.remove(*name);
+                }
+            }
+            let srcs: Vec<(
+                String,
+                bool,
+                bool,
+                serde_json::Map<String, serde_json::Value>,
+            )> = {
+                let c = coll.lock();
+                c.sources
+                    .iter()
+                    .chain(c.global_audio.iter().map(|(_, s)| s))
+                    .filter(|s| s.has_audio() || matches!(s.kind, SourceKind::Scene))
+                    .map(|s| {
+                        (
+                            s.name.clone(),
+                            matches!(s.kind, SourceKind::Scene),
+                            s.has_audio(),
+                            s.extra.clone(),
+                        )
+                    })
+                    .collect()
+            };
+            for (name, is_scene, audio, extra) in srcs {
+                ui.separator();
+                ui.strong(&name);
+                let hk = extra
+                    .get("hotkeys")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                let list: &[(&str, &str)] = if is_scene {
+                    SCENE_HOTKEYS
+                } else if audio {
+                    SOURCE_HOTKEYS_AUDIO
+                } else {
+                    &[]
+                };
+                for (k, label) in list {
+                    if row(ui, d, &name, k, label, parse_bindings(hk.get(*k))) {
+                        let mut g = coll.lock();
+                        let c = &mut *g;
+                        if let Some(s) = c
+                            .sources
+                            .iter_mut()
+                            .chain(c.global_audio.iter_mut().map(|(_, s)| s))
+                            .find(|s| s.name == name)
+                        {
+                            if let Some(o) =
+                                s.extra.get_mut("hotkeys").and_then(|v| v.as_object_mut())
+                            {
+                                o.remove(*k);
+                            }
+                        }
+                        *dirty = true;
+                    }
+                }
+                if audio {
+                    // push-to-mute / push-to-talk enable + delay (advanced audio)
+                    ui.horizontal(|ui| {
+                        for (en, delay, l) in [
+                            (
+                                "push-to-mute",
+                                "push-to-mute-delay",
+                                "プッシュ・トゥ・ミュート有効",
+                            ),
+                            (
+                                "push-to-talk",
+                                "push-to-talk-delay",
+                                "プッシュ・トゥ・トーク有効",
+                            ),
+                        ] {
+                            let mut on = extra.get(en).and_then(|v| v.as_bool()).unwrap_or(false);
+                            let mut ms = extra.get(delay).and_then(|v| v.as_i64()).unwrap_or(0);
+                            let a = ui.checkbox(&mut on, l).changed();
+                            let b = ui
+                                .add(egui::DragValue::new(&mut ms).range(0..=5000).suffix(" ms"))
+                                .changed();
+                            if a || b {
+                                let mut g = coll.lock();
+                                let c = &mut *g;
+                                if let Some(s) = c
+                                    .sources
+                                    .iter_mut()
+                                    .chain(c.global_audio.iter_mut().map(|(_, s)| s))
+                                    .find(|s| s.name == name)
+                                {
+                                    s.extra.insert(en.into(), on.into());
+                                    s.extra.insert(delay.into(), ms.into());
+                                }
+                                *dirty = true;
+                            }
+                        }
+                    });
+                }
+            }
+        });
 }
