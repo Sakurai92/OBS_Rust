@@ -39,6 +39,8 @@ pub struct EngineStats {
     pub total_frames: u64,
     pub recording_since: Option<u64>,
     pub streaming_since: Option<u64>,
+    pub replay_since: Option<u64>,
+    pub recording_paused: bool,
     pub last_error: Option<String>,
     /// Bytes allocated by the core for frames/audio (for the memory display).
     pub core_bytes: usize,
@@ -48,6 +50,7 @@ pub struct EngineStats {
 pub enum OutputKind {
     Recording,
     Streaming,
+    ReplayBuffer,
 }
 
 struct ActiveOutput {
@@ -183,6 +186,19 @@ impl Engine {
                 };
                 (Target::Stream { url }, None)
             }
+            OutputKind::ReplayBuffer => {
+                let dir = replay_dir();
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("リプレイ用フォルダを作れません: {e}"))?;
+                (
+                    Target::Segments {
+                        dir,
+                        wrap: p.replay_buffer_seconds.max(1) + 3,
+                    },
+                    None,
+                )
+            }
         };
         let cfg = OutputConfig {
             ffmpeg: find_ffmpeg(),
@@ -215,6 +231,7 @@ impl Engine {
         match kind {
             OutputKind::Recording => st.recording_since = Some(now_ns()),
             OutputKind::Streaming => st.streaming_since = Some(now_ns()),
+            OutputKind::ReplayBuffer => st.replay_since = Some(now_ns()),
         }
         Ok(())
     }
@@ -222,6 +239,48 @@ impl Engine {
     /// Stop an output; returns the recording path if any. Finalizing runs in the background.
     pub fn stop_output(&self, kind: OutputKind) -> Option<PathBuf> {
         stop_output(&self.shared, kind)
+    }
+
+    /// Pause / resume recording (OBSBasic::PauseRecording).
+    pub fn set_recording_paused(&self, paused: bool) {
+        if let Some(o) = self.shared.outputs.lock().get(&OutputKind::Recording) {
+            o.out.set_paused(paused);
+            self.shared.stats.lock().recording_paused = paused;
+        }
+    }
+
+    /// Split the recording into a new file (obs_output "split_file").
+    pub fn split_recording(&self) -> Result<Option<PathBuf>, String> {
+        if !self.is_active(OutputKind::Recording) {
+            return Ok(None);
+        }
+        let old = self.stop_output(OutputKind::Recording);
+        self.start_output(OutputKind::Recording)?;
+        Ok(old)
+    }
+
+    /// Save the replay buffer (ReplayBuffer.Save) in the background; returns the file path.
+    pub fn save_replay(&self) -> Result<PathBuf, String> {
+        if !self.is_active(OutputKind::ReplayBuffer) {
+            return Err("リプレイバッファが開始されていません".into());
+        }
+        let p = self.shared.profile.lock().clone();
+        let dir = if p.rec_path.is_empty() {
+            default_video_dir()
+        } else {
+            PathBuf::from(&p.rec_path)
+        };
+        let out = dir.join(format!("Replay {}.mkv", local_timestamp()));
+        let o2 = out.clone();
+        let secs = p.replay_buffer_seconds.max(1);
+        let sh = self.shared.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::ffmpeg_out::save_replay(&find_ffmpeg(), &replay_dir(), secs, &o2)
+            {
+                sh.stats.lock().last_error = Some(format!("リプレイの保存に失敗: {e}"));
+            }
+        });
+        Ok(out)
     }
 
     /// Scene switch with the current transition (port of TransitionToScene).
@@ -253,6 +312,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         stop_output(&self.shared, OutputKind::Recording);
         stop_output(&self.shared, OutputKind::Streaming);
+        stop_output(&self.shared, OutputKind::ReplayBuffer);
         self.shared.stop.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -275,13 +335,21 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     }
     let mut st = shared.stats.lock();
     match kind {
-        OutputKind::Recording => st.recording_since = None,
+        OutputKind::Recording => {
+            st.recording_since = None;
+            st.recording_paused = false;
+        }
         OutputKind::Streaming => st.streaming_since = None,
+        OutputKind::ReplayBuffer => st.replay_since = None,
     }
     drop(st);
     let out = o.out;
     std::thread::spawn(move || out.stop());
     o.path
+}
+
+fn replay_dir() -> PathBuf {
+    std::env::temp_dir().join("obs-rust-replay")
 }
 
 fn default_video_dir() -> PathBuf {
@@ -794,6 +862,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             shared.stats.lock().last_error = Some(match k {
                 OutputKind::Recording => "録画が停止しました（ffmpegが終了）".into(),
                 OutputKind::Streaming => "配信が切断されました（ffmpegが終了）".into(),
+                OutputKind::ReplayBuffer => "リプレイバッファが停止しました（ffmpegが終了）".into(),
             });
         }
     }

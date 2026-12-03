@@ -148,6 +148,21 @@ impl App {
         self.out_devices = wasapi::devices(true);
     }
 
+    fn save_replay(&mut self) {
+        match self.engine.save_replay() {
+            Ok(p) => self.msg(format!("リプレイを保存しています: {}", p.display())),
+            Err(e) => self.msg(e),
+        }
+    }
+
+    fn split_recording(&mut self) {
+        match self.engine.split_recording() {
+            Ok(Some(p)) => self.msg(format!("録画を分割しました: {}", p.display())),
+            Ok(None) => {}
+            Err(e) => self.msg(e),
+        }
+    }
+
     fn toggle_output(&mut self, kind: OutputKind) {
         if self.engine.is_active(kind) {
             let p = self.engine.stop_output(kind);
@@ -176,6 +191,18 @@ impl App {
                 "OBSBasic.StopStreaming" | "OBSBasic.ForceStopStreaming" if st => {
                     self.toggle_output(OutputKind::Streaming)
                 }
+                "OBSBasic.PauseRecording" if rec => self.engine.set_recording_paused(true),
+                "OBSBasic.UnpauseRecording" if rec => self.engine.set_recording_paused(false),
+                "OBSBasic.SplitFile" if rec => self.split_recording(),
+                "OBSBasic.StartReplayBuffer"
+                    if !self.engine.is_active(OutputKind::ReplayBuffer) =>
+                {
+                    self.toggle_output(OutputKind::ReplayBuffer)
+                }
+                "OBSBasic.StopReplayBuffer" if self.engine.is_active(OutputKind::ReplayBuffer) => {
+                    self.toggle_output(OutputKind::ReplayBuffer)
+                }
+                "ReplayBuffer.Save" => self.save_replay(),
                 "OBSBasic.Transition" if self.studio() => {
                     let ps = self.engine.shared.collection.lock().current_scene.clone();
                     self.engine.transition_to(&ps);
@@ -1164,16 +1191,51 @@ impl App {
         {
             self.toggle_output(OutputKind::Recording);
         }
-        ui.add_enabled(
-            false,
-            egui::Button::new("仮想カメラ開始").min_size(EVec2::new(w, 26.0)),
-        )
-        .on_disabled_hover_text("今後のフェーズで移植予定");
-        ui.add_enabled(
-            false,
-            egui::Button::new("スタジオモード").min_size(EVec2::new(w, 26.0)),
-        )
-        .on_disabled_hover_text("今後のフェーズで移植予定");
+        if recording {
+            let paused = self.engine.shared.stats.lock().recording_paused;
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if paused {
+                        "▶ 再開"
+                    } else {
+                        "⏸ 一時停止"
+                    })
+                    .clicked()
+                {
+                    self.engine.set_recording_paused(!paused);
+                }
+                if ui
+                    .button("✂ 分割")
+                    .on_hover_text("録画ファイルを分割")
+                    .clicked()
+                {
+                    self.split_recording();
+                }
+            });
+        }
+        let replay = self.engine.is_active(OutputKind::ReplayBuffer);
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized(
+                    [w - 40.0, 26.0],
+                    egui::Button::new(if replay {
+                        "リプレイバッファ停止"
+                    } else {
+                        "リプレイバッファ開始"
+                    }),
+                )
+                .clicked()
+            {
+                self.toggle_output(OutputKind::ReplayBuffer);
+            }
+            if ui
+                .add_enabled(replay, egui::Button::new("💾"))
+                .on_hover_text("リプレイを保存")
+                .clicked()
+            {
+                self.save_replay();
+            }
+        });
         if ui.add_sized([w, 26.0], egui::Button::new("設定")).clicked() {
             self.open_settings();
         }
@@ -1209,9 +1271,17 @@ impl App {
                     process_memory_bytes() as f64 / 1048576.0
                 ));
                 ui.label(format!(
-                    "REC {}",
+                    "REC{} {}",
+                    if st.recording_paused {
+                        "(一時停止)"
+                    } else {
+                        ""
+                    },
                     fmt_t(st.recording_since).unwrap_or_else(|| "00:00:00".into())
                 ));
+                if st.replay_since.is_some() {
+                    ui.label("リプレイ ●");
+                }
                 ui.label(format!(
                     "LIVE {}",
                     fmt_t(st.streaming_since).unwrap_or_else(|| "00:00:00".into())

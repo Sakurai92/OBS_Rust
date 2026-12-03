@@ -83,6 +83,10 @@ pub enum Target {
     File { path: PathBuf, format: String },
     /// rtmp://, rtmps:// or srt:// URL (key already appended for RTMP).
     Stream { url: String },
+    /// Replay buffer: rolling 1-second MPEG-TS segments in `dir`
+    /// (port of replay-buffer behaviour of obs-ffmpeg-mux.c; MEMORY: kept on
+    /// disk instead of an in-RAM packet queue).
+    Segments { dir: PathBuf, wrap: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +231,25 @@ impl OutputConfig {
                     path.display().to_string(),
                 ]);
             }
+            Target::Segments { dir, wrap } => {
+                a.extend(
+                    [
+                        "-f",
+                        "segment",
+                        "-segment_time",
+                        "1",
+                        "-segment_format",
+                        "mpegts",
+                        "-segment_wrap",
+                        &wrap.to_string(),
+                        "-reset_timestamps",
+                        "1",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+                a.push(dir.join("seg%05d.ts").display().to_string());
+            }
             Target::Stream { url } => {
                 let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
                     "mpegts"
@@ -268,6 +291,9 @@ pub struct FfmpegOutput {
     interleave: parking_lot::Mutex<Vec<u8>>,
     channels: usize,
     failed: AtomicBool,
+    /// Recording pause (obs_output_pause): data is dropped while paused, so
+    /// the file continues seamlessly after resume.
+    paused: AtomicBool,
     pub frames_written: AtomicU64,
     pub bytes_written: AtomicU64,
 }
@@ -336,9 +362,17 @@ impl FfmpegOutput {
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
             failed: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
         }))
+    }
+
+    pub fn set_paused(&self, p: bool) {
+        self.paused.store(p, Ordering::Relaxed);
+    }
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn failed(&self) -> bool {
@@ -347,6 +381,9 @@ impl FfmpegOutput {
 
     /// Write one NV12 frame (planes tightly packed).
     pub fn write_video(&self, planes: &[Vec<u8>]) {
+        if self.paused() {
+            return;
+        }
         let mut g = self.stdin.lock();
         let Some(w) = g.as_mut() else { return };
         for p in planes {
@@ -363,6 +400,9 @@ impl FfmpegOutput {
 
     /// Write one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
     pub fn write_audio(&self, planar: &[f32]) {
+        if self.paused() {
+            return;
+        }
         let mut buf = self.interleave.lock();
         buf.clear();
         buf.reserve(planar.len() * 4);
@@ -408,6 +448,68 @@ impl FfmpegOutput {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+/// Save the newest `seconds` of replay segments to `out` (stream copy).
+/// Runs ffmpeg's concat demuxer; blocking.
+pub fn save_replay(
+    ffmpeg: &std::path::Path,
+    dir: &std::path::Path,
+    seconds: u32,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let mut segs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|e| e.path().extension().map(|x| x == "ts").unwrap_or(false))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    segs.sort();
+    // the newest segment is still being written: include it, ffmpeg copies what exists
+    let take = (seconds as usize + 1).min(segs.len());
+    if take == 0 {
+        return Err("リプレイバッファにまだデータがありません".into());
+    }
+    let list: String = segs[segs.len() - take..]
+        .iter()
+        .map(|(_, p)| {
+            format!(
+                "file '{}'\n",
+                p.display().to_string().replace('\'', "'\\''")
+            )
+        })
+        .collect();
+    let list_path = dir.join("concat.txt");
+    std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ])
+    .arg(&list_path)
+    .args(["-c", "copy"])
+    .arg(out)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let st = cmd.status().map_err(|e| e.to_string())?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("ffmpeg が失敗しました ({st})"))
     }
 }
 
