@@ -22,8 +22,7 @@ jobs:
       - name: Locate Python (Python scripting test)
         run: |
           $dir = Split-Path (Get-Command python).Source
-          $dll = Get-ChildItem $dir -Filter "python3??.dll" | Select-Object -First 1
-          if ($dll) { "OBSR_PYTHON_LIB=$($dll.FullName)" | Out-File -Append $env:GITHUB_ENV }
+          "OBSR_PYTHON_LIB=$dir" | Out-File -Append $env:GITHUB_ENV
       - name: Test
         env:
           OBSR_REQUIRE_D3D: "1"

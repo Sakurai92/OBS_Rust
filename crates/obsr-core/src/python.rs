@@ -95,7 +95,11 @@ unsafe extern "C" fn native_call(_self: Obj, args: Obj) -> Obj {
 /// "Python install path"); also accepts the library file itself.
 pub fn find_library(dir: &Path) -> Option<PathBuf> {
     if dir.is_file() {
-        return Some(dir.to_path_buf());
+        let n = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        if n != "python3.dll" {
+            return Some(dir.to_path_buf());
+        }
+        return find_library(dir.parent()?);
     }
     let rd = std::fs::read_dir(dir).ok()?;
     let mut v: Vec<PathBuf> = rd
@@ -418,7 +422,7 @@ def script_load(s):
 
     fn lib() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("OBSR_PYTHON_LIB") {
-            return Some(PathBuf::from(p));
+            return find_library(std::path::Path::new(&p));
         }
         ["/usr/lib/x86_64-linux-gnu/libpython3.13.so.1.0", "/usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0", "/usr/lib/x86_64-linux-gnu/libpython3.11.so.1.0"]
             .iter()
