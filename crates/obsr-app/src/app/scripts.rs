@@ -3,7 +3,8 @@
 
 use super::App;
 use eframe::egui;
-use obsr_core::scripting::{events, FrontendHost, PropKind, Script};
+use obsr_core::python::PyScript;
+use obsr_core::scripting::{events, FrontendHost, Prop, PropKind, Script};
 use obsr_core::SceneCollection;
 use obsr_win::engine::OutputKind;
 use serde_json::{Map, Value};
@@ -61,11 +62,92 @@ impl FrontendHost for Host {
     }
 }
 
+/// A loaded Lua or Python script.
+pub enum AnyScript {
+    Lua(Script),
+    Py(PyScript),
+}
+
+macro_rules! each {
+    ($s:expr, $x:ident => $e:expr) => {
+        match $s {
+            AnyScript::Lua($x) => $e,
+            AnyScript::Py($x) => $e,
+        }
+    };
+}
+
+impl AnyScript {
+    fn load(path: &str, settings: Map<String, Value>, host: Rc<dyn FrontendHost>, py: Option<&std::path::Path>) -> Self {
+        if path.to_lowercase().ends_with(".py") {
+            AnyScript::Py(PyScript::load(path, settings, host, py))
+        } else {
+            AnyScript::Lua(Script::load(path, settings, host))
+        }
+    }
+    fn path(&self) -> &str {
+        each!(self, s => &s.path)
+    }
+    fn error(&self) -> Option<&String> {
+        each!(self, s => s.error.as_ref())
+    }
+    fn description(&self) -> &str {
+        each!(self, s => &s.description)
+    }
+    fn settings(&self) -> &Map<String, Value> {
+        each!(self, s => &s.settings)
+    }
+    fn properties(&mut self) -> Vec<Prop> {
+        each!(self, s => s.properties())
+    }
+    fn update(&mut self, m: Map<String, Value>) {
+        each!(self, s => s.update(m))
+    }
+    fn press_button(&mut self, n: &str) {
+        each!(self, s => s.press_button(n))
+    }
+    fn tick(&mut self, dt: f64) {
+        each!(self, s => s.tick(dt))
+    }
+    fn event(&mut self, e: i64) {
+        each!(self, s => s.event(e))
+    }
+    fn save(&mut self) -> Map<String, Value> {
+        each!(self, s => s.save())
+    }
+    fn unload(&mut self) {
+        each!(self, s => s.unload())
+    }
+    fn take_log(&mut self) -> Vec<String> {
+        each!(self, s => s.take_log())
+    }
+}
+
+fn python_ini() -> std::path::PathBuf {
+    crate::paths::rust_root().join("user.ini")
+}
+
+/// [Python] Path64bit in user.ini (OBS keeps it in user.ini too).
+pub fn python_path() -> String {
+    obsr_core::profile::Ini::load(&python_ini())
+        .ok()
+        .and_then(|i| i.get("Python", "Path64bit").map(String::from))
+        .unwrap_or_default()
+}
+
+fn set_python_path(p: &str) {
+    let mut ini = obsr_core::profile::Ini::load(&python_ini()).unwrap_or_default();
+    ini.set("Python", "Path64bit", p);
+    let _ = std::fs::write(python_ini(), ini.to_string());
+}
+
 #[derive(Default)]
 pub struct Scripts {
     pub open: bool,
     host: Option<Rc<Host>>,
-    pub list: Vec<Script>,
+    pub list: Vec<AnyScript>,
+    python: Option<String>,
+    tab: u8,
     selected: usize,
     last: Option<Instant>,
     prev_active: [bool; 3],
@@ -90,6 +172,13 @@ impl App {
             .clone()
     }
 
+    fn python_lib(&mut self) -> Option<std::path::PathBuf> {
+        let p = self.scripts.python.get_or_insert_with(python_path).clone();
+        (!p.is_empty())
+            .then(|| obsr_core::python::find_library(std::path::Path::new(&p)))
+            .flatten()
+    }
+
     /// Load the scripts stored in the current collection.
     pub(super) fn scripts_load(&mut self) {
         for s in &mut self.scripts.list {
@@ -98,8 +187,9 @@ impl App {
         self.scripts.list.clear();
         let saved = obsr_core::scripting::saved_scripts(&self.engine.shared.collection.lock());
         let host = self.script_host();
+        let py = self.python_lib();
         for (p, settings) in saved {
-            self.scripts.list.push(Script::load(&p, settings, host.clone()));
+            self.scripts.list.push(AnyScript::load(&p, settings, host.clone(), py.as_deref()));
         }
     }
 
@@ -108,7 +198,7 @@ impl App {
             .scripts
             .list
             .iter_mut()
-            .map(|s| (s.path.clone(), s.save()))
+            .map(|s| (s.path().to_string(), s.save()))
             .collect();
         if v.is_empty() && obsr_core::scripting::saved_scripts(&self.engine.shared.collection.lock()).is_empty() {
             return;
@@ -164,7 +254,7 @@ impl App {
             }
             s.tick(dt);
             for l in s.take_log() {
-                log::info!("[script {}] {l}", s.path);
+                log::info!("[script {}] {l}", s.path());
                 self.scripts.log.push(l);
             }
         }
@@ -196,11 +286,46 @@ impl App {
             .default_size([640.0, 420.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.scripts.tab, 0, "スクリプト");
+                    ui.selectable_value(&mut self.scripts.tab, 1, "Python 設定");
+                });
+                ui.separator();
+                if self.scripts.tab == 1 {
+                    let mut p = self.scripts.python.get_or_insert_with(python_path).clone();
+                    ui.label("Python インストールパス (64bit, python3XX.dll があるフォルダ)");
+                    ui.horizontal(|ui| {
+                        let mut ch = ui.text_edit_singleline(&mut p).changed();
+                        if ui.button("参照").clicked() {
+                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                p = d.display().to_string();
+                                ch = true;
+                            }
+                        }
+                        if ch {
+                            set_python_path(&p);
+                            self.scripts.python = Some(p.clone());
+                        }
+                    });
+                    match obsr_core::python::find_library(std::path::Path::new(&p)) {
+                        _ if obsr_core::python::loaded() => {
+                            ui.label("Python は読み込み済みです（変更は再起動後に反映）");
+                        }
+                        Some(l) => {
+                            ui.label(format!("使用するライブラリ: {}", l.display()));
+                        }
+                        None => {
+                            ui.colored_label(egui::Color32::YELLOW, "Python が見つかりません");
+                        }
+                    }
+                    return;
+                }
+                ui.horizontal(|ui| {
                     if ui.button("＋ 追加").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Lua", &["lua"]).pick_file() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("スクリプト", &["lua", "py"]).pick_file() {
                             let host = self.script_host();
+                            let py = self.python_lib();
                             let path = p.display().to_string();
-                            self.scripts.list.push(Script::load(&path, Map::new(), host));
+                            self.scripts.list.push(AnyScript::load(&path, Map::new(), host, py.as_deref()));
                             self.scripts.selected = self.scripts.list.len() - 1;
                             self.dirty = true;
                         }
@@ -214,16 +339,18 @@ impl App {
                     if ui.button("⟳ 再読み込み").clicked() && self.scripts.selected < self.scripts.list.len() {
                         let i = self.scripts.selected;
                         let host = self.script_host();
+                        let py = self.python_lib();
                         let mut old = self.scripts.list.remove(i);
                         let st = old.save();
                         old.unload();
-                        self.scripts.list.insert(i, Script::load(&old.path, st, host));
+                        let path = old.path().to_string();
+                        self.scripts.list.insert(i, AnyScript::load(&path, st, host, py.as_deref()));
                     }
                 });
                 ui.separator();
                 ui.columns(2, |cols| {
                     for (i, s) in self.scripts.list.iter().enumerate() {
-                        let name = std::path::Path::new(&s.path)
+                        let name = std::path::Path::new(s.path())
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
@@ -235,14 +362,14 @@ impl App {
                     let Some(s) = self.scripts.list.get_mut(self.scripts.selected) else {
                         return;
                     };
-                    if let Some(e) = &s.error {
+                    if let Some(e) = s.error() {
                         ui.colored_label(egui::Color32::RED, e);
                     }
-                    if !s.description.is_empty() {
-                        ui.label(&s.description);
+                    if !s.description().is_empty() {
+                        ui.label(s.description());
                         ui.separator();
                     }
-                    let mut settings = s.settings.clone();
+                    let mut settings = s.settings().clone();
                     let mut changed = false;
                     let mut press = None;
                     let def = |m: &Map<String, Value>, k: &str| {
