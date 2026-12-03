@@ -1,6 +1,7 @@
 use crate::paths::Paths;
 
 mod filters_ui;
+mod tools;
 use eframe::egui::{
     self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EVec2,
 };
@@ -18,8 +19,7 @@ use obsr_win::{Engine, OutputKind};
 use std::time::{Duration, Instant};
 
 pub fn run() -> eframe::Result {
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    tools::init_logger();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OBS_Rust")
@@ -115,6 +115,7 @@ struct App {
     ws_cfg: obsr_win::websocket::Config,
     ws_server: Option<obsr_win::websocket::Server>,
     ws_dialog: bool,
+    tools: tools::Tools,
     next_projector: u64,
     /// Filters window: source name and selected filter index.
     filters_for: Option<(String, usize)>,
@@ -155,6 +156,7 @@ impl App {
             ws_cfg: obsr_win::websocket::Config::default(),
             ws_server: None,
             ws_dialog: false,
+            tools: Default::default(),
             next_projector: 0,
             filters_for: None,
             rename: None,
@@ -846,6 +848,18 @@ impl App {
                 }
             });
             ui.menu_button("ツール(T)", |ui| {
+                if ui.button("出力タイマー").clicked() {
+                    self.tools.timer_open = true;
+                    ui.close();
+                }
+                if ui.button("自動シーン切替").clicked() {
+                    self.tools.switcher_open = true;
+                    ui.close();
+                }
+                if ui.button("ログビューア").clicked() {
+                    self.tools.log_open = true;
+                    ui.close();
+                }
                 if ui.button("WebSocket サーバー設定").clicked() {
                     self.ws_dialog = true;
                     ui.close();
@@ -2071,6 +2085,7 @@ impl App {
         self.name_prompt_window(ctx);
         self.projector_windows(ctx);
         self.websocket_window(ctx);
+        self.tools_windows(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }
@@ -2550,6 +2565,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_hotkeys();
+        self.tools_tick();
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("docks")
