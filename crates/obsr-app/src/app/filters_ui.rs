@@ -249,6 +249,12 @@ pub const SPECS: &[Spec] = &[
         props: &[P::Text("resolution", "解像度 (例: 1280x720)")],
     },
     Spec {
+        id: "vst_filter",
+        label: "VST 2.x プラグイン",
+        audio: true,
+        props: &[],
+    },
+    Spec {
         id: "gpu_delay",
         label: "レンダリング遅延",
         audio: false,
@@ -435,6 +441,7 @@ impl App {
                 .collect()
         };
         let src_name = name.clone();
+        let mut vst_msg: Option<String> = None;
         let before = filters.clone();
         let mut open = true;
         egui::Window::new(format!("'{name}' のフィルタ"))
@@ -503,6 +510,38 @@ impl App {
                         match spec(&f.id) {
                             Some(sp) => {
                                 props_ui(ui, sp.props, &mut f.settings);
+                                if f.id == "vst_filter" {
+                                    let cur = f.settings.get("plugin_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let label = std::path::Path::new(&cur)
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| "（未選択）".into());
+                                    egui::ComboBox::from_label("VST 2.x プラグイン")
+                                        .selected_text(label)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            for p in self.vst_plugins.get_or_insert_with(obsr_win::vst::find_plugins).iter() {
+                                                let n = std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                                if ui.selectable_label(*p == cur, n).on_hover_text(p).clicked() {
+                                                    f.settings.insert("plugin_path".into(), p.clone().into());
+                                                    f.settings.remove("chunk_data");
+                                                }
+                                            }
+                                        });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("参照...").clicked() {
+                                            if let Some(p) = rfd::FileDialog::new().add_filter("VST", &["dll"]).pick_file() {
+                                                f.settings.insert("plugin_path".into(), p.display().to_string().into());
+                                                f.settings.remove("chunk_data");
+                                            }
+                                        }
+                                        if ui.button("プラグインのインターフェースを開く").clicked()
+                                            && !obsr_win::vst::open_editor(&cur)
+                                        {
+                                            vst_msg = Some("プラグインが読み込まれていないか、エディタがありません".to_string());
+                                        }
+                                    });
+                                }
                                 if f.id == "compressor_filter" {
                                     // sidechain/ducking source (compressor-filter.c)
                                     let cur = f
@@ -538,6 +577,9 @@ impl App {
                     }
                 });
             });
+        if let Some(m) = vst_msg {
+            self.msg(m);
+        }
         if filters != before {
             let n = name.clone();
             self.with_coll(|c| {

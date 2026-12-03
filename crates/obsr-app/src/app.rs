@@ -175,6 +175,7 @@ struct App {
     exit_confirmed: bool,
     mv: multiview::MultiviewState,
     wizard: Option<wizard::Wizard>,
+    vst_plugins: Option<Vec<String>>,
 }
 
 impl App {
@@ -219,6 +220,7 @@ impl App {
             exit_confirmed: false,
             mv: Default::default(),
             wizard: None,
+            vst_plugins: None,
         };
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
@@ -3324,6 +3326,24 @@ impl eframe::App for App {
         self.handle_hotkeys();
         self.tools_tick();
         self.reconnect_tick();
+        // VST editor state -> filter settings (obs-vst saves the chunk)
+        for (path, chunk) in obsr_win::vst::take_chunk_updates() {
+            self.with_coll(|c| {
+                let all = c
+                    .sources
+                    .iter_mut()
+                    .chain(c.global_audio.iter_mut().map(|(_, s)| s));
+                for s in all {
+                    for f in s.filters.iter_mut().filter(|f| f.id == "vst_filter") {
+                        if f.settings.get("plugin_path").and_then(|v| v.as_str())
+                            == Some(path.as_str())
+                        {
+                            f.settings.insert("chunk_data".into(), chunk.clone().into());
+                        }
+                    }
+                }
+            });
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.exit_confirmed
             && self.general.confirm_on_exit

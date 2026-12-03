@@ -29,6 +29,8 @@ pub mod image;
 #[cfg(windows)]
 pub mod text;
 #[cfg(windows)]
+pub mod vst;
+#[cfg(windows)]
 pub mod wasapi;
 #[cfg(windows)]
 pub mod websocket_backend;

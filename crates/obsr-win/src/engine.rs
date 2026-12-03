@@ -116,6 +116,7 @@ impl std::ops::Deref for Engine {
 
 impl Engine {
     pub fn start(collection: SceneCollection, profile: Profile) -> Self {
+        obsr_core::audio_filters::set_external_factory(crate::vst::factory);
         let encoder = VideoEncoder::from_obs_id(&profile.stream_encoder);
         let shared = Arc::new(Shared {
             collection: Mutex::new(collection),

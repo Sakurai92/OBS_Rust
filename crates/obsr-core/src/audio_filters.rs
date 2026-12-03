@@ -124,7 +124,49 @@ enum Kind {
         frames: usize,
         lines: Vec<VecDeque<f32>>,
     },
+    /// Platform filter (VST, noise suppression...) from the registered factory.
+    External(External),
     Passthrough,
+}
+
+/// A filter implemented outside the core (obsr-win registers a factory).
+pub trait ExternalFilter: Send {
+    fn process(&mut self, planes: &mut [&mut [f32]]);
+}
+
+#[derive(Clone)]
+pub struct External(std::sync::Arc<parking_lot::Mutex<Box<dyn ExternalFilter>>>);
+
+impl std::fmt::Debug for External {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("External")
+    }
+}
+
+/// (filter id, settings, sample rate) -> instance
+pub type ExternalFactory = fn(&str, &Map<String, Value>, u32) -> Option<Box<dyn ExternalFilter>>;
+
+static FACTORY: parking_lot::RwLock<Option<ExternalFactory>> = parking_lot::RwLock::new(None);
+
+/// Register the platform's filter factory (vst_filter, noise_suppress_filter...).
+pub fn set_external_factory(f: ExternalFactory) {
+    *FACTORY.write() = Some(f);
+}
+
+/// Settings keys that change without re-creating the filter (VST plugin
+/// state written back by the editor).
+fn volatile_key(k: &str) -> bool {
+    matches!(k, "chunk_data" | "chunk_hash")
+}
+
+fn same_settings(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let strip = |m: &Map<String, Value>| -> Map<String, Value> {
+        m.iter()
+            .filter(|(k, _)| !volatile_key(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    strip(a) == strip(b)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,7 +293,11 @@ impl AudioFilter {
                 frames: (num(s, "delay_ms", 0.0).max(0.0) * rate as f64 / 1000.0) as usize,
                 lines: Vec::new(),
             },
-            _ => Kind::Passthrough,
+            other => FACTORY
+                .read()
+                .and_then(|f| f(other, s, rate))
+                .map(|b| Kind::External(External(std::sync::Arc::new(parking_lot::Mutex::new(b)))))
+                .unwrap_or(Kind::Passthrough),
         };
         Self {
             id: id.to_string(),
@@ -269,6 +315,7 @@ impl AudioFilter {
         let n = planes[0].len();
         match &mut self.kind {
             Kind::Passthrough => {}
+            Kind::External(e) => e.0.lock().process(planes),
             Kind::Gain(g) => {
                 for p in planes.iter_mut() {
                     p.iter_mut().for_each(|s| *s *= *g);
@@ -497,7 +544,7 @@ impl AudioFilterChain {
                 .filters
                 .iter()
                 .zip(&wanted)
-                .all(|(a, b)| a.id == b.id && a.settings == b.settings);
+                .all(|(a, b)| a.id == b.id && same_settings(&a.settings, &b.settings));
         if !same {
             self.rate = rate;
             self.filters = wanted
