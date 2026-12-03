@@ -58,6 +58,20 @@ struct Drag {
     item: i64,
     start_pos: Vec2,
     start_canvas: Vec2,
+    /// Corner resize (OBSBasicPreview::StretchItem): opposite corner in unit
+    /// box coords, plus the item state at drag start.
+    resize: Option<Resize>,
+}
+
+#[derive(Clone)]
+struct Resize {
+    opp: Vec2,
+    corner: Vec2,
+    start_box: obsr_core::math::Affine2,
+    start_scale: Vec2,
+    start_bounds: Vec2,
+    bounded: bool,
+    align: Vec2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -799,7 +813,54 @@ impl App {
         let to_screen = |v: Vec2| Pos2::new(rect.min.x + v.x * scale, rect.min.y + v.y * scale);
 
         // selection / move (OBSBasicPreview, simplified: select + drag to move)
-        if resp.drag_started() || resp.clicked() {
+        // corner handles of the selected item take precedence
+        let mut handle_hit = None;
+        if resp.drag_started() {
+            if let (Some(id), Some(p)) = (self.selected_item, resp.interact_pointer_pos()) {
+                let c = self.engine.shared.collection.lock();
+                if let Some(it) = c
+                    .scene(&c.current_scene)
+                    .and_then(|s| s.items.iter().find(|i| i.id == id))
+                {
+                    for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                        let sp = to_screen(it.box_transform.apply(Vec2::new(cx, cy)));
+                        if (sp - p).length() < 10.0 && !it.locked {
+                            let ax = if it.align.0 & Align::LEFT != 0 {
+                                0.0
+                            } else if it.align.0 & Align::RIGHT != 0 {
+                                1.0
+                            } else {
+                                0.5
+                            };
+                            let ay = if it.align.0 & Align::TOP != 0 {
+                                0.0
+                            } else if it.align.0 & Align::BOTTOM != 0 {
+                                1.0
+                            } else {
+                                0.5
+                            };
+                            handle_hit = Some(Drag {
+                                item: id,
+                                start_pos: it.pos,
+                                start_canvas: to_canvas(p),
+                                resize: Some(Resize {
+                                    opp: Vec2::new(1.0 - cx, 1.0 - cy),
+                                    corner: Vec2::new(cx, cy),
+                                    start_box: it.box_transform,
+                                    start_scale: it.scale,
+                                    start_bounds: it.bounds,
+                                    bounded: it.bounds_type != BoundsType::None,
+                                    align: Vec2::new(ax, ay),
+                                }),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(d) = handle_hit {
+            self.drag = Some(d);
+        } else if resp.drag_started() || resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let cp = to_canvas(p);
                 let hit = {
@@ -818,6 +879,7 @@ impl App {
                         item: id,
                         start_pos: pos,
                         start_canvas: cp,
+                        resize: None,
                     });
                 }
             }
@@ -826,14 +888,55 @@ impl App {
             if let (Some(d), Some(p)) = (&self.drag, resp.interact_pointer_pos()) {
                 let cp = to_canvas(p);
                 let (id, sp, sc) = (d.item, d.start_pos, d.start_canvas);
-                self.with_coll(|c| {
-                    let cur = c.current_scene.clone();
-                    if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                        it.pos =
-                            Vec2::new((sp.x + cp.x - sc.x).round(), (sp.y + cp.y - sc.y).round());
-                        it.last_width = u32::MAX; // force transform update
+                if let Some(r) = d.resize.clone() {
+                    let free = ui.input(|i| i.modifiers.shift);
+                    if let Some(inv) = r.start_box.inverse() {
+                        let u = inv.apply(cp);
+                        let dx = r.corner.x - r.opp.x;
+                        let dy = r.corner.y - r.opp.y;
+                        let mut k = Vec2::new(
+                            ((u.x - r.opp.x) / dx).max(0.01),
+                            ((u.y - r.opp.y) / dy).max(0.01),
+                        );
+                        if !free {
+                            // keep aspect ratio (default for corner handles in OBS)
+                            let m = k.x.max(k.y);
+                            k = Vec2::new(m, m);
+                        }
+                        let a = Vec2::new(
+                            r.opp.x + (r.align.x - r.opp.x) * k.x,
+                            r.opp.y + (r.align.y - r.opp.y) * k.y,
+                        );
+                        let new_pos = r.start_box.apply(a);
+                        self.with_coll(|c| {
+                            let cur = c.current_scene.clone();
+                            if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                                if r.bounded {
+                                    it.bounds = Vec2::new(
+                                        (r.start_bounds.x * k.x).round().max(1.0),
+                                        (r.start_bounds.y * k.y).round().max(1.0),
+                                    );
+                                } else {
+                                    it.scale =
+                                        Vec2::new(r.start_scale.x * k.x, r.start_scale.y * k.y);
+                                }
+                                it.pos = Vec2::new(new_pos.x.round(), new_pos.y.round());
+                                it.last_width = u32::MAX;
+                            }
+                        });
                     }
-                });
+                } else {
+                    self.with_coll(|c| {
+                        let cur = c.current_scene.clone();
+                        if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
+                            it.pos = Vec2::new(
+                                (sp.x + cp.x - sc.x).round(),
+                                (sp.y + cp.y - sc.y).round(),
+                            );
+                            it.last_width = u32::MAX; // force transform update
+                        }
+                    });
+                }
             }
         }
         if resp.drag_stopped() {
