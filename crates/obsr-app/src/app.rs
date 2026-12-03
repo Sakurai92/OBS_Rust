@@ -1614,6 +1614,9 @@ impl App {
                                     }
                                 });
                             ui.end_row();
+                            ui.label("リプレイバッファの最大時間");
+                            ui.add(egui::DragValue::new(&mut p.replay_buffer_seconds).range(1..=21600).suffix(" 秒"));
+                            ui.end_row();
                             ui.label("録画ファイルのパス");
                             ui.horizontal(|ui| {
                                 ui.add(
