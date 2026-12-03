@@ -700,7 +700,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
     let mut captures: HashMap<String, (String, Option<AnyCapture>)> = HashMap::new();
     // decoded images by path (image_source / slideshow)
     type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-    let mut images: HashMap<PathBuf, Option<(Tex, u32, u32)>> = HashMap::new();
+    let mut images: HashMap<PathBuf, Option<Vec<crate::image::AnimFrame>>> = HashMap::new();
     let t_start = now_ns();
     // media / video capture devices decoded by ffmpeg: name -> (input key, decoder, texture, serial)
     let mut media: HashMap<
@@ -758,12 +758,12 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     continue;
                 };
                 let img = images.entry(path.clone()).or_insert_with(|| {
-                    crate::image::load(&dev, &path)
+                    crate::image::load_anim(&dev, &path)
                         .map_err(|e| log::warn!("image {}: {e}", path.display()))
                         .ok()
                 });
-                if let Some(i) = img {
-                    out.insert(src.name.clone(), i.clone());
+                if let Some(i) = img.as_ref().and_then(|f| crate::image::anim_frame(f, ms)) {
+                    out.insert(src.name.clone(), i);
                 }
                 used.push(path);
             }
@@ -1167,7 +1167,11 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             ),
         > = captures
             .iter()
-            .filter_map(|(k, (_, c))| c.as_ref().and_then(|c| c.frame(&dev)).map(|f| (k.as_str(), f)))
+            .filter_map(|(k, (_, c))| {
+                c.as_ref()
+                    .and_then(|c| c.frame(&dev))
+                    .map(|f| (k.as_str(), f))
+            })
             .collect();
         for (k, (_, _, cur)) in &delay_bufs {
             frames.insert(k.as_str(), cur.clone());

@@ -8,6 +8,7 @@
 
 pub mod audio;
 pub mod audio_filters;
+pub mod autoconfig;
 pub mod collection;
 pub mod hotkey;
 pub mod math;

@@ -4,6 +4,7 @@ mod filters_ui;
 mod general;
 mod multiview;
 mod tools;
+mod wizard;
 use eframe::egui::{
     self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EVec2,
 };
@@ -172,6 +173,7 @@ struct App {
     confirm: Option<Option<OutputKind>>,
     exit_confirmed: bool,
     mv: multiview::MultiviewState,
+    wizard: Option<wizard::Wizard>,
 }
 
 impl App {
@@ -215,9 +217,11 @@ impl App {
             confirm: None,
             exit_confirmed: false,
             mv: Default::default(),
+            wizard: None,
         };
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
+        cc.egui_ctx.set_theme(app.general.theme_preference());
         app.init_websocket();
         app
     }
@@ -1041,6 +1045,12 @@ impl App {
                 }
                 if ui.button("ログビューア").clicked() {
                     self.tools.log_open = true;
+                    ui.close();
+                }
+                if ui.button("自動構成ウィザード").clicked() {
+                    let p = self.engine.shared.profile.lock();
+                    self.wizard = Some(wizard::Wizard::new((p.base_width, p.base_height)));
+                    drop(p);
                     ui.close();
                 }
                 if ui.button("WebSocket サーバー設定").clicked() {
@@ -2361,6 +2371,7 @@ impl App {
         self.name_prompt_window(ctx);
         self.projector_windows(ctx);
         self.multiview_window(ctx);
+        self.wizard_window(ctx);
         self.websocket_window(ctx);
         self.tools_windows(ctx);
         self.transform_window(ctx);
@@ -2701,6 +2712,22 @@ impl App {
                     .show(ui, |ui| match d.tab {
                         3 => {}
                         4 => {
+                            ui.label("テーマ");
+                            egui::ComboBox::from_id_salt("theme")
+                                .selected_text(
+                                    general::THEMES
+                                        .iter()
+                                        .find(|t| t.0 == g.theme)
+                                        .map(|t| t.1)
+                                        .unwrap_or(g.theme.as_str())
+                                        .to_string(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (id, l) in general::THEMES {
+                                        ui.selectable_value(&mut g.theme, id.to_string(), l);
+                                    }
+                                });
+                            ui.end_row();
                             ui.label("出力");
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.warn_before_start_stream, "配信開始時に確認ダイアログを表示");
@@ -3089,6 +3116,7 @@ impl App {
             *self.engine.shared.profile.lock() = live;
             self.general = d.general.clone();
             self.general.save();
+            ctx.set_theme(self.general.theme_preference());
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));
             }

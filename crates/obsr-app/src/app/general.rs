@@ -27,6 +27,8 @@ pub struct GeneralSettings {
     pub multiview_layout: u32,
     pub multiview_draw_names: bool,
     pub multiview_draw_areas: bool,
+    /// [Appearance] Theme (OBS theme id; "Light" in the id = light)
+    pub theme: String,
 }
 
 impl Default for GeneralSettings {
@@ -52,6 +54,7 @@ impl Default for GeneralSettings {
             multiview_layout: 0,
             multiview_draw_names: true,
             multiview_draw_areas: true,
+            theme: "com.obsproject.Yami.Original".into(),
         }
     }
 }
@@ -104,6 +107,10 @@ impl GeneralSettings {
             multiview_layout: ini.get_u32(w, "MultiviewLayout").unwrap_or(0),
             multiview_draw_names: b(w, "MultiviewDrawNames", d.multiview_draw_names),
             multiview_draw_areas: b(w, "MultiviewDrawAreas", d.multiview_draw_areas),
+            theme: ini
+                .get("Appearance", "Theme")
+                .unwrap_or(&d.theme)
+                .to_string(),
         }
     }
 
@@ -141,6 +148,7 @@ impl GeneralSettings {
         ini.set(w, "MultiviewLayout", self.multiview_layout);
         ini.set(w, "MultiviewDrawNames", self.multiview_draw_names);
         ini.set(w, "MultiviewDrawAreas", self.multiview_draw_areas);
+        ini.set("Appearance", "Theme", &self.theme);
     }
 
     pub fn load() -> Self {
@@ -157,6 +165,24 @@ impl GeneralSettings {
             let _ = std::fs::create_dir_all(d);
         }
         let _ = std::fs::write(p, ini.to_string());
+    }
+}
+
+pub const THEMES: [(&str, &str); 3] = [
+    ("com.obsproject.Yami.Original", "Yami (ダーク)"),
+    ("com.obsproject.Yami.Light", "Light (ライト)"),
+    ("com.obsproject.System", "システム"),
+];
+
+impl GeneralSettings {
+    pub fn theme_preference(&self) -> eframe::egui::ThemePreference {
+        if self.theme.contains("System") {
+            eframe::egui::ThemePreference::System
+        } else if self.theme.contains("Light") {
+            eframe::egui::ThemePreference::Light
+        } else {
+            eframe::egui::ThemePreference::Dark
+        }
     }
 }
 

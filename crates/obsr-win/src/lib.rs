@@ -10,6 +10,7 @@ pub mod ffmpeg_out;
 
 #[cfg(windows)]
 pub mod capture;
+#[cfg(windows)]
 pub mod capture_legacy;
 #[cfg(windows)]
 pub mod compositor;

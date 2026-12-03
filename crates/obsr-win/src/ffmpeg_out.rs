@@ -67,6 +67,48 @@ impl VideoEncoder {
             Self::X264 => "x264 (ソフトウェア)",
         }
     }
+    pub fn ffmpeg_codec(self) -> &'static str {
+        match self {
+            Self::NvencH264 => "h264_nvenc",
+            Self::NvencHevc => "hevc_nvenc",
+            Self::NvencAv1 => "av1_nvenc",
+            Self::QsvH264 => "h264_qsv",
+            Self::AmfH264 => "h264_amf",
+            Self::X264 => "libx264",
+        }
+    }
+
+    /// Encode one tiny frame to see whether the encoder works on this machine
+    /// (the wizard's hardware check).
+    pub fn probe(self, ffmpeg: &std::path::Path) -> bool {
+        let mut cmd = std::process::Command::new(ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:r=30",
+            "-frames:v",
+            "1",
+            "-c:v",
+            self.ffmpeg_codec(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    }
+
     pub const ALL: [VideoEncoder; 6] = [
         Self::NvencH264,
         Self::NvencHevc,
@@ -662,6 +704,19 @@ pub fn find_ffmpeg() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_software_encoder() {
+        let ff = super::find_ffmpeg();
+        if std::process::Command::new(&ff)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return; // no ffmpeg here
+        }
+        assert!(super::VideoEncoder::X264.probe(&ff));
+    }
+
     use super::*;
 
     #[test]

@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM,
+};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -76,7 +78,12 @@ impl DxgiCapture {
                         let (w, h, _) = texture_size(&t);
                         if g.size != (w, h) || g.tex.is_none() {
                             g.tex = dev
-                                .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE)
+                                .texture(
+                                    w,
+                                    h,
+                                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    D3D11_BIND_SHADER_RESOURCE,
+                                )
                                 .ok();
                             g.size = (w, h);
                         }
@@ -162,7 +169,10 @@ impl GdiCapture {
     pub fn frame(&self, dev: &Device) -> Option<(ID3D11Texture2D, u32, u32)> {
         let hwnd = HWND(self.hwnd as _);
         let mut g = self.inner.lock();
-        if g.last.map(|t| t.elapsed() < std::time::Duration::from_millis(8)).unwrap_or(false) {
+        if g.last
+            .map(|t| t.elapsed() < std::time::Duration::from_millis(8))
+            .unwrap_or(false)
+        {
             return g.tex.clone().map(|t| (t, g.size.0, g.size.1));
         }
         g.last = Some(std::time::Instant::now());
@@ -175,10 +185,22 @@ impl GdiCapture {
                 GetClientRect(hwnd, &mut r).ok()?;
             } else {
                 GetWindowRect(hwnd, &mut r).ok()?;
-                r = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+                r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: r.right - r.left,
+                    bottom: r.bottom - r.top,
+                };
             }
-            let (w, h) = ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
-            let wdc = if self.client { GetDC(hwnd) } else { GetWindowDC(hwnd) };
+            let (w, h) = (
+                (r.right - r.left).max(1) as u32,
+                (r.bottom - r.top).max(1) as u32,
+            );
+            let wdc = if self.client {
+                GetDC(hwnd)
+            } else {
+                GetWindowDC(hwnd)
+            };
             if wdc.is_invalid() {
                 return None;
             }
@@ -198,7 +220,8 @@ impl GdiCapture {
                     ..Default::default()
                 };
                 let mut bits = std::ptr::null_mut();
-                let Ok(bmp) = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let Ok(bmp) = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)
+                else {
                     let _ = DeleteDC(memdc);
                     ReleaseDC(hwnd, wdc);
                     return None;
@@ -220,7 +243,8 @@ impl GdiCapture {
             }
             let _ = GdiFlush();
             if let (Some(t), false) = (&g.tex, g.bits.is_null()) {
-                dev.context.UpdateSubresource(t, 0, None, g.bits as *const _, w * 4, 0);
+                dev.context
+                    .UpdateSubresource(t, 0, None, g.bits as *const _, w * 4, 0);
             }
         }
         g.tex.clone().map(|t| (t, g.size.0, g.size.1))
@@ -247,7 +271,10 @@ unsafe fn draw_cursor(dc: HDC, hwnd: HWND, client: bool) {
     } else {
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
-        p = POINT { x: p.x - r.left, y: p.y - r.top };
+        p = POINT {
+            x: p.x - r.left,
+            y: p.y - r.top,
+        };
     }
     let _ = DrawIconEx(
         dc,
