@@ -2871,6 +2871,9 @@ fn hotkey_thread(shared: &Arc<Shared>) {
             bindings = b;
         }
         let mut evs = mgr.poll(&crate::hotkeys::AsyncKeys);
+        if !crate::hotkeys::hotkeys_allowed() {
+            evs.retain(|e| !e.pressed); // releases still pass (push-to-talk)
+        }
         // TriggerHotkeyByKeySequence: obs_hotkey_inject_event press + release
         for combo in std::mem::take(&mut *shared.injected_keys.lock()) {
             for (a, combos) in &bindings {

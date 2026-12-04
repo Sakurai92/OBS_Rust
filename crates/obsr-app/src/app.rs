@@ -4265,6 +4265,20 @@ impl App {
                             ui.label("OBS をキャプチャから隠す");
                             ui.checkbox(&mut g.hide_from_capture, "");
                             ui.end_row();
+                            ui.label("ホットキーのフォーカス動作");
+                            let hf = [
+                                ("NeverDisableHotkeys", "ホットキーを無効にしない"),
+                                ("DisableHotkeysInFocus", "OBS がフォーカスされている時は無効にする"),
+                                ("DisableHotkeysOutOfFocus", "OBS がフォーカスされていない時は無効にする"),
+                            ];
+                            egui::ComboBox::from_id_salt("hkfocus")
+                                .selected_text(hf.iter().find(|x| x.0 == g.hotkey_focus).map(|x| x.1).unwrap_or(hf[0].1))
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in hf {
+                                        ui.selectable_value(&mut g.hotkey_focus, v.to_string(), l);
+                                    }
+                                });
+                            ui.end_row();
                             ui.label("録画ファイル名の書式");
                             ui.add(egui::TextEdit::singleline(&mut p.filename_format).desired_width(280.0));
                             ui.end_row();
@@ -4627,6 +4641,7 @@ impl App {
             self.general.save();
             obsr_win::process::set_priority(&self.general.process_priority);
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
+            self.general.apply_hotkey_focus();
             general::apply_theme(ctx, &self.general);
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));

@@ -45,6 +45,8 @@ pub struct GeneralSettings {
     pub sys_tray_enabled: bool,
     pub sys_tray_when_started: bool,
     pub sys_tray_minimize: bool,
+    /// [General] HotkeyFocusType
+    pub hotkey_focus: String,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -118,6 +120,7 @@ impl Default for GeneralSettings {
             sys_tray_enabled: true,
             sys_tray_when_started: false,
             sys_tray_minimize: false,
+            hotkey_focus: "NeverDisableHotkeys".into(),
         }
     }
 }
@@ -196,6 +199,10 @@ impl GeneralSettings {
             sys_tray_enabled: b(w, "SysTrayEnabled", true),
             sys_tray_when_started: b(w, "SysTrayWhenStarted", false),
             sys_tray_minimize: b(w, "SysTrayMinimizeToTray", false),
+            hotkey_focus: ini
+                .get("General", "HotkeyFocusType")
+                .unwrap_or("NeverDisableHotkeys")
+                .to_string(),
         }
     }
 
@@ -245,6 +252,18 @@ impl GeneralSettings {
         ini.set(w, "SysTrayEnabled", self.sys_tray_enabled);
         ini.set(w, "SysTrayWhenStarted", self.sys_tray_when_started);
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
+        ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
+    }
+
+    pub fn apply_hotkey_focus(&self) {
+        obsr_win::hotkeys::FOCUS_MODE.store(
+            match self.hotkey_focus.as_str() {
+                "DisableHotkeysInFocus" => 1,
+                "DisableHotkeysOutOfFocus" => 2,
+                _ => 0,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     pub fn load() -> Self {

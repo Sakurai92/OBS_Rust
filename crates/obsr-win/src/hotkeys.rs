@@ -205,3 +205,22 @@ mod tests {
         }
     }
 }
+
+/// Advanced > Hotkeys focus behaviour: 0 never disable, 1 disable while
+/// OBS is focused, 2 disable while OBS is not focused.
+pub static FOCUS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether key presses should currently trigger hotkeys.
+pub fn hotkeys_allowed() -> bool {
+    let mode = FOCUS_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if mode == 0 {
+        return true;
+    }
+    let focused = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid == std::process::id()
+    };
+    if mode == 1 { !focused } else { focused }
+}

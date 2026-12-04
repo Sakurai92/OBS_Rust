@@ -77,6 +77,7 @@ impl App {
             self.src_proj.applied = true;
             obsr_win::process::set_priority(&self.general.process_priority);
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
+            self.general.apply_hotkey_focus();
         }
         let (split, ty, mins, mb) = {
             let p = self.engine.shared.profile.lock();
