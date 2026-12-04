@@ -5110,6 +5110,18 @@ impl App {
                 });
             });
         if apply {
+            // service maximums unless "ignore recommended" (whatever tab was open)
+            if !d.profile.ignore_recommended && d.profile.stream_service_type == "rtmp_common" {
+                if let Some(sv) = d.services.iter().find(|s| s.name == d.profile.stream_service_name) {
+                    if let Some(m) = sv.max_video_bitrate {
+                        d.profile.video_bitrate_kbps = d.profile.video_bitrate_kbps.min(m);
+                        d.profile.stream_tuning.bitrate = d.profile.stream_tuning.bitrate.min(m);
+                    }
+                    if let Some(m) = sv.max_audio_bitrate {
+                        d.profile.audio_bitrate_kbps = d.profile.audio_bitrate_kbps.min(m);
+                    }
+                }
+            }
             // OBS: video settings reset the video right away when no output
             // is active (obs_reset_video); otherwise on restart
             let cur = self.engine.shared.profile.lock().clone();
