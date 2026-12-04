@@ -7,26 +7,26 @@ use obsr_core::source::{Filter, Source, SourceKind};
 use obsr_core::{SceneCollection, Vec2};
 use serde_json::{json, Map, Value};
 
-fn need<'a>(d: &'a Value, k: &str) -> Result<&'a Value, (u16, String)> {
+pub(crate) fn need<'a>(d: &'a Value, k: &str) -> Result<&'a Value, (u16, String)> {
     d.get(k)
         .ok_or((status::MISSING_REQUEST_FIELD, format!("Missing field: {k}")))
 }
-fn need_str<'a>(d: &'a Value, k: &str) -> Result<&'a str, (u16, String)> {
+pub(crate) fn need_str<'a>(d: &'a Value, k: &str) -> Result<&'a str, (u16, String)> {
     need(d, k)?.as_str().ok_or((
         status::INVALID_REQUEST_FIELD,
         format!("{k} must be a string"),
     ))
 }
-fn need_obj(d: &Value, k: &str) -> Result<Map<String, Value>, (u16, String)> {
+pub(crate) fn need_obj(d: &Value, k: &str) -> Result<Map<String, Value>, (u16, String)> {
     need(d, k)?.as_object().cloned().ok_or((
         status::INVALID_REQUEST_FIELD,
         format!("{k} must be an object"),
     ))
 }
-fn nf(what: &str) -> (u16, String) {
+pub(crate) fn nf(what: &str) -> (u16, String) {
     (status::RESOURCE_NOT_FOUND, format!("{what} not found"))
 }
-fn exists() -> (u16, String) {
+pub(crate) fn exists() -> (u16, String) {
     (
         status::RESOURCE_ALREADY_EXISTS,
         "Name already in use".into(),
@@ -34,7 +34,11 @@ fn exists() -> (u16, String) {
 }
 
 /// sourceName / sourceUuid / inputName / inputUuid / sceneName / sceneUuid
-fn resolve(c: &SceneCollection, d: &Value, prefix: &str) -> Result<String, (u16, String)> {
+pub(crate) fn resolve(
+    c: &SceneCollection,
+    d: &Value,
+    prefix: &str,
+) -> Result<String, (u16, String)> {
     if let Some(n) = d.get(format!("{prefix}Name")).and_then(|v| v.as_str()) {
         return Ok(n.to_string());
     }
@@ -799,10 +803,7 @@ impl EngineHandle {
                     }
                 }
             }
-            _ => Err((
-                status::UNKNOWN_REQUEST_TYPE,
-                format!("Unknown request type: {rt}"),
-            )),
+            _ => self.request_more(rt, d),
         }
     }
 }

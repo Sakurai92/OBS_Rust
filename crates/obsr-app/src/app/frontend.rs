@@ -1,0 +1,170 @@
+//! Frontend side of obs-websocket's frontend calls (obs_frontend_*):
+//! profile / collection lists and switching, dialogs, projectors.
+//! Also the source projectors (OBSProjector, ProjectorType::Source).
+
+use super::{App, NameAction, Paths};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense};
+use obsr_win::engine::{FrontendCmd, FrontendInfo};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct SourceProjectors {
+    next: u64,
+    open: Vec<(u64, String)>,
+    tex: HashMap<String, (u64, egui::TextureHandle)>,
+    tick: u32,
+}
+
+impl App {
+    /// Publish frontend state and run actions queued by obs-websocket.
+    pub(super) fn sync_frontend(&mut self) {
+        self.src_proj.tick = self.src_proj.tick.wrapping_add(1);
+        if self.src_proj.tick % 30 == 1 {
+            let info = FrontendInfo {
+                profiles: Paths::list_profiles(),
+                current_profile: self.paths.profile_name(),
+                collections: Paths::list_collections(),
+                current_collection: self.paths.collection_name(),
+                profile_dir: self.paths.profile_dir.clone(),
+            };
+            *self.engine.shared.frontend.lock() = info;
+        }
+        let cmds: Vec<FrontendCmd> = std::mem::take(&mut *self.engine.shared.frontend_cmds.lock());
+        if !cmds.is_empty() {
+            // republish the lists on the next frame
+            self.src_proj.tick = 0;
+        }
+        for c in cmds {
+            match c {
+                FrontendCmd::SetProfile(n) => self.switch_profile(&n),
+                FrontendCmd::CreateProfile(n) => self.apply_name_action(NameAction::NewProfile, n),
+                FrontendCmd::RemoveProfile(n) => {
+                    if self.paths.profile_name() == n {
+                        if let Some(o) = Paths::list_profiles().into_iter().find(|p| *p != n) {
+                            self.switch_profile(&o);
+                        }
+                    }
+                    if self.paths.profile_name() != n {
+                        Paths::remove_profile(&n);
+                    }
+                }
+                FrontendCmd::SetCollection(n) => self.switch_collection(&n),
+                FrontendCmd::CreateCollection(n) => {
+                    self.apply_name_action(NameAction::NewCollection, n)
+                }
+                FrontendCmd::OpenProperties(n) => self.open_props(&n),
+                FrontendCmd::OpenFilters(n) => self.filters_for = Some((n, 0)),
+                FrontendCmd::OpenInteract(n) => self.open_interact(&n),
+                FrontendCmd::OpenVideoMixProjector(k) => match k {
+                    2 => self.mv.open = true,
+                    k => {
+                        self.projectors.push((self.next_projector, k == 1));
+                        self.next_projector += 1;
+                    }
+                },
+                FrontendCmd::OpenSourceProjector(n) => self.open_source_projector(&n),
+            }
+        }
+    }
+
+    pub(super) fn open_source_projector(&mut self, name: &str) {
+        let id = self.src_proj.next;
+        self.src_proj.next += 1;
+        self.src_proj.open.push((id, name.to_string()));
+        self.engine
+            .shared
+            .source_views
+            .lock()
+            .entry(name.to_string())
+            .or_default();
+    }
+
+    /// Windowed source/scene projectors. Double-click toggles fullscreen.
+    pub(super) fn source_projector_windows(&mut self, ctx: &egui::Context) {
+        if self.src_proj.open.is_empty() {
+            return;
+        }
+        let on_top = self.general.projector_always_on_top;
+        let frames = self.engine.shared.source_views.lock().clone();
+        let mut closed = Vec::new();
+        let open = self.src_proj.open.clone();
+        for (id, name) in &open {
+            let tex = frames.get(name).filter(|f| f.width > 0).map(|f| {
+                let e = self.src_proj.tex.get(name).map(|t| t.0);
+                if e != Some(f.serial) {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [f.width as usize, f.height as usize],
+                        &f.rgba,
+                    );
+                    match self.src_proj.tex.get_mut(name) {
+                        Some((s, t)) => {
+                            t.set(img, egui::TextureOptions::LINEAR);
+                            *s = f.serial;
+                        }
+                        None => {
+                            let t = ctx.load_texture(
+                                format!("srcproj:{name}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.src_proj.tex.insert(name.clone(), (f.serial, t));
+                        }
+                    }
+                }
+                let t = &self.src_proj.tex[name].1;
+                (t.id(), t.size_vec2())
+            });
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of(("srcprojector", *id)),
+                egui::ViewportBuilder::default()
+                    .with_title(format!("ウィンドウプロジェクター (ソース) - {name}"))
+                    .with_inner_size([960.0, 540.0])
+                    .with_window_level(if on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    }),
+                |vui, _| {
+                    let ctx = vui.ctx().clone();
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(Color32::BLACK))
+                        .show(vui, |ui| {
+                            if let Some((t, sz)) = tex {
+                                let avail = ui.available_size();
+                                let sc = (avail.x / sz.x).min(avail.y / sz.y);
+                                let r = Rect::from_center_size(ui.max_rect().center(), sz * sc);
+                                ui.painter().image(
+                                    t,
+                                    r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            let resp = ui.interact(
+                                ui.max_rect(),
+                                ui.scope_id().with("sp"),
+                                Sense::click(),
+                            );
+                            if resp.double_clicked() {
+                                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                            }
+                        });
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        closed.push(*id);
+                    }
+                },
+            );
+        }
+        if !closed.is_empty() {
+            self.src_proj.open.retain(|(i, _)| !closed.contains(i));
+            let still: Vec<String> = self.src_proj.open.iter().map(|(_, n)| n.clone()).collect();
+            self.engine
+                .shared
+                .source_views
+                .lock()
+                .retain(|k, _| still.contains(k));
+            self.src_proj.tex.retain(|k, _| still.contains(k));
+        }
+    }
+}

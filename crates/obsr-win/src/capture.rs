@@ -17,7 +17,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -31,6 +31,20 @@ pub struct MonitorInfo {
     pub width: i32,
     pub height: i32,
     pub primary: bool,
+}
+
+/// Top-left of a monitor in virtual-desktop coordinates.
+pub fn monitor_origin(handle: isize) -> (i32, i32) {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetMonitorInfoW(HMONITOR(handle as _), &mut info).as_bool() {
+            return (info.rcMonitor.left, info.rcMonitor.top);
+        }
+    }
+    (0, 0)
 }
 
 pub fn monitors() -> Vec<MonitorInfo> {

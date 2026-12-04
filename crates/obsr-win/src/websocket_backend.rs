@@ -122,6 +122,8 @@ impl Backend for EngineHandle {
             "replay": self.is_active(OutputKind::ReplayBuffer),
             "mutes": mutes,
             "scenes": c.scene_order,
+            "custom": self.shared.ws_custom.lock().1.iter()
+                .map(|(seq, d)| json!([seq, d])).collect::<Vec<_>>(),
         })
     }
 
@@ -533,15 +535,6 @@ impl Backend for EngineHandle {
                 let n = need_str(d, "hotkeyName")?;
                 self.shared.hotkey_events.lock().push(n.to_string());
                 Ok(Value::Null)
-            }
-            "GetSceneCollectionList" | "GetProfileList" => {
-                // answered by the frontend's file layout; current name from the collection
-                let c = self.shared.collection.lock();
-                Ok(if rt == "GetSceneCollectionList" {
-                    json!({"currentSceneCollectionName": c.name, "sceneCollections": [c.name]})
-                } else {
-                    json!({"currentProfileName": "", "profiles": []})
-                })
             }
             _ => self.request_ext(rt, d),
         }

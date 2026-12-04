@@ -113,6 +113,56 @@ pub struct Shared {
     pub gpu_device: Mutex<Option<crate::native_out::Gpu<Device>>>,
     /// active texture-encoding outputs (fed by the graphics thread)
     pub gpu_feeds: Mutex<Vec<Arc<crate::native_out::GpuFeed>>>,
+    /// profiles / collections as the frontend sees them (obs_frontend_get_*)
+    pub frontend: Mutex<FrontendInfo>,
+    /// frontend actions requested by obs-websocket, run by the app each frame
+    pub frontend_cmds: Mutex<Vec<FrontendCmd>>,
+    /// BroadcastCustomEvent: (last seq, recent (seq, eventData))
+    pub ws_custom: Mutex<(u64, Vec<(u64, serde_json::Value)>)>,
+    /// one-shot source renders (GetSourceScreenshot)
+    pub shot_reqs: Mutex<Vec<ShotReq>>,
+    /// sources shown in source projectors, refreshed per preview tick
+    pub source_views: Mutex<HashMap<String, PreviewFrame>>,
+    /// key combos injected by TriggerHotkeyByKeySequence
+    pub injected_keys: Mutex<Vec<obsr_core::hotkey::KeyCombo>>,
+    /// obs_output settings set via SetOutputSettings, by output name
+    pub output_settings: Mutex<HashMap<String, serde_json::Map<String, serde_json::Value>>>,
+    /// CEA-608 caption text queued by SendStreamCaption
+    pub captions: Mutex<Vec<String>>,
+    /// hybrid MP4 chapter markers: (recording start ns, [(offset ns, name)])
+    pub chapters: Mutex<(u64, Vec<(u64, String)>)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FrontendInfo {
+    pub profiles: Vec<String>,
+    pub current_profile: String,
+    pub collections: Vec<String>,
+    pub current_collection: String,
+    pub profile_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrontendCmd {
+    SetProfile(String),
+    CreateProfile(String),
+    RemoveProfile(String),
+    SetCollection(String),
+    CreateCollection(String),
+    OpenProperties(String),
+    OpenFilters(String),
+    OpenInteract(String),
+    OpenSourceProjector(String),
+    /// OBS_WEBSOCKET_VIDEO_MIX_TYPE_*: 0 preview, 1 program, 2 multiview
+    OpenVideoMixProjector(u8),
+}
+
+/// A rendered source: (source w, source h, image w, image h, rgba).
+pub type Shot = (u32, u32, u32, u32, Vec<u8>);
+
+pub struct ShotReq {
+    pub source: String,
+    pub tx: std::sync::mpsc::Sender<Option<Shot>>,
 }
 
 pub struct Engine {
@@ -187,6 +237,15 @@ impl Engine {
             media: Mutex::new(HashMap::new()),
             gpu_device: Mutex::new(None),
             gpu_feeds: Mutex::new(Vec::new()),
+            frontend: Mutex::new(FrontendInfo::default()),
+            frontend_cmds: Mutex::new(Vec::new()),
+            ws_custom: Mutex::new((0, Vec::new())),
+            shot_reqs: Mutex::new(Vec::new()),
+            source_views: Mutex::new(HashMap::new()),
+            injected_keys: Mutex::new(Vec::new()),
+            output_settings: Mutex::new(HashMap::new()),
+            captions: Mutex::new(Vec::new()),
+            chapters: Mutex::new((0, Vec::new())),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -338,7 +397,10 @@ impl EngineHandle {
         );
         let mut st = self.shared.stats.lock();
         match kind {
-            OutputKind::Recording => st.recording_since = Some(now_ns()),
+            OutputKind::Recording => {
+                st.recording_since = Some(now_ns());
+                *self.shared.chapters.lock() = (now_ns(), Vec::new());
+            }
             OutputKind::Streaming => st.streaming_since = Some(now_ns()),
             OutputKind::ReplayBuffer => st.replay_since = Some(now_ns()),
         }
@@ -511,6 +573,27 @@ impl EngineHandle {
         })
     }
 
+    /// File of the running recording.
+    pub fn recording_path(&self) -> Option<PathBuf> {
+        self.shared
+            .outputs
+            .lock()
+            .get(&OutputKind::Recording)
+            .and_then(|o| o.path.clone())
+    }
+
+    /// obs_frontend_recording_add_chapter: only the hybrid MP4 format has chapters.
+    pub fn add_chapter(&self, name: Option<String>) -> bool {
+        if self.shared.profile.lock().rec_format != "hybrid_mp4" {
+            return false;
+        }
+        let mut c = self.shared.chapters.lock();
+        let n = c.1.len() + 1;
+        let off = now_ns().saturating_sub(c.0);
+        c.1.push((off, name.unwrap_or_else(|| format!("Unnamed {n}"))));
+        true
+    }
+
     pub fn transition_to(&self, scene: &str) {
         let mut c = self.shared.collection.lock();
         if c.current_program_scene == scene {
@@ -522,11 +605,26 @@ impl EngineHandle {
             .iter()
             .map(|t| (t.id.clone(), t.name.clone(), t.settings.clone()))
             .collect();
-        let kind = obsr_core::transition::TransitionKind::from_name(&c.current_transition, &list);
+        // per-scene override (OBSBasic::GetOverrideTransition): the scene's
+        // private settings "transition" / "transition_duration"
+        let ov = c
+            .source(scene)
+            .and_then(|s| s.extra.get("private_settings"))
+            .and_then(|p| p.as_object())
+            .and_then(|p| {
+                let name = p.get("transition")?.as_str()?.to_string();
+                let known = name == "Fade" || name == "Cut" || list.iter().any(|t| t.1 == name);
+                known.then(|| (name, p.get("transition_duration").and_then(|d| d.as_u64())))
+            });
+        let (tname, tdur) = match ov {
+            Some((n, d)) => (n, d.unwrap_or(300) as u32),
+            None => (c.current_transition.clone(), c.transition_duration_ms),
+        };
+        let kind = obsr_core::transition::TransitionKind::from_name(&tname, &list);
         let dur = if matches!(kind, obsr_core::transition::TransitionKind::Stinger { .. }) {
             60_000_000_000 // ends when the stinger media ends
         } else {
-            c.transition_duration_ms as u64 * 1_000_000
+            tdur as u64 * 1_000_000
         };
         drop(c);
         *self.shared.transition.lock() = Some(Transition {
@@ -575,7 +673,20 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     }
     drop(st);
     let out = o.out;
-    std::thread::spawn(move || out.stop());
+    let chapters = if kind == OutputKind::Recording {
+        std::mem::take(&mut shared.chapters.lock().1)
+    } else {
+        Vec::new()
+    };
+    let path = o.path.clone();
+    std::thread::spawn(move || {
+        out.stop();
+        if let (Some(p), false) = (path, chapters.is_empty()) {
+            if let Err(e) = crate::ffmpeg_out::add_chapters(&find_ffmpeg(), &p, &chapters) {
+                log::warn!("chapters: {e}");
+            }
+        }
+    });
     o.path
 }
 
@@ -668,6 +779,38 @@ fn obs_color(v: i64) -> [f32; 4] {
 }
 
 /// Update transforms and flatten a scene, recursing into nested scenes.
+/// Flatten one source stretched over the whole canvas; returns its own size.
+fn flatten_source(
+    c: &mut SceneCollection,
+    name: &str,
+    sizes: &HashMap<String, (u32, u32)>,
+    canvas: (u32, u32),
+    out: &mut Vec<Flat>,
+) -> Option<(u32, u32)> {
+    let src = c.source(name)?.clone();
+    let size = match src.kind {
+        SourceKind::Scene | SourceKind::Group => canvas,
+        _ if src.id.starts_with("color_source") => (
+            src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
+            src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
+        ),
+        _ => sizes.get(name).copied().unwrap_or((0, 0)),
+    };
+    if size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    const TMP: &str = "\u{1}obsr-single-source";
+    let mut sc = obsr_core::scene::Scene::new(TMP);
+    let mut it = obsr_core::scene::SceneItem::new(1, name);
+    it.bounds_type = obsr_core::scene::BoundsType::Stretch;
+    it.bounds = obsr_core::Vec2::new(canvas.0 as f32, canvas.1 as f32);
+    sc.items.push(it);
+    c.scenes.push(sc);
+    flatten(c, TMP, Affine2::IDENTITY, 1.0, sizes, canvas, 0, out);
+    c.scenes.retain(|s| s.name != TMP);
+    Some(size)
+}
+
 fn flatten(
     c: &mut SceneCollection,
     scene: &str,
@@ -1831,6 +1974,56 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 rgba,
                 serial: preview_serial,
             };
+            // single-source renders: screenshots and source projectors
+            // (obs_source_video_render into a texrender, like obs-websocket)
+            {
+                let shots: Vec<ShotReq> = std::mem::take(&mut *shared.shot_reqs.lock());
+                let views: Vec<String> = shared.source_views.lock().keys().cloned().collect();
+                let jobs = shots
+                    .into_iter()
+                    .map(|r| (r.source, Some(r.tx)))
+                    .chain(views.into_iter().map(|v| (v, None)));
+                for (name, tx) in jobs {
+                    let mut pf = Vec::new();
+                    let size = {
+                        let mut c = shared.collection.lock();
+                        flatten_source(&mut c, &name, &sizes, canvas, &mut pf)
+                    };
+                    let Some((sw, sh)) = size else {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(None);
+                        }
+                        continue;
+                    };
+                    let items = to_items(&pf, &frames, &image_frames, None, &aux_tex, &slide_fx);
+                    comp.render_scene(&items)?;
+                    drop(items);
+                    match tx {
+                        Some(tx) => {
+                            let (w, h, rgba) = comp.preview(canvas.0)?;
+                            let _ = tx.send(Some((sw, sh, w, h, rgba)));
+                        }
+                        None => {
+                            let (w, h, rgba) = comp.preview(960)?;
+                            let (w, h, rgba) = crate::shot::resize_rgba(
+                                &rgba,
+                                w,
+                                h,
+                                sw.min(960).max(1),
+                                ((sh as u64 * sw.min(960) as u64) / sw.max(1) as u64).max(1) as u32,
+                            );
+                            if let Some(v) = shared.source_views.lock().get_mut(&name) {
+                                *v = PreviewFrame {
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                    serial: preview_serial,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
             // studio mode: render the preview scene into the (already
             // converted) canvas and read it back separately
             if shared.studio_mode.load(Ordering::Relaxed) {
@@ -2307,6 +2500,7 @@ fn hotkey_thread(shared: &Arc<Shared>) {
     use obsr_core::hotkey::HotkeyManager;
     let mut mgr = HotkeyManager::new();
     let mut last_sig = String::new();
+    let mut bindings: Vec<(String, Vec<obsr_core::hotkey::KeyCombo>)> = Vec::new();
     let mut n = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2321,8 +2515,23 @@ fn hotkey_thread(shared: &Arc<Shared>) {
                 }
                 last_sig = sig;
             }
+            bindings = b;
         }
-        for ev in mgr.poll(&crate::hotkeys::AsyncKeys) {
+        let mut evs = mgr.poll(&crate::hotkeys::AsyncKeys);
+        // TriggerHotkeyByKeySequence: obs_hotkey_inject_event press + release
+        for combo in std::mem::take(&mut *shared.injected_keys.lock()) {
+            for (a, combos) in &bindings {
+                if combos.contains(&combo) {
+                    for pressed in [true, false] {
+                        evs.push(obsr_core::hotkey::HotkeyEvent {
+                            action: a.clone(),
+                            pressed,
+                        });
+                    }
+                }
+            }
+        }
+        for ev in evs {
             let now = now_ns();
             match ev.action.split_once(SEP) {
                 Some((src, hk)) => match hk {

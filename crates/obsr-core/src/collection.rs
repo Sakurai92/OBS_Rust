@@ -212,9 +212,25 @@ fn load_item(v: &Value) -> SceneItem {
 }
 
 const ITEM_KEYS: &[&str] = &[
-    "name", "source_uuid", "id", "visible", "locked", "rot", "align", "pos", "scale",
-    "bounds_type", "bounds_align", "bounds", "bounds_crop", "crop_left", "crop_top",
-    "crop_right", "crop_bottom", "scale_filter", "blend_type",
+    "name",
+    "source_uuid",
+    "id",
+    "visible",
+    "locked",
+    "rot",
+    "align",
+    "pos",
+    "scale",
+    "bounds_type",
+    "bounds_align",
+    "bounds",
+    "bounds_crop",
+    "crop_left",
+    "crop_top",
+    "crop_right",
+    "crop_bottom",
+    "scale_filter",
+    "blend_type",
 ];
 
 fn save_item(it: &SceneItem, uuid: &str) -> Value {

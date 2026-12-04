@@ -2,6 +2,7 @@ use crate::paths::Paths;
 
 mod docks;
 mod filters_ui;
+mod frontend;
 mod general;
 mod interact;
 mod multiview;
@@ -153,6 +154,7 @@ struct App {
     transform_edit: Option<i64>,
     /// Open projector windows (OBSProjector): true = program, false = preview.
     projectors: Vec<(u64, bool)>,
+    src_proj: frontend::SourceProjectors,
     ws_cfg: obsr_win::websocket::Config,
     ws_server: Option<obsr_win::websocket::Server>,
     ws_dialog: bool,
@@ -211,6 +213,7 @@ impl App {
             name_prompt: None,
             transform_edit: None,
             projectors: Vec::new(),
+            src_proj: Default::default(),
             ws_cfg: obsr_win::websocket::Config::default(),
             ws_server: None,
             ws_dialog: false,
@@ -695,58 +698,63 @@ impl App {
             });
         let n = name.trim().to_string();
         if ok && !n.is_empty() {
-            let colls = Paths::list_collections();
-            let profs = Paths::list_profiles();
-            let fname = crate::paths::safe_file_name(&n);
-            match act {
-                NameAction::NewCollection
-                | NameAction::DupCollection
-                | NameAction::RenameCollection
-                    if colls.contains(&fname) =>
-                {
-                    self.msg("その名前は既に使われています");
-                }
-                NameAction::NewProfile | NameAction::DupProfile | NameAction::RenameProfile
-                    if profs.contains(&fname) =>
-                {
-                    self.msg("その名前は既に使われています");
-                }
-                NameAction::NewCollection => self.switch_collection(&n),
-                NameAction::DupCollection | NameAction::RenameCollection => {
-                    let old = self.paths.collection_name();
-                    self.save_now();
-                    let mut c = self.engine.shared.collection.lock().clone();
-                    c.name = n.clone();
-                    let _ = self.paths.use_collection(&n);
-                    *self.engine.shared.collection.lock() = c;
-                    self.save_now();
-                    if matches!(act, NameAction::RenameCollection) {
-                        Paths::remove_collection(&old);
-                    }
-                }
-                NameAction::NewProfile => {
-                    let _ = self
-                        .paths
-                        .save_profile(&obsr_core::profile::Profile::default(), "nvenc");
-                    let mut tmp = Paths {
-                        collection_file: self.paths.collection_file.clone(),
-                        profile_dir: self.paths.profile_dir.clone(),
-                    };
-                    let _ = tmp.use_profile(&n);
-                    let _ = tmp.save_profile(&obsr_core::profile::Profile::default(), "nvenc");
-                    self.switch_profile(&n);
-                }
-                NameAction::DupProfile | NameAction::RenameProfile => {
-                    let old = self.paths.profile_name();
-                    self.paths.copy_profile(&n);
-                    self.switch_profile(&n);
-                    if matches!(act, NameAction::RenameProfile) {
-                        Paths::remove_profile(&old);
-                    }
-                }
-            }
+            self.apply_name_action(act, n);
         } else if open && !ok {
             self.name_prompt = Some((act, name));
+        }
+    }
+
+    /// Add/duplicate/rename a collection or profile (also used by obs-websocket).
+    fn apply_name_action(&mut self, act: NameAction, n: String) {
+        let colls = Paths::list_collections();
+        let profs = Paths::list_profiles();
+        let fname = crate::paths::safe_file_name(&n);
+        match act {
+            NameAction::NewCollection
+            | NameAction::DupCollection
+            | NameAction::RenameCollection
+                if colls.contains(&fname) =>
+            {
+                self.msg("その名前は既に使われています");
+            }
+            NameAction::NewProfile | NameAction::DupProfile | NameAction::RenameProfile
+                if profs.contains(&fname) =>
+            {
+                self.msg("その名前は既に使われています");
+            }
+            NameAction::NewCollection => self.switch_collection(&n),
+            NameAction::DupCollection | NameAction::RenameCollection => {
+                let old = self.paths.collection_name();
+                self.save_now();
+                let mut c = self.engine.shared.collection.lock().clone();
+                c.name = n.clone();
+                let _ = self.paths.use_collection(&n);
+                *self.engine.shared.collection.lock() = c;
+                self.save_now();
+                if matches!(act, NameAction::RenameCollection) {
+                    Paths::remove_collection(&old);
+                }
+            }
+            NameAction::NewProfile => {
+                let _ = self
+                    .paths
+                    .save_profile(&obsr_core::profile::Profile::default(), "nvenc");
+                let mut tmp = Paths {
+                    collection_file: self.paths.collection_file.clone(),
+                    profile_dir: self.paths.profile_dir.clone(),
+                };
+                let _ = tmp.use_profile(&n);
+                let _ = tmp.save_profile(&obsr_core::profile::Profile::default(), "nvenc");
+                self.switch_profile(&n);
+            }
+            NameAction::DupProfile | NameAction::RenameProfile => {
+                let old = self.paths.profile_name();
+                self.paths.copy_profile(&n);
+                self.switch_profile(&n);
+                if matches!(act, NameAction::RenameProfile) {
+                    Paths::remove_profile(&old);
+                }
+            }
         }
     }
 
@@ -2697,6 +2705,7 @@ impl App {
         self.filters_window(ctx);
         self.name_prompt_window(ctx);
         self.projector_windows(ctx);
+        self.source_projector_windows(ctx);
         self.multiview_window(ctx);
         self.wizard_window(ctx);
         self.websocket_window(ctx);
@@ -3686,6 +3695,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_hotkeys();
+        self.sync_frontend();
         self.tools_tick();
         self.scripts_tick();
         if self

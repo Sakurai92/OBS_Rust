@@ -984,6 +984,67 @@ pub fn save_flv(
     }
 }
 
+/// FFMETADATA1 chapter list; each chapter runs until the next one.
+pub fn chapter_metadata(chapters: &[(u64, String)]) -> String {
+    let esc = |s: &str| {
+        s.chars()
+            .flat_map(|c| match c {
+                '=' | ';' | '#' | '\\' | '\n' => vec!['\\', c],
+                c => vec![c],
+            })
+            .collect::<String>()
+    };
+    let mut m = String::from(";FFMETADATA1\n");
+    for (i, (start, name)) in chapters.iter().enumerate() {
+        let end = chapters.get(i + 1).map(|c| c.0).unwrap_or(u64::MAX / 2);
+        m.push_str(&format!(
+            "[CHAPTER]\nTIMEBASE=1/1000000000\nSTART={start}\nEND={end}\ntitle={}\n",
+            esc(name)
+        ));
+    }
+    m
+}
+
+/// Write chapter markers into a finished recording (stream copy remux).
+pub fn add_chapters(
+    ffmpeg: &std::path::Path,
+    file: &std::path::Path,
+    chapters: &[(u64, String)],
+) -> Result<(), String> {
+    let meta = file.with_extension("chapters.txt");
+    let tmp = file.with_extension("chapters.mp4");
+    std::fs::write(&meta, chapter_metadata(chapters)).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(file)
+        .arg("-i")
+        .arg(&meta)
+        .args([
+            "-map",
+            "0",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "1",
+            "-c",
+            "copy",
+        ])
+        .arg(&tmp);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let o = cmd.output().map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&meta);
+    let o = o?;
+    if !o.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    }
+    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+}
+
 /// Muxer arguments for a recording file (RecFormat2 names).
 pub fn file_mux_args(path: &std::path::Path, format: &str) -> Vec<String> {
     let (fmt, extra): (&str, &[&str]) = match format {
@@ -1297,5 +1358,52 @@ mod delay_tests {
         }
         std::thread::sleep(Duration::from_millis(1500));
         assert!(std::fs::metadata(&flv).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn chapters_written_to_mp4() {
+        let ff = find_ffmpeg();
+        if Command::new(&ff).arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("obsr-chap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.mp4");
+        let ok = Command::new(&ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=3:s=64x64:r=10",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&f)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        add_chapters(
+            &ff,
+            &f,
+            &[(0, "Start".into()), (1_500_000_000, "A=b".into())],
+        )
+        .unwrap();
+        let o = Command::new(ff.with_file_name(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        }))
+        .args(["-v", "error", "-show_chapters", "-of", "json"])
+        .arg(&f)
+        .output();
+        if let Ok(o) = o {
+            let t = String::from_utf8_lossy(&o.stdout);
+            assert!(t.contains("\"Start\"") && t.contains("A=b"), "{t}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

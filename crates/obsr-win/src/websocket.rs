@@ -30,6 +30,11 @@ pub mod status {
     pub const RESOURCE_NOT_FOUND: u16 = 600;
     pub const RESOURCE_ALREADY_EXISTS: u16 = 601;
     pub const REQUEST_PROCESSING_FAILED: u16 = 702;
+    pub const REQUEST_FIELD_OUT_OF_RANGE: u16 = 402;
+    pub const REQUEST_FIELD_EMPTY: u16 = 403;
+    pub const INVALID_RESOURCE_TYPE: u16 = 602;
+    pub const NOT_ENOUGH_RESOURCES: u16 = 603;
+    pub const RESOURCE_ACTION_FAILED: u16 = 701;
 }
 
 pub type ReqResult = Result<Value, (u16, String)>;
@@ -106,6 +111,7 @@ mod sub {
     pub const OUTPUTS: u64 = 1 << 6;
     pub const UI: u64 = 1 << 10;
     pub const ALL: u64 = (1 << 11) - 1;
+    pub const GENERAL: u64 = 1 << 0;
 }
 
 /// Compare two snapshots and produce (eventType, intent, data) events.
@@ -131,6 +137,25 @@ pub fn diff_events(old: &Value, new: &Value) -> Vec<(&'static str, u64, Value)> 
             sub::SCENES,
             json!({"scenes": new["scenes"]}),
         ));
+    }
+    // BroadcastCustomEvent: entries newer than the last snapshot's
+    let last_seq = |v: &Value| {
+        v.get("custom")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.last())
+            .and_then(|e| e[0].as_u64())
+            .unwrap_or(0)
+    };
+    let seen = last_seq(old);
+    for e in new
+        .get("custom")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if e[0].as_u64().unwrap_or(0) > seen {
+            ev.push(("CustomEvent", sub::GENERAL, e[1].clone()));
+        }
     }
     if old.get("studio") != new.get("studio") {
         ev.push((
@@ -303,7 +328,7 @@ impl Session {
                     "obsWebSocketVersion": OBS_WEBSOCKET_VERSION,
                     "rpcVersion": RPC_VERSION,
                     "availableRequests": AVAILABLE_REQUESTS,
-                    "supportedImageFormats": ["png", "jpg", "bmp"],
+                    "supportedImageFormats": crate::shot::FORMATS,
                     "platform": "windows",
                     "platformDescription": "OBS_Rust",
                 })),
@@ -337,58 +362,155 @@ impl Session {
 pub const AVAILABLE_REQUESTS: &[&str] = &[
     "GetVersion",
     "GetStats",
+    "BroadcastCustomEvent",
+    "CallVendorRequest",
+    "GetHotkeyList",
+    "TriggerHotkeyByName",
+    "TriggerHotkeyByKeySequence",
     "Sleep",
+    "GetPersistentData",
+    "SetPersistentData",
+    "GetSceneCollectionList",
+    "SetCurrentSceneCollection",
+    "CreateSceneCollection",
+    "GetProfileList",
+    "SetCurrentProfile",
+    "CreateProfile",
+    "RemoveProfile",
+    "GetProfileParameter",
+    "SetProfileParameter",
+    "GetVideoSettings",
+    "SetVideoSettings",
+    "GetStreamServiceSettings",
+    "SetStreamServiceSettings",
+    "GetRecordDirectory",
+    "SetRecordDirectory",
+    "GetSourceActive",
+    "GetSourceScreenshot",
+    "SaveSourceScreenshot",
+    "GetSourcePrivateSettings",
+    "SetSourcePrivateSettings",
     "GetSceneList",
+    "GetGroupList",
     "GetCurrentProgramScene",
     "SetCurrentProgramScene",
     "GetCurrentPreviewScene",
     "SetCurrentPreviewScene",
     "CreateScene",
     "RemoveScene",
+    "SetSceneName",
+    "GetSceneSceneTransitionOverride",
+    "SetSceneSceneTransitionOverride",
     "GetInputList",
+    "GetInputKindList",
+    "GetSpecialInputs",
+    "CreateInput",
+    "RemoveInput",
+    "SetInputName",
+    "GetInputDefaultSettings",
+    "GetInputSettings",
+    "SetInputSettings",
     "GetInputMute",
     "SetInputMute",
     "ToggleInputMute",
     "GetInputVolume",
     "SetInputVolume",
-    "GetInputSettings",
-    "SetInputSettings",
+    "GetInputAudioBalance",
+    "SetInputAudioBalance",
+    "GetInputAudioSyncOffset",
+    "SetInputAudioSyncOffset",
+    "GetInputAudioMonitorType",
+    "SetInputAudioMonitorType",
+    "GetInputAudioTracks",
+    "SetInputAudioTracks",
+    "GetInputDeinterlaceMode",
+    "SetInputDeinterlaceMode",
+    "GetInputDeinterlaceFieldOrder",
+    "SetInputDeinterlaceFieldOrder",
+    "GetInputPropertiesListPropertyItems",
+    "PressInputPropertiesButton",
+    "GetTransitionKindList",
+    "GetSceneTransitionList",
+    "GetCurrentSceneTransition",
+    "SetCurrentSceneTransition",
+    "SetCurrentSceneTransitionDuration",
+    "SetCurrentSceneTransitionSettings",
+    "GetCurrentSceneTransitionCursor",
+    "TriggerStudioModeTransition",
+    "SetTBarPosition",
+    "GetSourceFilterKindList",
+    "GetSourceFilterList",
+    "GetSourceFilterDefaultSettings",
+    "CreateSourceFilter",
+    "RemoveSourceFilter",
+    "SetSourceFilterName",
+    "GetSourceFilter",
+    "SetSourceFilterIndex",
+    "SetSourceFilterSettings",
+    "SetSourceFilterEnabled",
     "GetSceneItemList",
+    "GetGroupSceneItemList",
     "GetSceneItemId",
+    "GetSceneItemSource",
+    "CreateSceneItem",
+    "RemoveSceneItem",
+    "DuplicateSceneItem",
+    "GetSceneItemTransform",
+    "SetSceneItemTransform",
     "GetSceneItemEnabled",
     "SetSceneItemEnabled",
-    "GetRecordStatus",
-    "StartRecord",
-    "StopRecord",
-    "ToggleRecord",
-    "PauseRecord",
-    "ResumeRecord",
-    "ToggleRecordPause",
-    "SplitRecordFile",
-    "GetStreamStatus",
-    "StartStream",
-    "StopStream",
-    "ToggleStream",
+    "GetSceneItemLocked",
+    "SetSceneItemLocked",
+    "GetSceneItemIndex",
+    "SetSceneItemIndex",
+    "GetSceneItemBlendMode",
+    "SetSceneItemBlendMode",
+    "GetSceneItemPrivateSettings",
+    "SetSceneItemPrivateSettings",
+    "GetVirtualCamStatus",
+    "ToggleVirtualCam",
+    "StartVirtualCam",
+    "StopVirtualCam",
     "GetReplayBufferStatus",
+    "ToggleReplayBuffer",
     "StartReplayBuffer",
     "StopReplayBuffer",
-    "ToggleReplayBuffer",
     "SaveReplayBuffer",
-    "GetStudioModeEnabled",
-    "SetStudioModeEnabled",
-    "TriggerStudioModeTransition",
-    "GetSceneCollectionList",
-    "GetProfileList",
-    "GetHotkeyList",
-    "TriggerHotkeyByName",
-    "GetSourceFilterList",
-    "SetSourceFilterEnabled",
-    "GetCurrentSceneTransition",
-    "SetCurrentSceneTransitionDuration",
+    "GetLastReplayBufferReplay",
+    "GetOutputList",
+    "GetOutputStatus",
+    "ToggleOutput",
+    "StartOutput",
+    "StopOutput",
+    "GetOutputSettings",
+    "SetOutputSettings",
+    "GetStreamStatus",
+    "ToggleStream",
+    "StartStream",
+    "StopStream",
+    "SendStreamCaption",
+    "GetRecordStatus",
+    "ToggleRecord",
+    "StartRecord",
+    "StopRecord",
+    "ToggleRecordPause",
+    "PauseRecord",
+    "ResumeRecord",
+    "SplitRecordFile",
+    "CreateRecordChapter",
     "GetMediaInputStatus",
     "SetMediaInputCursor",
     "OffsetMediaInputCursor",
     "TriggerMediaInputAction",
+    "GetStudioModeEnabled",
+    "SetStudioModeEnabled",
+    "OpenInputPropertiesDialog",
+    "OpenInputFiltersDialog",
+    "OpenInputInteractDialog",
+    "GetMonitorList",
+    "OpenVideoMixProjector",
+    "OpenSourceProjector",
+    "GetCanvasList",
 ];
 
 /// Running server; dropping it stops accepting.

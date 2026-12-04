@@ -7,6 +7,7 @@
 pub mod clock;
 pub mod ffmpeg_in;
 pub mod ffmpeg_out;
+pub mod shot;
 
 #[cfg(windows)]
 pub mod browser;
@@ -48,6 +49,8 @@ pub mod wasapi;
 pub mod websocket_backend;
 #[cfg(windows)]
 pub mod websocket_ext;
+#[cfg(windows)]
+pub mod websocket_more;
 
 #[cfg(windows)]
 pub use engine::{Engine, EngineStats, OutputKind, PreviewFrame};

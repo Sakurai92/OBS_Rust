@@ -15,6 +15,7 @@ serde_json.workspace = true
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 sha2 = "0.10"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tiff"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"
