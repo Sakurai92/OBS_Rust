@@ -100,18 +100,25 @@ impl MediaCtl {
 struct Follow {
     ctl: Arc<MediaCtl>,
     gen: u64,
+    /// a seek was applied by the last `sync`
+    applied: bool,
 }
 
 impl Follow {
     fn new(ctl: Arc<MediaCtl>) -> Self {
         let gen = ctl.seek_gen.load(Ordering::Relaxed);
-        Self { ctl, gen }
+        Self {
+            ctl,
+            gen,
+            applied: false,
+        }
     }
     fn seeked(&self) -> bool {
         self.ctl.seek_gen.load(Ordering::Relaxed) != self.gen
     }
     /// Before each read. Returns false when the reader should exit.
     fn sync(&mut self, r: &IMFSourceReader, pace: &mut Pace, stop: &AtomicBool) -> bool {
+        self.applied = false;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return false;
@@ -123,6 +130,7 @@ impl Follow {
                     return false;
                 }
                 pace.reset(ms * 10_000);
+                self.applied = true;
             }
             match self.ctl.state() {
                 state::PAUSED | state::STOPPED | state::ENDED => {
@@ -460,7 +468,7 @@ impl MfMediaAudio {
             let mut at_end = false;
             while follow.sync(&r, &mut pace, &st) {
                 if at_end {
-                    if follow.seeked() {
+                    if follow.applied {
                         at_end = false;
                     } else {
                         std::thread::sleep(Duration::from_millis(10));
