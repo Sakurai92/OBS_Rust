@@ -276,6 +276,18 @@ pub const SOURCE_HOTKEYS_AUDIO: &[(&str, &str)] = &[
     ("libobs.push-to-mute", "プッシュ・トゥ・ミュート"),
     ("libobs.push-to-talk", "プッシュ・トゥ・トーク"),
 ];
+/// game_capture hotkey mode (obs_hotkey_pair "hotkey_start" / "hotkey_stop").
+pub const SOURCE_HOTKEYS_GAME: &[(&str, &str)] = &[
+    ("hotkey_start", "前面のウィンドウをキャプチャ"),
+    ("hotkey_stop", "キャプチャを無効化"),
+];
+/// Media sources (obs-ffmpeg media hotkeys).
+pub const SOURCE_HOTKEYS_MEDIA: &[(&str, &str)] = &[
+    ("MediaSource.Restart", "再起動"),
+    ("MediaSource.Play", "再生"),
+    ("MediaSource.Pause", "一時停止"),
+    ("MediaSource.Stop", "停止"),
+];
 pub const SCENE_HOTKEYS: &[(&str, &str)] = &[("OBSBasic.SelectScene", "シーンに切り替え")];
 
 #[cfg(test)]

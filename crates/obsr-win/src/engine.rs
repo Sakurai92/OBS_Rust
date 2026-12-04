@@ -1194,6 +1194,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
     let mut mv_index = 0usize;
     let mut slide_fx: HashMap<String, (TexT, u32, u32, f32, u8)> = HashMap::new();
     // Render Delay (gpu_delay filter): per source queue of (time, copy) plus spare textures
+    // media sources shown last frame (restart_on_activate)
+    let mut media_active: std::collections::HashSet<String> = Default::default();
     let mut delay_bufs: HashMap<
         String,
         (
@@ -1893,10 +1895,21 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     if f.source_id == "game_capture" && mode == "any_fullscreen" {
                         return_any = true;
                     }
+                    let key = if f.source_id == "game_capture" && mode == "hotkey" {
+                        "hotkey_window"
+                    } else {
+                        "window"
+                    };
                     settings
-                        .get("window")
+                        .get(key)
                         .and_then(|v| v.as_str())
-                        .and_then(capture::find_window)
+                        .and_then(|id| {
+                            let pr = settings
+                                .get("priority")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(2);
+                            capture::find_window_priority(id, pr)
+                        })
                         .map(|w| CaptureTarget::Window(w.hwnd))
                 };
                 let target = if return_any {
@@ -1940,6 +1953,35 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             }
         }
 
+        // ---- media sources: activation restart and clear on end (obs-ffmpeg media-source)
+        {
+            let media = shared.media.lock().clone();
+            let mut now_active = std::collections::HashSet::new();
+            let mut hide = std::collections::HashSet::new();
+            for f in flat.iter().filter(|f| f.source_id == "ffmpeg_source") {
+                let Some(ctl) = media.get(&f.source) else {
+                    continue;
+                };
+                let st: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&f.settings_key).unwrap_or_default();
+                let b = |k: &str, d: bool| st.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                if f.opacity > 0.0 && now_active.insert(f.source.clone()) {
+                    if !media_active.contains(&f.source) && b("restart_on_activate", true) {
+                        ctl.restart();
+                    }
+                }
+                let s = ctl.state();
+                if b("clear_on_media_end", true)
+                    && (s == crate::mf_media::state::ENDED || s == crate::mf_media::state::STOPPED)
+                {
+                    hide.insert(f.source.clone());
+                }
+            }
+            media_active = now_active;
+            if !hide.is_empty() {
+                flat.retain(|f| !hide.contains(&f.source));
+            }
+        }
         // ---- draw
         // ---- render delay: copy the current frame into the source's queue
         {
@@ -2671,6 +2713,37 @@ fn hotkey_thread(shared: &Arc<Shared>) {
                                     a.push.set_push_to_talk_pressed(ev.pressed, now);
                                 } else {
                                     a.push.set_push_to_mute_pressed(ev.pressed, now);
+                                }
+                            }
+                        }
+                    }
+                    "MediaSource.Restart"
+                    | "MediaSource.Play"
+                    | "MediaSource.Pause"
+                    | "MediaSource.Stop"
+                        if ev.pressed =>
+                    {
+                        let ctl = shared.media_ctl(src);
+                        match hk {
+                            "MediaSource.Restart" => ctl.restart(),
+                            "MediaSource.Play" => ctl.play_pause(false),
+                            "MediaSource.Pause" => ctl.play_pause(true),
+                            _ => ctl.stop(),
+                        }
+                    }
+                    // game_capture "Capture foreground window with hotkey"
+                    "hotkey_start" | "hotkey_stop" if ev.pressed => {
+                        let fg = (hk == "hotkey_start")
+                            .then(crate::capture::foreground_window)
+                            .flatten();
+                        let mut c = shared.collection.lock();
+                        if let Some(s) = c.source_mut(src) {
+                            match fg {
+                                Some(w) => {
+                                    s.settings.insert("hotkey_window".into(), w.obs_id().into());
+                                }
+                                None => {
+                                    s.settings.remove("hotkey_window");
                                 }
                             }
                         }

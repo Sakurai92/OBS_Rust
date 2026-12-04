@@ -2939,7 +2939,21 @@ impl App {
                 }
                 "window_capture" | "game_capture" | "wasapi_process_output_capture" => {
                     if src.id == "game_capture" {
-                        ui.colored_label(Color32::YELLOW, "ゲームキャプチャ（フック方式）は移植中です。現在はウィンドウキャプチャとして動作します。");
+                        let modes = [("any_fullscreen", "フルスクリーンアプリケーションをキャプチャ"), ("window", "特定のウィンドウをキャプチャ"), ("hotkey", "ホットキーで前面のウィンドウをキャプチャ")];
+                        let m = s.get("capture_mode").and_then(|v| v.as_str()).unwrap_or("any_fullscreen").to_string();
+                        egui::ComboBox::from_label("モード")
+                            .selected_text(modes.iter().find(|x| x.0 == m).map(|x| x.1).unwrap_or(modes[0].1))
+                            .show_ui(ui, |ui| {
+                                for (v, l) in modes {
+                                    if ui.selectable_label(m == v, l).clicked() {
+                                        s.insert("capture_mode".into(), v.into());
+                                    }
+                                }
+                            });
+                        let mut t = s.get("allow_transparency").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ui.checkbox(&mut t, "透過を許可").changed() {
+                            s.insert("allow_transparency".into(), t.into());
+                        }
                     }
                     let cur = s.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let cur_label = cur.split(':').next().map(|t| t.replace("#3A", ":")).filter(|t| !t.is_empty()).unwrap_or_else(|| "（未選択）".into());
@@ -2954,6 +2968,20 @@ impl App {
                     });
                     if ui.button("ウィンドウ一覧を更新").clicked() {
                         self.windows = capture::windows();
+                    }
+                    if src.id != "wasapi_process_output_capture" {
+                        // window_priority: 0 class, 1 title, 2 exe (OBS default)
+                        let pr = [(1, "ウィンドウのタイトルに一致"), (0, "同じ種類のウィンドウに一致"), (2, "同じ実行ファイルのウィンドウに一致")];
+                        let cur = s.get("priority").and_then(|v| v.as_i64()).unwrap_or(2);
+                        egui::ComboBox::from_label("ウィンドウの一致優先順位")
+                            .selected_text(pr.iter().find(|x| x.0 == cur).map(|x| x.1).unwrap_or(pr[2].1))
+                            .show_ui(ui, |ui| {
+                                for (v, l) in pr {
+                                    if ui.selectable_label(cur == v, l).clicked() {
+                                        s.insert("priority".into(), v.into());
+                                    }
+                                }
+                            });
                     }
                     let mut cursor = s.get("cursor").and_then(|v| v.as_bool()).unwrap_or(true);
                     if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
@@ -3079,6 +3107,12 @@ impl App {
                                 s.insert("input".into(), u.into());
                             }
                         });
+                    }
+                    for (k, l) in [("restart_on_activate", "ソースがアクティブになったときに再生を再開する"), ("clear_on_media_end", "再生終了時に何も表示しない")] {
+                        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
+                        if ui.checkbox(&mut v, l).changed() {
+                            s.insert(k.into(), v.into());
+                        }
                     }
                     let mut sp = s.get("speed_percent").and_then(|v| v.as_i64()).unwrap_or(100);
                     if ui.add(egui::Slider::new(&mut sp, 1..=200).text("速度 (%)")).changed() {
@@ -4238,7 +4272,7 @@ fn hotkeys_tab(
 ) {
     use obsr_core::hotkey::{
         bindings_json, parse_bindings, KeyCombo, KeyState, FRONTEND_HOTKEYS, SCENE_HOTKEYS,
-        SOURCE_HOTKEYS_AUDIO,
+        SOURCE_HOTKEYS_AUDIO, SOURCE_HOTKEYS_GAME, SOURCE_HOTKEYS_MEDIA,
     };
     // record a key press
     if let Some((target, name)) = d.capturing.clone() {
@@ -4337,23 +4371,29 @@ fn hotkeys_tab(
                 bool,
                 bool,
                 serde_json::Map<String, serde_json::Value>,
+                String,
             )> = {
                 let c = coll.lock();
                 c.sources
                     .iter()
                     .chain(c.global_audio.iter().map(|(_, s)| s))
-                    .filter(|s| s.has_audio() || matches!(s.kind, SourceKind::Scene))
+                    .filter(|s| {
+                        s.has_audio()
+                            || matches!(s.kind, SourceKind::Scene)
+                            || matches!(s.id.as_str(), "game_capture" | "ffmpeg_source")
+                    })
                     .map(|s| {
                         (
                             s.name.clone(),
                             matches!(s.kind, SourceKind::Scene),
                             s.has_audio(),
                             s.extra.clone(),
+                            s.id.clone(),
                         )
                     })
                     .collect()
             };
-            for (name, is_scene, audio, extra) in srcs {
+            for (name, is_scene, audio, extra, sid) in srcs {
                 ui.separator();
                 ui.strong(&name);
                 let hk = extra
@@ -4361,14 +4401,20 @@ fn hotkeys_tab(
                     .and_then(|v| v.as_object())
                     .cloned()
                     .unwrap_or_default();
-                let list: &[(&str, &str)] = if is_scene {
-                    SCENE_HOTKEYS
+                let mut list: Vec<(&str, &str)> = if is_scene {
+                    SCENE_HOTKEYS.to_vec()
                 } else if audio {
-                    SOURCE_HOTKEYS_AUDIO
+                    SOURCE_HOTKEYS_AUDIO.to_vec()
                 } else {
-                    &[]
+                    Vec::new()
                 };
-                for (k, label) in list {
+                match sid.as_str() {
+                    "game_capture" => list.extend_from_slice(SOURCE_HOTKEYS_GAME),
+                    "ffmpeg_source" => list.extend_from_slice(SOURCE_HOTKEYS_MEDIA),
+                    _ => {}
+                }
+                for &(k, label) in &list {
+                    let k = &k;
                     if row(ui, d, &name, k, label, parse_bindings(hk.get(*k))) {
                         let mut g = coll.lock();
                         let c = &mut *g;
