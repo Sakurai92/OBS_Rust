@@ -17,6 +17,7 @@ pub enum Req {
     Output(OutputKind, bool),
     ReplaySave,
     Program(String),
+    Studio(bool),
 }
 
 pub struct Host {
@@ -24,6 +25,8 @@ pub struct Host {
     active: Cell<[bool; 3]>,
     studio: Cell<bool>,
     reqs: RefCell<Vec<Req>>,
+    /// script hotkeys: (id, name, description)
+    pub hotkeys: RefCell<Vec<(String, String, String)>>,
 }
 
 fn kind(w: &str) -> OutputKind {
@@ -59,6 +62,168 @@ impl FrontendHost for Host {
     }
     fn studio_mode(&self) -> bool {
         self.studio.get()
+    }
+
+    fn call(&self, name: &str, a: &[Value]) -> Option<Value> {
+        use obsr_win::engine::FrontendCmd as F;
+        use serde_json::json;
+        let eng = obsr_win::engine::EngineHandle {
+            shared: self.coll.clone(),
+        };
+        let st = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let b = |i: usize| a.get(i).and_then(|v| v.as_bool()).unwrap_or(false);
+        let cmd = |c: F| self.coll.frontend_cmds.lock().push(c);
+        Some(match name {
+            "source_size" => {
+                let (w, h) = obsr_win::engine::source_size_of(&self.coll, &st(0));
+                json!([w, h])
+            }
+            "media" => {
+                // obs_source_media_*: (source, action, arg)
+                let ctl = eng.shared.media_ctl(&st(0));
+                let arg = a.get(2).and_then(|v| v.as_i64()).unwrap_or(0);
+                match st(1).as_str() {
+                    "play_pause" => ctl.play_pause(b(2)),
+                    "restart" => ctl.restart(),
+                    "stop" => ctl.stop(),
+                    "set_time" => ctl.seek(arg),
+                    _ => {}
+                }
+                json!({
+                    "state": ctl.state(),
+                    "time": ctl.cursor_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    "duration": ctl.duration_ms.load(std::sync::atomic::Ordering::Relaxed),
+                })
+            }
+            "recording_pause" => {
+                eng.set_recording_paused(b(0));
+                Value::Null
+            }
+            "recording_paused" => json!(self.coll.stats.lock().recording_paused),
+            "recording_split" => json!(eng.split_recording().ok().flatten().is_some()),
+            "recording_add_chapter" => {
+                json!(
+                    eng.is_active(OutputKind::Recording)
+                        && eng.add_chapter(a.first().and_then(|v| v.as_str()).map(str::to_string))
+                )
+            }
+            "record_output_path" => json!(eng.recording_path().map(|p| p.display().to_string())),
+            "last_replay" => json!(self
+                .coll
+                .last_replay
+                .lock()
+                .as_ref()
+                .map(|p| p.display().to_string())),
+            "virtualcam_set" => {
+                if b(0) {
+                    let _ = eng.start_virtualcam();
+                } else {
+                    eng.stop_virtualcam();
+                }
+                Value::Null
+            }
+            "virtualcam_active" => json!(eng.virtualcam_active()),
+            "screenshot" => {
+                let src = a.first().and_then(|v| v.as_str()).map(str::to_string);
+                json!(eng.save_screenshot(src).display().to_string())
+            }
+            "set_studio_mode" => {
+                self.reqs.borrow_mut().push(Req::Studio(b(0)));
+                Value::Null
+            }
+            "studio_transition" => {
+                let ps = self.coll.collection.lock().current_scene.clone();
+                eng.transition_to(&ps);
+                Value::Null
+            }
+            "tbar" => {
+                eng.set_tbar(a.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32 / 1023.0);
+                Value::Null
+            }
+            "release_tbar" => {
+                eng.release_tbar();
+                Value::Null
+            }
+            "profiles" => {
+                let f = self.coll.frontend.lock();
+                json!({"list": f.profiles, "current": f.current_profile})
+            }
+            "collections" => {
+                let f = self.coll.frontend.lock();
+                json!({"list": f.collections, "current": f.current_collection})
+            }
+            "set_profile" => {
+                cmd(F::SetProfile(st(0)));
+                Value::Null
+            }
+            "create_profile" => {
+                cmd(F::CreateProfile(st(0)));
+                Value::Null
+            }
+            "delete_profile" => {
+                cmd(F::RemoveProfile(st(0)));
+                Value::Null
+            }
+            "set_collection" => {
+                cmd(F::SetCollection(st(0)));
+                Value::Null
+            }
+            "add_collection" => {
+                cmd(F::CreateCollection(st(0)));
+                Value::Null
+            }
+            "open_properties" => {
+                cmd(F::OpenProperties(st(0)));
+                Value::Null
+            }
+            "open_filters" => {
+                cmd(F::OpenFilters(st(0)));
+                Value::Null
+            }
+            "open_interaction" => {
+                cmd(F::OpenInteract(st(0)));
+                Value::Null
+            }
+            "open_projector" => {
+                // obs_frontend_open_projector(type, monitor, geometry, name)
+                match st(0).as_str() {
+                    "Preview" | "StudioProgram" | "" => {
+                        cmd(F::OpenVideoMixProjector(if st(0) == "StudioProgram" {
+                            1
+                        } else {
+                            0
+                        }))
+                    }
+                    "Multiview" => cmd(F::OpenVideoMixProjector(2)),
+                    _ => cmd(F::OpenSourceProjector(st(3))),
+                }
+                Value::Null
+            }
+            "hotkey_register" => {
+                // (id, name, description): bindings are set with hotkey_set
+                self.hotkeys.borrow_mut().push((st(0), st(1), st(2)));
+                Value::Null
+            }
+            "hotkey_set" => {
+                // obs_hotkey_load: bindings array for a registered script hotkey
+                let combos = obsr_core::hotkey::parse_bindings(Some(
+                    &json!({"bindings": a.get(1).cloned().unwrap_or(json!([]))}),
+                ));
+                self.coll.script_hotkeys.lock().insert(st(0), combos);
+                Value::Null
+            }
+            "hotkey_get" => {
+                let b = self
+                    .coll
+                    .script_hotkeys
+                    .lock()
+                    .get(&st(0))
+                    .map(|c| obsr_core::hotkey::bindings_json(c))
+                    .unwrap_or(json!({"bindings": []}));
+                b.get("bindings").cloned().unwrap_or(json!([]))
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -117,6 +282,9 @@ impl AnyScript {
     fn event(&mut self, e: i64) {
         each!(self, s => s.event(e))
     }
+    fn hotkey(&mut self, n: &str, pressed: bool) {
+        each!(self, s => s.hotkey(n, pressed))
+    }
     fn save(&mut self) -> Map<String, Value> {
         each!(self, s => s.save())
     }
@@ -146,6 +314,16 @@ fn set_python_path(p: &str) {
     let _ = std::fs::write(python_ini(), ini.to_string());
 }
 
+impl Scripts {
+    /// Hotkeys registered by loaded scripts: (id, name, description).
+    pub fn registered_hotkeys(&self) -> Vec<(String, String, String)> {
+        self.host
+            .as_ref()
+            .map(|h| h.hotkeys.borrow().clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub struct Scripts {
     pub open: bool,
@@ -172,6 +350,7 @@ impl App {
                     active: Cell::new([false; 3]),
                     studio: Cell::new(false),
                     reqs: RefCell::new(Vec::new()),
+                    hotkeys: RefCell::new(Vec::new()),
                 })
             })
             .clone()
@@ -271,9 +450,14 @@ impl App {
             .map(|t| t.elapsed().as_secs_f64())
             .unwrap_or(0.0);
         self.scripts.last = Some(Instant::now());
+        let hits = std::mem::take(&mut *self.engine.shared.script_hotkey_hits.lock());
         for s in &mut self.scripts.list {
             for e in &evs {
                 s.event(*e);
+            }
+            for h in &hits {
+                s.hotkey(h, true);
+                s.hotkey(h, false);
             }
             s.tick(dt);
             for l in s.take_log() {
@@ -295,6 +479,11 @@ impl App {
                 }
                 Req::ReplaySave => self.save_replay(),
                 Req::Program(s) => self.engine.transition_to(&s),
+                Req::Studio(on) => {
+                    if self.studio() != on {
+                        self.set_studio(on);
+                    }
+                }
             }
         }
     }

@@ -26,6 +26,11 @@ pub trait FrontendHost {
     /// switch program (transition) to the scene
     fn set_program_scene(&self, scene: &str);
     fn studio_mode(&self) -> bool;
+    /// Frontend calls that need the running app (media, transitions,
+    /// profiles, screenshots, virtual camera, hotkeys ...). None = not handled.
+    fn call(&self, _name: &str, _args: &[Value]) -> Option<Value> {
+        None
+    }
 }
 
 /// One property of script_properties (obs_properties_t subset).
@@ -105,6 +110,7 @@ struct Ctx {
     host: Rc<dyn FrontendHost>,
     timers: RefCell<Vec<(RegistryKey, f64, f64)>>, // (fn, interval ms, elapsed)
     events: RefCell<Vec<RegistryKey>>,
+    hotkeys: RefCell<Vec<(String, RegistryKey)>>,
     log: RefCell<Vec<String>>,
 }
 
@@ -161,9 +167,203 @@ fn json_to_lua(lua: &Lua, v: &Value) -> mlua::Result<LValue> {
             }
         }
         Value::String(s) => LValue::String(lua.create_string(s)?),
-        _ => LValue::Nil,
+        Value::Array(a) => {
+            let t = lua.create_table()?;
+            for (i, x) in a.iter().enumerate() {
+                t.set(i + 1, json_to_lua(lua, x)?)?;
+            }
+            LValue::Table(t)
+        }
+        Value::Object(o) => {
+            let t = lua.create_table()?;
+            for (k, x) in o {
+                t.set(k.as_str(), json_to_lua(lua, x)?)?;
+            }
+            LValue::Table(t)
+        }
     })
 }
+
+/// Lua value → JSON for `_obsr_call`: handles become names / [scene, id].
+fn lua_to_json(v: &LValue) -> Value {
+    match v {
+        LValue::Nil => Value::Null,
+        LValue::Boolean(b) => Value::Bool(*b),
+        LValue::Integer(i) => Value::from(*i),
+        LValue::Number(n) => serde_json::json!(n),
+        LValue::String(s) => Value::String(s.to_string_lossy().to_string()),
+        LValue::UserData(u) => {
+            if let Ok(s) = u.borrow::<SourceH>() {
+                Value::String(s.0.clone())
+            } else if let Ok(s) = u.borrow::<SceneH>() {
+                Value::String(s.0.clone())
+            } else if let Ok(i) = u.borrow::<ItemH>() {
+                serde_json::json!([i.0, i.1])
+            } else if let Ok(d) = u.borrow::<Data>() {
+                Value::Object(d.0.borrow().clone())
+            } else if let Ok(d) = u.borrow::<DataArray>() {
+                Value::Array(d.0.borrow().clone())
+            } else {
+                Value::Null
+            }
+        }
+        LValue::Table(t) => {
+            let n = t.raw_len();
+            if n > 0 {
+                Value::Array(
+                    (1..=n)
+                        .map(|i| lua_to_json(&t.raw_get::<LValue>(i).unwrap_or(LValue::Nil)))
+                        .collect(),
+                )
+            } else {
+                let mut m = Map::new();
+                for (k, x) in t.clone().pairs::<String, LValue>().flatten() {
+                    m.insert(k, lua_to_json(&x));
+                }
+                Value::Object(m)
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+/// obslua functions built on `_obsr_call` (only where not defined natively).
+const LUA_PRELUDE: &str = r#"
+local o = obslua
+local C = o._obsr_call
+local function def(n, f) if o[n] == nil then o[n] = f end end
+local function info(s) return C("source_info", s) or {} end
+for k, v in pairs({OBS_ORDER_MOVE_UP=0, OBS_ORDER_MOVE_DOWN=1, OBS_ORDER_MOVE_TOP=2, OBS_ORDER_MOVE_BOTTOM=3,
+  OBS_ALIGN_CENTER=0, OBS_ALIGN_LEFT=1, OBS_ALIGN_RIGHT=2, OBS_ALIGN_TOP=4, OBS_ALIGN_BOTTOM=8,
+  OBS_BOUNDS_NONE=0, OBS_BOUNDS_STRETCH=1, OBS_BOUNDS_SCALE_INNER=2, OBS_BOUNDS_SCALE_OUTER=3,
+  OBS_BOUNDS_SCALE_TO_WIDTH=4, OBS_BOUNDS_SCALE_TO_HEIGHT=5, OBS_BOUNDS_MAX_ONLY=6,
+  OBS_SCALE_DISABLE=0, OBS_SCALE_POINT=1, OBS_SCALE_BICUBIC=2, OBS_SCALE_BILINEAR=3, OBS_SCALE_LANCZOS=4, OBS_SCALE_AREA=5,
+  OBS_BLEND_NORMAL=0, OBS_BLEND_ADDITIVE=1, OBS_BLEND_SUBTRACT=2, OBS_BLEND_SCREEN=3, OBS_BLEND_MULTIPLY=4,
+  OBS_BLEND_LIGHTEN=5, OBS_BLEND_DARKEN=6,
+  OBS_MEDIA_STATE_NONE=0, OBS_MEDIA_STATE_PLAYING=1, OBS_MEDIA_STATE_OPENING=2, OBS_MEDIA_STATE_BUFFERING=3,
+  OBS_MEDIA_STATE_PAUSED=4, OBS_MEDIA_STATE_STOPPED=5, OBS_MEDIA_STATE_ENDED=6, OBS_MEDIA_STATE_ERROR=7,
+  OBS_MONITORING_TYPE_NONE=0, OBS_MONITORING_TYPE_MONITOR_ONLY=1, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT=2,
+  OBS_SOURCE_TYPE_INPUT=0, OBS_SOURCE_TYPE_FILTER=1, OBS_SOURCE_TYPE_TRANSITION=2, OBS_SOURCE_TYPE_SCENE=3,
+  OBS_INVALID_HOTKEY_ID=-1}) do if o[k] == nil then o[k] = v end end
+local S, Sc, I = o._obsr_source, o._obsr_scene, o._obsr_item
+def("vec2", function() return {x = 0, y = 0} end)
+def("obs_sceneitem_crop", function() return {left = 0, top = 0, right = 0, bottom = 0} end)
+def("obs_transform_info", function() return {pos = {x=0,y=0}, scale = {x=1,y=1}, bounds = {x=0,y=0}, rot = 0,
+  alignment = 5, bounds_type = 0, bounds_alignment = 0, crop_to_bounds = false} end)
+def("obs_source_create", function(id, name, settings) return S(C("source_create", id, name, settings or {})) end)
+def("obs_source_create_private", o.obs_source_create)
+def("obs_source_remove", function(s) C("source_remove", s) end)
+def("obs_source_get_uuid", function(s) return info(s).uuid or "" end)
+def("obs_get_source_by_uuid", function(u) return S(C("source_by_uuid", u)) end)
+def("obs_source_get_width", function(s) local r = C("source_size", s) return r and r[1] or 0 end)
+def("obs_source_get_height", function(s) local r = C("source_size", s) return r and r[2] or 0 end)
+def("obs_source_get_base_width", o.obs_source_get_width)
+def("obs_source_get_base_height", o.obs_source_get_height)
+def("obs_source_is_scene", function(s) return info(s).is_scene == true end)
+def("obs_source_is_group", function(s) return info(s).is_group == true end)
+def("obs_source_get_type", function(s) local i = info(s)
+  if i.is_filter then return 1 elseif i.is_scene or i.is_group then return 3 end return 0 end)
+def("obs_source_get_flags", function(s) return info(s).flags or 0 end)
+def("obs_source_get_audio_mixers", function(s) return info(s).mixers or 0 end)
+def("obs_source_set_audio_mixers", function(s, v) C("source_set", s, "mixers", v) end)
+def("obs_source_get_balance_value", function(s) return info(s).balance or 0.5 end)
+def("obs_source_set_balance_value", function(s, v) C("source_set", s, "balance", v) end)
+def("obs_source_get_sync_offset", function(s) return info(s).sync or 0 end)
+def("obs_source_set_sync_offset", function(s, v) C("source_set", s, "sync", v) end)
+def("obs_source_get_monitoring_type", function(s) return info(s).monitoring_type or 0 end)
+def("obs_source_set_monitoring_type", function(s, v) C("source_set", s, "monitoring_type", v) end)
+def("obs_source_get_private_settings", function(s) return o._obsr_data(info(s).private_settings or {}) end)
+def("obs_source_get_filter_by_name", function(s, f)
+  for _, x in ipairs(info(s).filters or {}) do if x == f then return S(o.obs_source_get_name(s) .. "\31" .. f) end end
+  return nil end)
+def("obs_source_enum_filters", function(s) local r = {}
+  for _, x in ipairs(info(s).filters or {}) do r[#r + 1] = S(o.obs_source_get_name(s) .. "\31" .. x) end return r end)
+def("obs_source_filter_count", function(s) return #(info(s).filters or {}) end)
+def("obs_source_filter_add", function(s, f) C("filter_add", s, f) end)
+def("obs_source_filter_remove", function(s, f) local fn = o.obs_source_get_name(f)
+  if not fn:find("\31", 1, true) then fn = o.obs_source_get_name(s) .. "\31" .. fn end C("source_remove", fn) end)
+def("obs_source_filter_set_order", function(s, f, how) C("filter_set_order", f, how) end)
+def("obs_filter_get_parent", function(f) local p = o.obs_source_get_name(f):match("^(.-)\31") return p and S(p) end)
+local function media(s, a, v) return C("media", s, a or "", v or 0) or {} end
+def("obs_source_media_play_pause", function(s, p) C("media", s, "play_pause", p == true) end)
+def("obs_source_media_restart", function(s) media(s, "restart") end)
+def("obs_source_media_stop", function(s) media(s, "stop") end)
+def("obs_source_media_get_state", function(s) return media(s).state or 0 end)
+def("obs_source_media_get_time", function(s) return media(s).time or 0 end)
+def("obs_source_media_set_time", function(s, ms) media(s, "set_time", ms) end)
+def("obs_source_media_get_duration", function(s) return media(s).duration or 0 end)
+-- scenes
+def("obs_scene_create", function(name) return Sc(C("source_create", "scene", name, {})) end)
+def("obs_scene_add", function(sc, s) local id = C("scene_add", sc, s)
+  return id and I(o.obs_source_get_name(o.obs_scene_get_source(sc)), id) or nil end)
+local function iset(i, k, v) local p = o._obsr_item_parts(i) C("item_set", p[1], p[2], k, v) end
+local function iget(i) local p = o._obsr_item_parts(i) return C("item_get", p[1], p[2]) or {} end
+o.obs_sceneitem_remove = function(i) local p = o._obsr_item_parts(i) C("item_remove", p[1], p[2]) end
+def("obs_sceneitem_set_order", function(i, how) local p = o._obsr_item_parts(i) C("item_order", p[1], p[2], "move", how) end)
+def("obs_sceneitem_set_order_position", function(i, v) local p = o._obsr_item_parts(i) C("item_order", p[1], p[2], "position", v) end)
+def("obs_sceneitem_get_order_position", function(i) local p = o._obsr_item_parts(i) return C("item_index", p[1], p[2]) end)
+for _, k in ipairs({"alignment", "bounds_type", "bounds_alignment", "scale_filter"}) do
+  def("obs_sceneitem_get_" .. k, function(i) return iget(i)[k] or 0 end)
+  def("obs_sceneitem_set_" .. k, function(i, v) iset(i, k, v) end)
+end
+def("obs_sceneitem_get_blending_mode", function(i) return iget(i).blend or 0 end)
+def("obs_sceneitem_set_blending_mode", function(i, v) iset(i, "blend", v) end)
+def("obs_sceneitem_get_bounds_crop", function(i) return iget(i).crop_to_bounds == true end)
+def("obs_sceneitem_set_bounds_crop", function(i, v) iset(i, "crop_to_bounds", v) end)
+def("obs_sceneitem_get_bounds", function(i, out) local b = iget(i).bounds or {0, 0} out.x, out.y = b[1], b[2] end)
+def("obs_sceneitem_set_bounds", function(i, v) iset(i, "bounds", {v.x, v.y}) end)
+def("obs_sceneitem_get_crop", function(i, c) local b = iget(i).crop or {0, 0, 0, 0}
+  c.left, c.top, c.right, c.bottom = b[1], b[2], b[3], b[4] end)
+def("obs_sceneitem_set_crop", function(i, c) iset(i, "crop", {c.left, c.top, c.right, c.bottom}) end)
+def("obs_sceneitem_get_private_settings", function(i) return o._obsr_data(iget(i).private_settings or {}) end)
+def("obs_sceneitem_get_info2", function(i, t) local d = iget(i)
+  t.pos.x, t.pos.y = d.pos[1], d.pos[2]; t.scale.x, t.scale.y = d.scale[1], d.scale[2]
+  t.bounds.x, t.bounds.y = d.bounds[1], d.bounds[2]; t.rot = d.rot
+  t.alignment, t.bounds_type, t.bounds_alignment, t.crop_to_bounds = d.alignment, d.bounds_type, d.bounds_alignment, d.crop_to_bounds end)
+def("obs_sceneitem_get_info", o.obs_sceneitem_get_info2)
+def("obs_sceneitem_set_info2", function(i, t)
+  iset(i, "pos", {t.pos.x, t.pos.y}); iset(i, "scale", {t.scale.x, t.scale.y}); iset(i, "bounds", {t.bounds.x, t.bounds.y})
+  iset(i, "rot", t.rot); iset(i, "alignment", t.alignment); iset(i, "bounds_type", t.bounds_type)
+  iset(i, "bounds_alignment", t.bounds_alignment); iset(i, "crop_to_bounds", t.crop_to_bounds == true) end)
+def("obs_sceneitem_set_info", o.obs_sceneitem_set_info2)
+-- frontend
+def("obs_frontend_get_transitions", function() local r = {} for _, x in ipairs(C("transitions").list) do r[#r + 1] = S(x) end return r end)
+def("obs_frontend_get_current_transition", function() return S(C("transitions").current) end)
+def("obs_frontend_set_current_transition", function(t) C("set_transition", t) end)
+def("obs_frontend_get_transition_duration", function() return C("transitions").duration end)
+def("obs_frontend_set_transition_duration", function(ms) C("set_transition_duration", ms) end)
+def("obs_frontend_preview_program_trigger_transition", function() C("studio_transition") end)
+def("obs_frontend_set_preview_program_mode", function(on) C("set_studio_mode", on == true) end)
+def("obs_frontend_set_tbar_position", function(p) C("tbar", p) end)
+def("obs_frontend_release_tbar", function() C("release_tbar") end)
+def("obs_frontend_get_profiles", function() return C("profiles").list end)
+def("obs_frontend_get_current_profile", function() return C("profiles").current end)
+def("obs_frontend_set_current_profile", function(n) C("set_profile", n) end)
+def("obs_frontend_create_profile", function(n) C("create_profile", n) end)
+def("obs_frontend_delete_profile", function(n) C("delete_profile", n) end)
+def("obs_frontend_get_scene_collections", function() return C("collections").list end)
+def("obs_frontend_get_current_scene_collection", function() return C("collections").current end)
+def("obs_frontend_set_current_scene_collection", function(n) C("set_collection", n) end)
+def("obs_frontend_add_scene_collection", function(n) C("add_collection", n) return true end)
+def("obs_frontend_recording_pause", function(p) C("recording_pause", p == true) end)
+def("obs_frontend_recording_paused", function() return C("recording_paused") end)
+def("obs_frontend_recording_split_file", function() return C("recording_split") end)
+def("obs_frontend_recording_add_chapter", function(n) return C("recording_add_chapter", n) end)
+def("obs_frontend_get_last_recording", function() return C("record_output_path") end)
+def("obs_frontend_get_last_replay", function() return C("last_replay") end)
+def("obs_frontend_start_virtualcam", function() C("virtualcam_set", true) end)
+def("obs_frontend_stop_virtualcam", function() C("virtualcam_set", false) end)
+def("obs_frontend_virtualcam_active", function() return C("virtualcam_active") end)
+def("obs_frontend_take_screenshot", function() C("screenshot") end)
+def("obs_frontend_take_source_screenshot", function(s) C("screenshot", s) end)
+def("obs_frontend_open_source_properties", function(s) C("open_properties", s) end)
+def("obs_frontend_open_source_filters", function(s) C("open_filters", s) end)
+def("obs_frontend_open_source_interaction", function(s) C("open_interaction", s) end)
+def("obs_frontend_open_projector", function(t, m, g, n) C("open_projector", t, m, g, n) end)
+def("obs_hotkey_unregister", function() end)
+def("obs_hotkey_save", function(id) return o._obsr_array(C("hotkey_get", id) or {}) end)
+def("obs_hotkey_load", function(id, a) C("hotkey_set", id, a or {}) end)
+"#;
 
 fn ctx(lua: &Lua) -> mlua::AppDataRef<'_, Ctx> {
     lua.app_data_ref::<Ctx>().expect("script context")
@@ -1064,7 +1264,81 @@ fn install_api(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|_, _: MultiValue| Ok(()))?,
     )?;
 
+    // generic bridge to scripting_api::dispatch / FrontendHost::call
+    o.set(
+        "_obsr_call",
+        lua.create_function(|lua, (name, args): (String, mlua::Variadic<LValue>)| {
+            let a: Vec<Value> = args.iter().map(lua_to_json).collect();
+            let host = ctx(lua).host.clone();
+            let r = crate::scripting_api::dispatch(&*host, &name, &a);
+            json_to_lua(lua, &r)
+        })?,
+    )?;
+    o.set(
+        "_obsr_source",
+        lua.create_function(|_, n: Option<String>| Ok(n.map(SourceH)))?,
+    )?;
+    o.set(
+        "_obsr_scene",
+        lua.create_function(|_, n: Option<String>| Ok(n.map(SceneH)))?,
+    )?;
+    o.set(
+        "_obsr_item",
+        lua.create_function(|_, (sc, id): (String, i64)| Ok(ItemH(sc, id)))?,
+    )?;
+    o.set(
+        "_obsr_data",
+        lua.create_function(|lua, v: LValue| {
+            let m = match lua_to_json(&v) {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            let _ = lua;
+            Ok(Data(Rc::new(RefCell::new(m))))
+        })?,
+    )?;
+    o.set(
+        "_obsr_item_parts",
+        lua.create_function(|lua, i: mlua::UserDataRef<ItemH>| {
+            let t = lua.create_table()?;
+            t.set(1, i.0.clone())?;
+            t.set(2, i.1)?;
+            Ok(t)
+        })?,
+    )?;
+    o.set(
+        "_obsr_array",
+        lua.create_function(|_, v: LValue| {
+            let a = match lua_to_json(&v) {
+                Value::Array(a) => a,
+                _ => Vec::new(),
+            };
+            Ok(DataArray(Rc::new(RefCell::new(a))))
+        })?,
+    )?;
+    o.set(
+        "obs_hotkey_register_frontend",
+        lua.create_function(|lua, (name, desc, f): (String, String, Function)| {
+            let k = lua.create_registry_value(f)?;
+            let c = ctx(lua);
+            c.hotkeys.borrow_mut().retain(|(n, _)| *n != name);
+            c.hotkeys.borrow_mut().push((name.clone(), k));
+            let host = c.host.clone();
+            drop(c);
+            crate::scripting_api::dispatch(
+                &*host,
+                "hotkey_register",
+                &[
+                    Value::from(name.clone()),
+                    Value::from(name.clone()),
+                    Value::from(desc),
+                ],
+            );
+            Ok(name)
+        })?,
+    )?;
     g.set("obslua", o)?;
+    lua.load(LUA_PRELUDE).set_name("obsr_prelude").exec()?;
     // LuaJIT / 5.1 compatibility used by many OBS scripts
     lua.load("unpack = unpack or table.unpack; loadstring = loadstring or load")
         .exec()?;
@@ -1103,6 +1377,7 @@ impl Script {
             host,
             timers: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
+            hotkeys: RefCell::new(Vec::new()),
             log: RefCell::new(Vec::new()),
         });
         let mut s = Script {
@@ -1231,6 +1506,22 @@ impl Script {
         };
         for f in fs {
             if let Err(e) = f.call::<()>(ev) {
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// A script-registered hotkey (obs_hotkey_register_frontend) fired.
+    pub fn hotkey(&mut self, name: &str, pressed: bool) {
+        let f = {
+            let c = ctx(&self.lua);
+            let v = c.hotkeys.borrow();
+            v.iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, k)| self.lua.registry_value::<Function>(k).ok())
+        };
+        if let Some(f) = f {
+            if let Err(e) = f.call::<()>(pressed) {
                 self.error = Some(e.to_string());
             }
         }
@@ -1373,6 +1664,53 @@ function script_load(s)
   obs.obs_frontend_add_event_callback(function(e) if e == obs.OBS_FRONTEND_EVENT_STREAMING_STARTED then print("live", unpack({1})) end end)
 end
 "#;
+
+    #[test]
+    fn lua_extended_api() {
+        let c = Arc::new(Mutex::new(SceneCollection::new_default("t")));
+        let host = Rc::new(Host {
+            c: c.clone(),
+            log: RefCell::new(Vec::new()),
+        });
+        let code = r#"
+local obs = obslua
+hit = 0
+function script_load(s)
+  local src = obs.obs_source_create("color_source_v3", "Col", nil, nil)
+  local f = obs.obs_source_create_private("color_filter", "CF", nil)
+  obs.obs_source_filter_add(src, f)
+  local sc = obs.obs_scene_from_source(obs.obs_frontend_get_current_scene())
+  local it = obs.obs_scene_add(sc, src)
+  obs.obs_sceneitem_set_alignment(it, obs.OBS_ALIGN_LEFT + obs.OBS_ALIGN_TOP)
+  obs.obs_sceneitem_set_bounds_type(it, obs.OBS_BOUNDS_SCALE_INNER)
+  local c = obs.obs_sceneitem_crop()
+  c.left = 7
+  obs.obs_sceneitem_set_crop(it, c)
+  assert(obs.obs_sceneitem_get_alignment(it) == 5)
+  assert(obs.obs_source_filter_count(src) == 1)
+  assert(obs.obs_source_get_name(obs.obs_source_get_filter_by_name(src, "CF")) ~= nil)
+  obs.obs_frontend_set_transition_duration(450)
+  assert(obs.obs_frontend_get_transition_duration() == 450)
+  obs.obs_hotkey_register_frontend("my.hk", "My hotkey", function(p) if p then hit = hit + 1 end end)
+end
+function script_tick() print("hit", hit) end
+"#;
+        let mut s = Script::from_source("x.lua", code, Map::new(), host);
+        assert_eq!(s.error, None);
+        {
+            let g = c.lock();
+            let sc = g.scene(&g.current_program_scene).unwrap();
+            let it = sc.items.iter().find(|i| i.source == "Col").unwrap();
+            assert_eq!(it.align.0, 5);
+            assert_eq!(it.crop.left, 7);
+            assert_eq!(g.source("Col").unwrap().filters.len(), 1);
+            assert!(g.source("CF").is_none());
+        }
+        s.hotkey("my.hk", true);
+        s.hotkey("my.hk", false);
+        s.tick(0.0);
+        assert_eq!(s.take_log(), vec!["hit\t1".to_string()]);
+    }
 
     #[test]
     fn runs_obslua_script() {

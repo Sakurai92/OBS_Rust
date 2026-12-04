@@ -349,6 +349,11 @@ impl PyScript {
         self.note_err(&r);
     }
 
+    pub fn hotkey(&mut self, name: &str, pressed: bool) {
+        let r = self.call("hotkey", json!([self.id, name, pressed]));
+        self.note_err(&r);
+    }
+
     pub fn save(&mut self) -> Map<String, Value> {
         self.call("save", json!([self.id]))
             .as_object()
@@ -484,6 +489,14 @@ def tick():
 def script_load(s):
     obs.timer_add(tick, 100)
     obs.obs_frontend_add_event_callback(lambda e: print("live") if e == obs.OBS_FRONTEND_EVENT_STREAMING_STARTED else None)
+    src = obs.obs_source_create("color_source_v3", "Col", None, None)
+    obs.obs_source_filter_add(src, obs.obs_source_create_private("color_filter", "CF", None))
+    sc = obs.obs_scene_from_source(obs.obs_frontend_get_current_scene())
+    it = obs.obs_scene_add(sc, src)
+    obs.obs_sceneitem_set_alignment(it, obs.OBS_ALIGN_LEFT | obs.OBS_ALIGN_TOP)
+    assert obs.obs_sceneitem_get_alignment(it) == 5
+    assert obs.obs_source_get_name(obs.obs_source_get_filter_by_name(src, "CF")) == "CF"
+    obs.obs_hotkey_register_frontend("py.hk", "Py hotkey", lambda p: print("hk %s" % p))
 "#;
 
     fn lib() -> Option<PathBuf> {
@@ -526,6 +539,10 @@ def script_load(s):
             PropKind::List { items, .. } => assert!(items.iter().any(|(l, _)| l == "Scene 2")),
             k => panic!("{k:?}"),
         }
+        s.take_log();
+        s.hotkey("py.hk", true);
+        assert_eq!(s.take_log(), vec!["hk True".to_string()]);
+        assert_eq!(c.lock().source("Col").unwrap().filters.len(), 1);
         let mut m = Map::new();
         m.insert("text".into(), "world".into());
         s.update(m);

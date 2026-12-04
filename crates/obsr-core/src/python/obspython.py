@@ -83,7 +83,7 @@ def sceneitem_list_release(l): pass
 def obs_scene_release(s): pass
 def obs_sceneitem_release(s): pass
 def _info(s): return _call("source_info", s.name) or {}
-def obs_source_get_name(s): return s.name
+def obs_source_get_name(s): return s.name.split("\x1f")[-1]
 def obs_source_get_id(s): return _info(s).get("id", "")
 def obs_source_get_unversioned_id(s): return _info(s).get("id", "")
 def obs_source_get_settings(s): return _Data(_info(s).get("settings", {}))
@@ -147,6 +147,189 @@ def obs_frontend_replay_buffer_save(): _call("replay_save")
 def obs_frontend_preview_program_mode_active(): return _call("studio_mode")
 def obs_get_version_string(): return "31.0.0 (obs-rust)"
 
+
+# ------------------------------------------------------------------ constants
+OBS_ORDER_MOVE_UP, OBS_ORDER_MOVE_DOWN, OBS_ORDER_MOVE_TOP, OBS_ORDER_MOVE_BOTTOM = 0, 1, 2, 3
+OBS_ALIGN_CENTER, OBS_ALIGN_LEFT, OBS_ALIGN_RIGHT, OBS_ALIGN_TOP, OBS_ALIGN_BOTTOM = 0, 1, 2, 4, 8
+(OBS_BOUNDS_NONE, OBS_BOUNDS_STRETCH, OBS_BOUNDS_SCALE_INNER, OBS_BOUNDS_SCALE_OUTER,
+ OBS_BOUNDS_SCALE_TO_WIDTH, OBS_BOUNDS_SCALE_TO_HEIGHT, OBS_BOUNDS_MAX_ONLY) = range(7)
+(OBS_SCALE_DISABLE, OBS_SCALE_POINT, OBS_SCALE_BICUBIC, OBS_SCALE_BILINEAR,
+ OBS_SCALE_LANCZOS, OBS_SCALE_AREA) = range(6)
+(OBS_BLEND_NORMAL, OBS_BLEND_ADDITIVE, OBS_BLEND_SUBTRACT, OBS_BLEND_SCREEN,
+ OBS_BLEND_MULTIPLY, OBS_BLEND_LIGHTEN, OBS_BLEND_DARKEN) = range(7)
+(OBS_MEDIA_STATE_NONE, OBS_MEDIA_STATE_PLAYING, OBS_MEDIA_STATE_OPENING,
+ OBS_MEDIA_STATE_BUFFERING, OBS_MEDIA_STATE_PAUSED, OBS_MEDIA_STATE_STOPPED,
+ OBS_MEDIA_STATE_ENDED, OBS_MEDIA_STATE_ERROR) = range(8)
+(OBS_MONITORING_TYPE_NONE, OBS_MONITORING_TYPE_MONITOR_ONLY,
+ OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT) = range(3)
+OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_TYPE_FILTER, OBS_SOURCE_TYPE_TRANSITION, OBS_SOURCE_TYPE_SCENE = range(4)
+
+class vec2:
+    def __init__(self): self.x, self.y = 0.0, 0.0
+class obs_sceneitem_crop:
+    def __init__(self): self.left = self.top = self.right = self.bottom = 0
+class obs_transform_info:
+    def __init__(self):
+        self.pos, self.scale, self.bounds = vec2(), vec2(), vec2()
+        self.rot, self.alignment, self.bounds_type, self.bounds_alignment = 0.0, 5, 0, 0
+        self.crop_to_bounds = False
+
+# ------------------------------------------------------------------ sources (more)
+def obs_source_create(id, name, settings=None, hotkeys=None):
+    return _Source(_call("source_create", id, name, settings.d if settings else {}))
+obs_source_create_private = obs_source_create
+def obs_source_remove(s): _call("source_remove", s.name)
+def obs_source_set_name(s, n):
+    if "\x1f" in s.name:
+        _call("source_set", s.name, "name", n)
+        s.name = s.name.split("\x1f")[0] + "\x1f" + n
+    elif _call("source_rename", s.name, n): s.name = n
+def obs_source_get_uuid(s): return _info(s).get("uuid", "")
+def obs_get_source_by_uuid(u):
+    n = _call("source_by_uuid", u)
+    return _Source(n) if n else None
+def obs_source_get_width(s): return _call("source_size", s.name)[0] if _call("source_exists", s.name) else 0
+def obs_source_get_height(s): return _call("source_size", s.name)[1] if _call("source_exists", s.name) else 0
+def obs_source_get_base_width(s): return obs_source_get_width(s)
+def obs_source_get_base_height(s): return obs_source_get_height(s)
+def obs_source_get_type(s):
+    i = _info(s)
+    if i.get("is_filter"): return OBS_SOURCE_TYPE_FILTER
+    if i.get("is_scene") or i.get("is_group"): return OBS_SOURCE_TYPE_SCENE
+    return OBS_SOURCE_TYPE_INPUT
+def obs_source_is_scene(s): return bool(_info(s).get("is_scene"))
+def obs_source_is_group(s): return bool(_info(s).get("is_group"))
+def obs_source_get_flags(s): return _info(s).get("flags", 0)
+def obs_source_get_audio_mixers(s): return _info(s).get("mixers", 0)
+def obs_source_set_audio_mixers(s, v): _call("source_set", s.name, "mixers", int(v))
+def obs_source_get_balance_value(s): return _info(s).get("balance", 0.5)
+def obs_source_set_balance_value(s, v): _call("source_set", s.name, "balance", float(v))
+def obs_source_get_sync_offset(s): return _info(s).get("sync", 0)
+def obs_source_set_sync_offset(s, v): _call("source_set", s.name, "sync", int(v))
+def obs_source_get_monitoring_type(s): return _info(s).get("monitoring_type", 0)
+def obs_source_set_monitoring_type(s, v): _call("source_set", s.name, "monitoring_type", int(v))
+def obs_source_get_private_settings(s): return _Data(_info(s).get("private_settings", {}))
+def obs_source_reset_settings(s, d): _call("source_set", s.name, "settings_reset", d.d if d else {})
+def obs_source_get_filter_by_name(s, n):
+    return _Source(s.name + "\x1f" + n) if n in _info(s).get("filters", []) else None
+def obs_source_enum_filters(s): return [_Source(s.name + "\x1f" + f) for f in _info(s).get("filters", [])]
+def obs_source_filter_count(s): return len(_info(s).get("filters", []))
+def obs_source_filter_add(s, f): _call("filter_add", s.name, f.name)
+def obs_source_filter_remove(s, f):
+    n = f.name if "\x1f" in f.name else s.name + "\x1f" + f.name
+    _call("source_remove", n)
+def obs_source_filter_set_order(s, f, how): _call("filter_set_order", f.name, int(how))
+def obs_filter_get_parent(f):
+    return _Source(f.name.split("\x1f")[0]) if "\x1f" in f.name else None
+def obs_source_get_display_name(id): return id
+
+def _media(s, act="", arg=0): return _call("media", s.name, act, arg) or {}
+def obs_source_media_play_pause(s, pause): _call("media", s.name, "play_pause", bool(pause))
+def obs_source_media_restart(s): _media(s, "restart")
+def obs_source_media_stop(s): _media(s, "stop")
+def obs_source_media_get_state(s): return _media(s).get("state", 0)
+def obs_source_media_get_time(s): return _media(s).get("time", 0)
+def obs_source_media_set_time(s, ms): _media(s, "set_time", int(ms))
+def obs_source_media_get_duration(s): return _media(s).get("duration", 0)
+
+# ------------------------------------------------------------------ scenes (more)
+def obs_scene_create(name): return _Scene(_call("source_create", "scene", name, {}))
+def obs_scene_get_ref(sc): return sc
+def obs_source_get_ref(s): return s
+def obs_scene_add(sc, s):
+    i = _call("scene_add", sc.name, s.name)
+    return _Item(sc.name, i) if i is not None else None
+def obs_scene_find_sceneitem_by_id(sc, id):
+    return _Item(sc.name, id) if any(i["id"] == id for i in _call("scene_items", sc.name)) else None
+def obs_group_from_source(s): return _Scene(s.name) if _info(s).get("is_group") else None
+def obs_sceneitem_is_group(i): return bool(_info(obs_sceneitem_get_source(i)).get("is_group"))
+def obs_sceneitem_remove(i): _call("item_remove", i.scene, i.id)
+def obs_sceneitem_set_order(i, how): _call("item_order", i.scene, i.id, "move", int(how))
+def obs_sceneitem_set_order_position(i, p): _call("item_order", i.scene, i.id, "position", int(p))
+def obs_sceneitem_get_order_position(i): return _call("item_index", i.scene, i.id)
+def obs_sceneitem_get_alignment(i): return _it(i).get("alignment", 5)
+def obs_sceneitem_set_alignment(i, v): _call("item_set", i.scene, i.id, "alignment", int(v))
+def obs_sceneitem_get_bounds_type(i): return _it(i).get("bounds_type", 0)
+def obs_sceneitem_set_bounds_type(i, v): _call("item_set", i.scene, i.id, "bounds_type", int(v))
+def obs_sceneitem_get_bounds_alignment(i): return _it(i).get("bounds_alignment", 0)
+def obs_sceneitem_set_bounds_alignment(i, v): _call("item_set", i.scene, i.id, "bounds_alignment", int(v))
+def obs_sceneitem_get_bounds(i, out): out.x, out.y = _it(i).get("bounds", [0, 0])
+def obs_sceneitem_set_bounds(i, v): _call("item_set", i.scene, i.id, "bounds", [v.x, v.y])
+def obs_sceneitem_get_bounds_crop(i): return _it(i).get("crop_to_bounds", False)
+def obs_sceneitem_set_bounds_crop(i, v): _call("item_set", i.scene, i.id, "crop_to_bounds", bool(v))
+def obs_sceneitem_get_crop(i, out): out.left, out.top, out.right, out.bottom = _it(i).get("crop", [0, 0, 0, 0])
+def obs_sceneitem_set_crop(i, c): _call("item_set", i.scene, i.id, "crop", [c.left, c.top, c.right, c.bottom])
+def obs_sceneitem_get_scale_filter(i): return _it(i).get("scale_filter", 0)
+def obs_sceneitem_set_scale_filter(i, v): _call("item_set", i.scene, i.id, "scale_filter", int(v))
+def obs_sceneitem_get_blending_mode(i): return _it(i).get("blend", 0)
+def obs_sceneitem_set_blending_mode(i, v): _call("item_set", i.scene, i.id, "blend", int(v))
+def obs_sceneitem_get_private_settings(i): return _Data(_it(i).get("private_settings", {}))
+def obs_sceneitem_get_info2(i, t):
+    d = _it(i)
+    t.pos.x, t.pos.y = d.get("pos", [0, 0]); t.scale.x, t.scale.y = d.get("scale", [1, 1])
+    t.bounds.x, t.bounds.y = d.get("bounds", [0, 0]); t.rot = d.get("rot", 0.0)
+    t.alignment, t.bounds_type = d.get("alignment", 5), d.get("bounds_type", 0)
+    t.bounds_alignment, t.crop_to_bounds = d.get("bounds_alignment", 0), d.get("crop_to_bounds", False)
+obs_sceneitem_get_info = obs_sceneitem_get_info2
+def obs_sceneitem_set_info2(i, t):
+    for k, v in (("pos", [t.pos.x, t.pos.y]), ("scale", [t.scale.x, t.scale.y]), ("bounds", [t.bounds.x, t.bounds.y]),
+                 ("rot", t.rot), ("alignment", t.alignment), ("bounds_type", t.bounds_type),
+                 ("bounds_alignment", t.bounds_alignment), ("crop_to_bounds", t.crop_to_bounds)):
+        _call("item_set", i.scene, i.id, k, v)
+obs_sceneitem_set_info = obs_sceneitem_set_info2
+
+# ------------------------------------------------------------------ frontend (more)
+def obs_frontend_get_transitions(): return [_Source(n) for n in _call("transitions")["list"]]
+def obs_frontend_get_current_transition(): return _Source(_call("transitions")["current"])
+def obs_frontend_set_current_transition(t): _call("set_transition", t.name)
+def obs_frontend_get_transition_duration(): return _call("transitions")["duration"]
+def obs_frontend_set_transition_duration(ms): _call("set_transition_duration", int(ms))
+def obs_frontend_preview_program_trigger_transition(): _call("studio_transition")
+def obs_frontend_set_preview_program_mode(on): _call("set_studio_mode", bool(on))
+def obs_frontend_set_tbar_position(p): _call("tbar", int(p))
+def obs_frontend_release_tbar(): _call("release_tbar")
+def obs_frontend_get_profiles(): return _call("profiles")["list"]
+def obs_frontend_get_current_profile(): return _call("profiles")["current"]
+def obs_frontend_set_current_profile(n): _call("set_profile", n)
+def obs_frontend_create_profile(n): _call("create_profile", n)
+def obs_frontend_delete_profile(n): _call("delete_profile", n)
+def obs_frontend_get_scene_collections(): return _call("collections")["list"]
+def obs_frontend_get_current_scene_collection(): return _call("collections")["current"]
+def obs_frontend_set_current_scene_collection(n): _call("set_collection", n)
+def obs_frontend_add_scene_collection(n): _call("add_collection", n); return True
+def obs_frontend_recording_pause(p): _call("recording_pause", bool(p))
+def obs_frontend_recording_paused(): return _call("recording_paused")
+def obs_frontend_recording_split_file(): return _call("recording_split")
+def obs_frontend_recording_add_chapter(n=None): return _call("recording_add_chapter", n)
+def obs_frontend_get_last_recording(): return _call("record_output_path")
+def obs_frontend_get_last_replay(): return _call("last_replay")
+def obs_frontend_start_virtualcam(): _call("virtualcam_set", True)
+def obs_frontend_stop_virtualcam(): _call("virtualcam_set", False)
+def obs_frontend_virtualcam_active(): return _call("virtualcam_active")
+def obs_frontend_take_screenshot(): _call("screenshot", None)
+def obs_frontend_take_source_screenshot(s): _call("screenshot", s.name)
+def obs_frontend_open_source_properties(s): _call("open_properties", s.name)
+def obs_frontend_open_source_filters(s): _call("open_filters", s.name)
+def obs_frontend_open_source_interaction(s): _call("open_interaction", s.name)
+def obs_frontend_open_projector(t, monitor, geometry, name): _call("open_projector", t, monitor, geometry, name)
+def obs_frontend_get_current_record_output_path(): return _call("record_output_path")
+def obs_frontend_get_scene_collection_names(): return obs_frontend_get_scene_collections()
+
+# ------------------------------------------------------------------ hotkeys
+OBS_INVALID_HOTKEY_ID = -1
+def obs_hotkey_register_frontend(name, desc, cb):
+    _cur.hotkeys[name] = cb
+    _call("hotkey_register", name, name, desc)
+    return name
+def obs_hotkey_unregister(cb):
+    for k, v in list(_cur.hotkeys.items()):
+        if v == cb: del _cur.hotkeys[k]
+def obs_hotkey_save(id): return _Array([_Data(x) for x in _call("hotkey_get", id)])
+def obs_hotkey_load(id, arr): _call("hotkey_set", id, [x.d for x in arr.items] if arr else [])
+def obs_data_set_array(d, k, a): d.d[k] = [x.d for x in a.items]
+def obs_data_array_create(): return _Array([])
+def obs_data_array_push_back(a, d): a.items.append(d)
+
 # ------------------------------------------------------------------ properties
 class _Props:
     def __init__(self): self.props, self.buttons = [], {}
@@ -187,6 +370,7 @@ class _Script:
         self.ns = None
         self.timers = []   # [fn, interval_ms, elapsed]
         self.events = []
+        self.hotkeys = {}
         self.settings = _Data()
         self.log = []
 
@@ -301,6 +485,11 @@ def event(id, ev):
     for f in list(s.events):
         err = _run(s, lambda: f(ev)) or err
     return err
+
+def hotkey(id, name, pressed):
+    s = _scripts[id]
+    f = s.hotkeys.get(name)
+    return _run(s, lambda: f(bool(pressed))) if f else None
 
 def settings(id):
     return _settings_out(_scripts[id])

@@ -1282,6 +1282,23 @@ impl App {
         self.edit_preview(ui);
     }
 
+    fn set_studio(&mut self, studio: bool) {
+        self.engine
+            .shared
+            .studio_mode
+            .store(studio, std::sync::atomic::Ordering::Relaxed);
+        if !studio {
+            let prog = self
+                .engine
+                .shared
+                .collection
+                .lock()
+                .current_program_scene
+                .clone();
+            self.with_coll(|c| c.current_scene = prog);
+        }
+    }
+
     fn studio(&self) -> bool {
         self.engine
             .shared
@@ -2636,20 +2653,7 @@ impl App {
         // studio mode (OBSBasic::SetPreviewProgramMode)
         let mut studio = self.studio();
         if ui.toggle_value(&mut studio, "スタジオモード").changed() {
-            self.engine
-                .shared
-                .studio_mode
-                .store(studio, std::sync::atomic::Ordering::Relaxed);
-            if !studio {
-                let prog = self
-                    .engine
-                    .shared
-                    .collection
-                    .lock()
-                    .current_program_scene
-                    .clone();
-                self.with_coll(|c| c.current_scene = prog);
-            }
+            self.set_studio(studio);
         }
         if studio && ui.button("トランジション ▶").clicked() {
             let ps = self.engine.shared.collection.lock().current_scene.clone();
@@ -3347,7 +3351,15 @@ impl App {
                 });
                 ui.separator();
                 if d.tab == 3 {
-                    hotkeys_tab(ui, &mut d, &self.engine.shared.collection, &mut self.dirty);
+                    let script_hk = self.scripts.registered_hotkeys();
+                    hotkeys_tab(
+                        ui,
+                        &mut d,
+                        &self.engine.shared.collection,
+                        &mut self.dirty,
+                        &script_hk,
+                        &self.engine.shared.script_hotkeys,
+                    );
                     ui.ctx().request_repaint();
                 }
                 let theme_list = if d.tab == 4 { general::theme_list() } else { Vec::new() };
@@ -4374,7 +4386,12 @@ fn hotkeys_tab(
     d: &mut SettingsDraft,
     coll: &parking_lot::Mutex<SceneCollection>,
     dirty: &mut bool,
+    script_hk: &[(String, String, String)],
+    script_keys: &parking_lot::Mutex<
+        std::collections::HashMap<String, Vec<obsr_core::hotkey::KeyCombo>>,
+    >,
 ) {
+    const SCRIPT: &str = "\u{2}script";
     use obsr_core::hotkey::{
         bindings_json, parse_bindings, KeyCombo, KeyState, FRONTEND_HOTKEYS, SCENE_HOTKEYS,
         SOURCE_HOTKEYS_AUDIO, SOURCE_HOTKEYS_GAME, SOURCE_HOTKEYS_MEDIA,
@@ -4392,6 +4409,8 @@ fn hotkeys_tab(
             };
             if combo.key == "OBS_KEY_ESCAPE" {
                 // Esc cancels, like OBS' hotkey edit
+            } else if target == SCRIPT {
+                script_keys.lock().insert(name.clone(), vec![combo]);
             } else if target.is_empty() {
                 d.profile.hotkeys.insert(
                     name.clone(),
@@ -4458,6 +4477,17 @@ fn hotkeys_tab(
     egui::ScrollArea::vertical()
         .max_height(420.0)
         .show(ui, |ui| {
+            if !script_hk.is_empty() {
+                // obs_hotkey_register_frontend from scripts
+                ui.strong("スクリプト");
+                for (id, _name, desc) in script_hk {
+                    let cur = script_keys.lock().get(id).cloned().unwrap_or_default();
+                    if row(ui, d, SCRIPT, id, desc, cur) {
+                        script_keys.lock().remove(id);
+                    }
+                }
+                ui.separator();
+            }
             ui.strong("全般");
             for (name, label) in FRONTEND_HOTKEYS {
                 let cur = d

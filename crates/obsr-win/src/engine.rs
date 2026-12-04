@@ -127,6 +127,12 @@ pub struct Shared {
     pub injected_keys: Mutex<Vec<obsr_core::hotkey::KeyCombo>>,
     /// obs_output settings set via SetOutputSettings, by output name
     pub output_settings: Mutex<HashMap<String, serde_json::Map<String, serde_json::Value>>>,
+    /// current base size of each video source (obs_source_get_width/height)
+    pub source_sizes: Mutex<HashMap<String, (u32, u32)>>,
+    /// Script-registered frontend hotkeys (obs_hotkey_register_frontend) → bindings.
+    pub script_hotkeys: Mutex<HashMap<String, Vec<obsr_core::hotkey::KeyCombo>>>,
+    /// Script hotkey ids pressed since the last poll.
+    pub script_hotkey_hits: Mutex<Vec<String>>,
     /// hybrid MP4 chapter markers: (recording start ns, [(offset ns, name)])
     pub chapters: Mutex<(u64, Vec<(u64, String)>)>,
 }
@@ -243,6 +249,9 @@ impl Engine {
             injected_keys: Mutex::new(Vec::new()),
             output_settings: Mutex::new(HashMap::new()),
             chapters: Mutex::new((0, Vec::new())),
+            source_sizes: Mutex::new(HashMap::new()),
+            script_hotkeys: Mutex::new(HashMap::new()),
+            script_hotkey_hits: Mutex::new(Vec::new()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -864,6 +873,16 @@ fn source_size(
 }
 
 /// Scenes shown in the multiview (private setting show_in_multiview).
+/// Size as obs_source_get_width/height report it (scenes: the canvas).
+pub fn source_size_of(shared: &Shared, name: &str) -> (u32, u32) {
+    let canvas = {
+        let p = shared.profile.lock();
+        (p.base_width, p.base_height)
+    };
+    let sizes = shared.source_sizes.lock().clone();
+    source_size(&shared.collection.lock(), name, &sizes, canvas)
+}
+
 pub fn multiview_scenes(c: &SceneCollection) -> Vec<String> {
     c.scene_order
         .iter()
@@ -1688,6 +1707,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         for (k, (_, w, h)) in &image_frames {
             sizes.insert(k.clone(), (*w, *h));
         }
+        shared.source_sizes.lock().clone_from(&sizes);
         let mut flat = Vec::new();
         let mut layers: Vec<(u8, Affine2, f32, Option<(f32, f32, bool)>)> = Vec::new();
         {
@@ -2648,6 +2668,11 @@ fn collect_bindings(shared: &Shared) -> Vec<(String, Vec<obsr_core::hotkey::KeyC
             }
         }
     }
+    for (id, b) in shared.script_hotkeys.lock().iter() {
+        if !b.is_empty() {
+            out.push((format!("\u{2}script{SEP}{id}"), b.clone()));
+        }
+    }
     let c = shared.collection.lock();
     let all = c
         .sources
@@ -2705,6 +2730,11 @@ fn hotkey_thread(shared: &Arc<Shared>) {
         for ev in evs {
             let now = now_ns();
             match ev.action.split_once(SEP) {
+                Some(("\u{2}script", id)) => {
+                    if ev.pressed {
+                        shared.script_hotkey_hits.lock().push(id.to_string());
+                    }
+                }
                 Some((src, hk)) => match hk {
                     "libobs.push-to-talk" | "libobs.push-to-mute" => {
                         if let Some(m) = shared.mixer.lock().as_mut() {
