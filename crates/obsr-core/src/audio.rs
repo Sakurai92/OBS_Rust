@@ -174,6 +174,8 @@ pub struct SourceAudio {
     pub mixers: u32,
     /// Balance 0..1, 0.5 = center (stereo only).
     pub balance: f32,
+    /// OBS_SOURCE_FLAG_FORCE_MONO (downmix_to_mono_planar).
+    pub force_mono: bool,
     /// Sync offset in ns (may be negative).
     pub sync_offset: i64,
     /// Timestamp of the first sample in `input`.
@@ -208,6 +210,7 @@ impl SourceAudio {
             muted: false,
             mixers: 0x3F,
             balance: 0.5,
+            force_mono: false,
             sync_offset: 0,
             input_ts: None,
             input: (0..channels).map(|_| VecDeque::new()).collect(),
@@ -321,6 +324,18 @@ impl SourceAudio {
                 .map(|c| &mut c[start_point..])
                 .collect();
             self.filters.process(&mut planes);
+        }
+        if self.force_mono && self.channels > 1 {
+            let n = self.channels;
+            for i in start_point..AUDIO_OUTPUT_FRAMES {
+                let avg = (0..n)
+                    .map(|c| self.output[c * AUDIO_OUTPUT_FRAMES + i])
+                    .sum::<f32>()
+                    / n as f32;
+                for c in 0..n {
+                    self.output[c * AUDIO_OUTPUT_FRAMES + i] = avg;
+                }
+            }
         }
         let silenced = self.muted || self.push.muted(start);
         let vol = if silenced { 0.0 } else { self.volume };

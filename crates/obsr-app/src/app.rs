@@ -1,6 +1,7 @@
 use crate::paths::Paths;
 
 mod docks;
+mod edit;
 mod filters_ui;
 mod frontend;
 mod general;
@@ -147,6 +148,7 @@ struct App {
     program_tex: Option<TextureHandle>,
     program_serial: u64,
     selected_item: Option<i64>,
+    edit: edit::EditState,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
@@ -209,6 +211,7 @@ impl App {
             program_tex: None,
             program_serial: 0,
             selected_item: None,
+            edit: Default::default(),
             drag: None,
             settings: None,
             props: None,
@@ -255,8 +258,23 @@ impl App {
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
         general::apply_theme(&cc.egui_ctx, &app.general);
+        app.load_preview_state();
         app.init_websocket();
         app
+    }
+
+    /// preview_locked / scaling_* from the scene collection (OBS stores them there)
+    fn load_preview_state(&mut self) {
+        let c = self.engine.shared.collection.lock();
+        let b = |k: &str| c.extra.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        self.edit.preview_locked = b("preview_locked");
+        self.edit.preview_scale = if !b("scaling_enabled") {
+            edit::PreviewScale::Window
+        } else if c.extra.get("scaling_level").and_then(|v| v.as_i64()) == Some(1) {
+            edit::PreviewScale::Output
+        } else {
+            edit::PreviewScale::Canvas
+        };
     }
 
     fn msg(&mut self, m: impl Into<String>) {
@@ -310,6 +328,8 @@ impl App {
         *self.engine.shared.collection.lock() = c;
         self.scripts_load();
         self.selected_item = None;
+        self.reset_undo();
+        self.load_preview_state();
         self.dirty = true;
         self.msg(format!("シーンコレクション「{name}」に切り替えました"));
     }
@@ -1121,6 +1141,7 @@ impl App {
                     ui.close();
                 }
             });
+            ui.menu_button("編集(E)", |ui| self.edit_menu(ui));
             ui.menu_button("表示(V)", |ui| {
                 if ui.button("統計").clicked() {
                     self.stats.open = true;
@@ -1376,14 +1397,56 @@ impl App {
             (p.base_width as f32, p.base_height as f32)
         };
         let avail = ui.available_size();
-        let scale = (avail.x / cw).min(avail.y / ch).max(0.01);
+        // プレビューのスケーリング: window fit, canvas 1:1, or output size
+        let ppp = ui.ctx().pixels_per_point();
+        let scale = match self.edit.preview_scale {
+            edit::PreviewScale::Window => (avail.x / cw).min(avail.y / ch).max(0.01),
+            edit::PreviewScale::Canvas => 1.0 / ppp,
+            edit::PreviewScale::Output => {
+                let ow = self.engine.shared.profile.lock().output_width as f32;
+                ow / cw / ppp
+            }
+        };
         let size = EVec2::new(cw * scale, ch * scale);
-        let (outer, _) = ui.allocate_exact_size(avail, Sense::hover());
-        let rect = Rect::from_center_size(outer.center(), size);
-        let resp = ui.interact(rect, ui.scope_id().with("preview"), Sense::click_and_drag());
+        let (outer, outer_resp) = ui.allocate_exact_size(avail, Sense::drag());
+        // scroll a scaled preview: space + drag or middle drag (OBSBasicPreview)
+        if self.edit.preview_scale != edit::PreviewScale::Window {
+            let space = ui.input(|i| i.key_down(egui::Key::Space));
+            let middle = ui.input(|i| i.pointer.middle_down());
+            if (space || middle) && ui.rect_contains_pointer(outer) {
+                let d = ui.input(|i| i.pointer.delta());
+                self.edit.preview_pan += d;
+            }
+            let lim = ((size - outer.size()) / 2.0).max(EVec2::ZERO);
+            self.edit.preview_pan = self.edit.preview_pan.clamp(-lim, lim);
+        } else {
+            self.edit.preview_pan = EVec2::ZERO;
+        }
+        let _ = outer_resp;
+        let rect = Rect::from_center_size(outer.center() + self.edit.preview_pan, size);
+        let locked = self.edit.preview_locked
+            || ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.middle_down());
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with("preview"),
+            if locked {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
         let painter = ui.painter_at(outer);
         painter.rect_filled(outer, 0.0, Color32::from_gray(24));
         match &self.preview {
+            _ if self.edit.preview_disabled => {
+                painter.text(
+                    outer.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "プレビューは無効です",
+                    egui::FontId::proportional(16.0),
+                    Color32::GRAY,
+                );
+            }
             Some(t) => {
                 painter.image(
                     t.id(),
@@ -1475,7 +1538,7 @@ impl App {
         }
         if let Some(d) = handle_hit {
             self.drag = Some(d);
-        } else if resp.drag_started() || resp.clicked() {
+        } else if (resp.drag_started() || resp.clicked()) && !locked {
             if let Some(p) = resp.interact_pointer_pos() {
                 let cp = to_canvas(p);
                 let hit = {
@@ -1627,7 +1690,8 @@ impl App {
                 }
                 d
             });
-            if (dx, dy) != (0.0, 0.0) && resp.hovered() {
+            let ctrl = ui.input(|i| i.modifiers.command);
+            if (dx, dy) != (0.0, 0.0) && resp.hovered() && !ctrl && !self.edit.preview_locked {
                 self.with_coll(|c| {
                     let cur = c.current_scene.clone();
                     if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
@@ -1666,9 +1730,15 @@ impl App {
                 }
             }
         }
-        if let Some(id) = self.selected_item {
-            resp.context_menu(|ui| self.item_menu(ui, id));
-        }
+        // OBSBasic::CreateSourcePopupMenu(preview = true)
+        let sel = self.selected_item;
+        resp.context_menu(|ui| {
+            self.preview_menu(ui);
+            if let Some(id) = sel {
+                ui.separator();
+                self.item_menu(ui, id);
+            }
+        });
     }
 
     // ------------------------------------------------------------ docks
@@ -2110,19 +2180,7 @@ impl App {
     }
 
     fn item_menu(&mut self, ui: &mut egui::Ui, id: i64) {
-        let canvas = {
-            let p = self.engine.shared.profile.lock();
-            Vec2::new(p.base_width as f32, p.base_height as f32)
-        };
-        let edit = |app: &mut Self, f: &dyn Fn(&mut obsr_core::SceneItem)| {
-            app.with_coll(|c| {
-                let cur = c.current_scene.clone();
-                if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                    f(it);
-                    it.last_width = u32::MAX;
-                }
-            });
-        };
+        self.selected_item = Some(id);
         if ui.button("プロパティ").clicked() {
             if let Some(n) = self.selected_source_name() {
                 self.open_props(&n);
@@ -2219,69 +2277,14 @@ impl App {
                 });
             }
         }
-        if ui.button("変換の編集…").clicked() {
-            self.transform_edit = Some(id);
-            ui.close();
-        }
         if ui.button("名前を変更").clicked() {
             if let Some(n) = self.selected_source_name() {
                 self.rename = Some((n.clone(), n));
             }
             ui.close();
         }
-        ui.menu_button("変換", |ui| {
-            if ui.button("変換をリセット").clicked() {
-                edit(self, &|it| {
-                    it.pos = Vec2::ZERO;
-                    it.scale = Vec2::ONE;
-                    it.rot = 0.0;
-                    it.crop = Crop::default();
-                    it.bounds_type = BoundsType::None;
-                    it.align = Align::TOP_LEFT;
-                });
-                ui.close();
-            }
-            if ui.button("画面に合わせる").clicked() {
-                edit(self, &move |it| {
-                    it.bounds_type = BoundsType::ScaleInner;
-                    it.bounds_align = Align(Align::CENTER);
-                    it.bounds = canvas;
-                    it.pos = Vec2::ZERO;
-                    it.align = Align::TOP_LEFT;
-                    it.rot = 0.0;
-                });
-                ui.close();
-            }
-            if ui.button("画面に引き伸ばす").clicked() {
-                edit(self, &move |it| {
-                    it.bounds_type = BoundsType::Stretch;
-                    it.bounds = canvas;
-                    it.pos = Vec2::ZERO;
-                    it.align = Align::TOP_LEFT;
-                    it.rot = 0.0;
-                });
-                ui.close();
-            }
-            if ui.button("画面の中央に配置").clicked() {
-                edit(self, &move |it| {
-                    it.align = Align(Align::CENTER);
-                    it.pos = Vec2::new(canvas.x / 2.0, canvas.y / 2.0);
-                });
-                ui.close();
-            }
-            if ui.button("時計回りに90度回転").clicked() {
-                edit(self, &|it| it.rot = (it.rot + 90.0) % 360.0);
-                ui.close();
-            }
-            if ui.button("水平反転").clicked() {
-                edit(self, &|it| it.scale.x = -it.scale.x);
-                ui.close();
-            }
-            if ui.button("垂直反転").clicked() {
-                edit(self, &|it| it.scale.y = -it.scale.y);
-                ui.close();
-            }
-        });
+        ui.menu_button("変換", |ui| self.transform_menu(ui));
+        ui.menu_button("順序", |ui| self.order_menu(ui));
         // groups (OBSBasic::GroupItems / UngroupItems / move into group)
         let (is_group, groups) = {
             let c = self.engine.shared.collection.lock();
@@ -2363,14 +2366,11 @@ impl App {
                 });
             }
         }
-        if ui.button("削除").clicked() {
-            self.with_coll(|c| {
-                let cur = c.current_scene.clone();
-                if let Some(s) = c.scene_mut(&cur) {
-                    s.remove(id);
-                }
-            });
-            self.selected_item = None;
+        if ui
+            .add(egui::Button::new("削除").shortcut_text("Del"))
+            .clicked()
+        {
+            self.ask_remove_item(id);
             ui.close();
         }
         ui.separator();
@@ -4090,6 +4090,9 @@ impl eframe::App for App {
         self.auto_split_tick();
         self.tools_tick();
         self.scripts_tick();
+        self.edit_tick(&ctx);
+        self.audio_advanced_window(&ctx);
+        self.confirm_remove_window(&ctx);
         if self
             .engine
             .shared

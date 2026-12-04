@@ -2620,6 +2620,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 a.muted = s.muted;
                 a.mixers = s.mixers;
                 a.balance = s.balance;
+                a.force_mono = s.extra.get("flags").and_then(|v| v.as_i64()).unwrap_or(0) & 2 != 0;
                 a.sync_offset = s.sync;
                 a.filters.sync(rate, &s.filters);
                 a.monitoring = s.monitoring_type;
