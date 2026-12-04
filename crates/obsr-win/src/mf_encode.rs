@@ -289,6 +289,88 @@ pub struct H264Settings {
     /// keyframe interval in seconds (0 = auto: 2 s like OBS services)
     pub keyint_sec: u32,
     pub hardware: bool,
+    pub codec: obsr_core::flv::VideoCodec,
+    /// P010 input, Main10 profile (HEVC only)
+    pub ten_bit: bool,
+    pub color: obsr_core::color::ColorSpace,
+    pub full_range: bool,
+}
+
+impl Default for H264Settings {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps_num: 30,
+            fps_den: 1,
+            kbps: 2500,
+            keyint_sec: 2,
+            hardware: true,
+            codec: obsr_core::flv::VideoCodec::H264,
+            ten_bit: false,
+            color: obsr_core::color::ColorSpace::Rec709,
+            full_range: false,
+        }
+    }
+}
+
+fn subtypes(s: &H264Settings) -> (GUID, GUID) {
+    let inp = if s.ten_bit {
+        MFVideoFormat_P010
+    } else {
+        MFVideoFormat_NV12
+    };
+    let out = match s.codec {
+        obsr_core::flv::VideoCodec::H264 => MFVideoFormat_H264,
+        obsr_core::flv::VideoCodec::Hevc => MFVideoFormat_HEVC,
+    };
+    (inp, out)
+}
+
+/// VUI colour description (MF_MT_VIDEO_PRIMARIES etc.).
+fn set_color(t: &IMFMediaType, s: &H264Settings) -> Result<()> {
+    use obsr_core::color::ColorSpace::*;
+    let (prim, tf, mat) = match s.color {
+        Rec601 => (
+            MFVideoPrimaries_SMPTE170M,
+            MFVideoTransFunc_709,
+            MFVideoTransferMatrix_BT601,
+        ),
+        Rec709 => (
+            MFVideoPrimaries_BT709,
+            MFVideoTransFunc_709,
+            MFVideoTransferMatrix_BT709,
+        ),
+        Srgb => (
+            MFVideoPrimaries_BT709,
+            MFVideoTransFunc_sRGB,
+            MFVideoTransferMatrix_BT709,
+        ),
+        Pq => (
+            MFVideoPrimaries_BT2020,
+            MFVideoTransFunc_2084,
+            MFVideoTransferMatrix_BT2020_10,
+        ),
+        Hlg => (
+            MFVideoPrimaries_BT2020,
+            MFVideoTransFunc_HLG,
+            MFVideoTransferMatrix_BT2020_10,
+        ),
+    };
+    unsafe {
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, prim.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, tf.0 as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, mat.0 as u32)?;
+        t.SetUINT32(
+            &MF_MT_VIDEO_NOMINAL_RANGE,
+            if s.full_range {
+                MFNominalRange_0_255.0
+            } else {
+                MFNominalRange_16_235.0
+            } as u32,
+        )?;
+    }
+    Ok(())
 }
 
 pub struct H264Encoder {
@@ -297,6 +379,7 @@ pub struct H264Encoder {
     frame_dur: i64,
     pub name: String,
     pub hardware: bool,
+    codec: obsr_core::flv::VideoCodec,
 }
 
 unsafe impl Send for H264Encoder {}
@@ -336,12 +419,13 @@ impl H264Encoder {
         } else {
             &[(MFT_ENUM_FLAG_SYNCMFT, false)]
         };
+        let (sub_in, sub_out) = subtypes(&s);
         for &(flags, hw) in tries {
             for a in enum_mft(
                 MFT_CATEGORY_VIDEO_ENCODER,
                 flags | MFT_ENUM_FLAG_SORTANDFILTER,
-                MFVideoFormat_NV12,
-                MFVideoFormat_H264,
+                sub_in,
+                sub_out,
                 MFMediaType_Video,
             ) {
                 match Self::open(&a, &s, hw) {
@@ -378,19 +462,27 @@ impl H264Encoder {
                     != 0;
             let mut mft = Mft::new(t, is_async)?;
             codec_api(&mft.t, s);
+            let (sub_in, sub_out) = subtypes(s);
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &sub_out)?;
+            set_color(&out, s)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)?;
             set_size(&out, &MF_MT_FRAME_SIZE, s.width, s.height)?;
             set_size(&out, &MF_MT_FRAME_RATE, s.fps_num, s.fps_den)?;
             set_size(&out, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            let profile = match (s.codec, s.ten_bit) {
+                (obsr_core::flv::VideoCodec::H264, _) => eAVEncH264VProfile_High.0 as u32,
+                (_, false) => eAVEncH265VProfile_Main_420_8.0 as u32,
+                (_, true) => eAVEncH265VProfile_Main_420_10.0 as u32,
+            };
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             mft.t.SetOutputType(0, &out, 0)?;
             let inp = MFCreateMediaType()?;
             inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            inp.SetGUID(&MF_MT_SUBTYPE, &sub_in)?;
+            set_color(&inp, s)?;
             set_size(&inp, &MF_MT_FRAME_SIZE, s.width, s.height)?;
             set_size(&inp, &MF_MT_FRAME_RATE, s.fps_num, s.fps_den)?;
             set_size(&inp, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
@@ -408,13 +500,17 @@ impl H264Encoder {
                     Some(v)
                 })
                 .unwrap_or_default();
-            log::info!("mf h264: using '{name}' (hardware: {hw}, async: {is_async})");
+            log::info!(
+                "mf {:?}: using '{name}' (hardware: {hw}, async: {is_async})",
+                s.codec
+            );
             Ok(Self {
                 mft,
                 seq_header,
                 frame_dur: 10_000_000i64 * s.fps_den as i64 / s.fps_num.max(1) as i64,
                 name,
                 hardware: hw,
+                codec: s.codec,
             })
         }
     }
@@ -432,7 +528,7 @@ impl H264Encoder {
             let key = unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 };
             let has_sps = obsr_core::flv::annexb_nals(&data)
                 .iter()
-                .any(|n| n[0] & 0x1f == 7);
+                .any(|n| self.codec.is_sps(n));
             if key && !has_sps && !self.seq_header.is_empty() {
                 let mut d = self.seq_header.clone();
                 d.extend(data);
@@ -448,7 +544,7 @@ impl H264Encoder {
         Ok(out)
     }
 
-    /// Encodes one NV12 frame (`pts` in 100 ns).
+    /// Encodes one NV12 / P010 frame (`pts` in 100 ns).
     pub fn encode(&mut self, nv12: &[u8], pts: i64, force_key: bool) -> Result<Vec<Packet>> {
         let s = sample_from(nv12, pts, self.frame_dur)?;
         if force_key {
@@ -567,10 +663,13 @@ mod tests {
             kbps: 1000,
             keyint_sec: 1,
             hardware: false,
+            ..Default::default()
         })
         .expect("software h264 mft");
         let mut aac = AacEncoder::new(48000, 2, 160).expect("aac mft");
         let mut mux = FlvMuxer::new(FlvMeta {
+            codec: obsr_core::flv::VideoCodec::H264,
+            bit_depth: 8,
             width: w,
             height: h,
             fps: 30.0,
@@ -627,5 +726,52 @@ mod tests {
         assert_eq!(configs, 2);
         assert!(video >= 50, "video tags {video}");
         assert!(audio >= 10, "audio tags {audio}");
+    }
+
+    #[test]
+    fn hevc_main10_when_available() {
+        let (w, h) = (320u32, 240u32);
+        let Ok(mut enc) = H264Encoder::new(&H264Settings {
+            width: w,
+            height: h,
+            kbps: 1000,
+            hardware: false,
+            codec: obsr_core::flv::VideoCodec::Hevc,
+            ten_bit: true,
+            color: obsr_core::color::ColorSpace::Pq,
+            ..Default::default()
+        }) else {
+            println!("no HEVC Main10 encoder MFT on this machine: skipped");
+            return;
+        };
+        let mut pkts = Vec::new();
+        for i in 0..30i64 {
+            let f = vec![(i * 7) as u8; (w * h * 3) as usize]; // P010: 2 bytes/sample
+            pkts.extend(enc.encode(&f, i * 333_333, i == 0).unwrap());
+        }
+        pkts.extend(enc.flush().unwrap());
+        let mut mux = FlvMuxer::new(FlvMeta {
+            codec: obsr_core::flv::VideoCodec::Hevc,
+            bit_depth: 10,
+            width: w,
+            height: h,
+            fps: 30.0,
+            video_kbps: 1000,
+            audio_kbps: 160,
+            sample_rate: 48000,
+            channels: 2,
+        });
+        let tags: Vec<_> = pkts
+            .iter()
+            .flat_map(|p| mux.video(&p.data, p.key, p.dts / 10_000, p.pts / 10_000))
+            .collect();
+        println!(
+            "hevc: {} packets, {} tags via {}",
+            pkts.len(),
+            tags.len(),
+            enc.name
+        );
+        assert!(tags[0].is_config());
+        assert!(tags.len() > 10);
     }
 }

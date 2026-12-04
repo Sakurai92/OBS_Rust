@@ -1,5 +1,6 @@
 //! FLV muxer for in-process encoders (OBS: plugins/obs-outputs/flv-mux.c).
-//! Video arrives as Annex-B H.264, audio as raw AAC frames.
+//! Video arrives as Annex-B H.264 / HEVC, audio as raw AAC frames. HEVC uses
+//! Enhanced RTMP/FLV ('hvc1' FourCC), as OBS does.
 
 use crate::rtmp::{msg, Amf, FlvTag};
 
@@ -49,6 +50,78 @@ pub fn avcc_record(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     v
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    /// NAL unit type of a NAL (without start code).
+    pub fn nal_type(self, n: &[u8]) -> u8 {
+        match self {
+            Self::H264 => n[0] & 0x1f,
+            Self::Hevc => (n[0] >> 1) & 0x3f,
+        }
+    }
+    /// Parameter-set / AUD NALs that live in the config record, not frames.
+    fn is_header_nal(self, t: u8) -> bool {
+        match self {
+            Self::H264 => matches!(t, 7 | 8 | 9),
+            Self::Hevc => matches!(t, 32..=35),
+        }
+    }
+    pub fn is_sps(self, n: &[u8]) -> bool {
+        self.nal_type(n) == if self == Self::H264 { 7 } else { 33 }
+    }
+}
+
+/// Removes emulation prevention bytes (00 00 03).
+fn unescape(n: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n.len());
+    let mut zeros = 0;
+    for &b in n {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        v.push(b);
+    }
+    v
+}
+
+/// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 8.3.3.1), profile/tier/
+/// level copied from the SPS (obs_parse_hevc_header).
+pub fn hvcc_record(vps: &[u8], sps: &[u8], pps: &[u8], bit_depth: u8) -> Vec<u8> {
+    let rbsp = unescape(sps);
+    // NAL header (2) + vps_id/max_sub_layers/nesting (1) + profile_tier_level
+    let ptl = rbsp
+        .get(3..15)
+        .map(|p| p.to_vec())
+        .unwrap_or_else(|| vec![0; 12]);
+    let sub_layers = rbsp.get(2).map(|b| (b >> 1) & 7).unwrap_or(0);
+    let mut v = vec![1];
+    v.extend_from_slice(&ptl[..11]); // profile byte, compat (4), constraint (6)
+    v.push(ptl[11]); // general_level_idc
+    v.extend_from_slice(&[0xf0, 0x00]); // min_spatial_segmentation_idc
+    v.push(0xfc); // parallelismType
+    v.push(0xfc | 1); // chroma_format_idc 4:2:0
+    v.push(0xf8 | (bit_depth - 8)); // luma bit depth - 8
+    v.push(0xf8 | (bit_depth - 8)); // chroma bit depth - 8
+    v.extend_from_slice(&[0, 0]); // avgFrameRate
+                                  // constantFrameRate 0, numTemporalLayers, temporalIdNested 1, lengthSizeMinusOne 3
+    v.push(((sub_layers + 1) << 3) | (1 << 2) | 3);
+    v.push(3);
+    for (t, n) in [(32u8, vps), (33, sps), (34, pps)] {
+        v.push(0x80 | t);
+        v.extend_from_slice(&1u16.to_be_bytes());
+        v.extend_from_slice(&(n.len() as u16).to_be_bytes());
+        v.extend_from_slice(n);
+    }
+    v
+}
+
 /// AudioSpecificConfig for AAC-LC.
 pub fn aac_asc(sample_rate: u32, channels: u32) -> [u8; 2] {
     const RATES: [u32; 13] = [
@@ -60,6 +133,9 @@ pub fn aac_asc(sample_rate: u32, channels: u32) -> [u8; 2] {
 }
 
 pub struct FlvMeta {
+    pub codec: VideoCodec,
+    /// 8 or 10
+    pub bit_depth: u8,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -98,7 +174,13 @@ impl FlvMuxer {
         let props: Vec<(String, Amf)> = vec![
             ("width".into(), Amf::Number(m.width as f64)),
             ("height".into(), Amf::Number(m.height as f64)),
-            ("videocodecid".into(), Amf::Number(7.0)),
+            (
+                "videocodecid".into(),
+                Amf::Number(match m.codec {
+                    VideoCodec::H264 => 7.0,
+                    VideoCodec::Hevc => u32::from_be_bytes(*b"hvc1") as f64,
+                }),
+            ),
             ("videodatarate".into(), Amf::Number(m.video_kbps as f64)),
             ("framerate".into(), Amf::Number(m.fps)),
             ("audiocodecid".into(), Amf::Number(10.0)),
@@ -124,32 +206,57 @@ impl FlvMuxer {
         (ms - b).max(0) as u32
     }
 
-    /// One encoded H.264 access unit (Annex-B). `dts_ms`/`pts_ms` in ms.
+    /// One encoded access unit (Annex-B). `dts_ms`/`pts_ms` in ms.
     /// Emits the sequence header before the first keyframe.
     pub fn video(&mut self, annexb: &[u8], key: bool, dts_ms: i64, pts_ms: i64) -> Vec<FlvTag> {
+        let codec = self.meta.codec;
         let mut out = Vec::new();
         let nals = annexb_nals(annexb);
+        let find = |t: u8| nals.iter().find(|n| codec.nal_type(n) == t).copied();
         if !self.sent_video_header {
-            let sps = nals.iter().find(|n| n[0] & 0x1f == 7);
-            let pps = nals.iter().find(|n| n[0] & 0x1f == 8);
-            let (Some(sps), Some(pps)) = (sps, pps) else {
-                return out; // wait for a keyframe carrying SPS/PPS
+            let record = match codec {
+                VideoCodec::H264 => match (find(7), find(8)) {
+                    (Some(sps), Some(pps)) => {
+                        let mut d = vec![0x17, 0, 0, 0, 0];
+                        d.extend(avcc_record(sps, pps));
+                        d
+                    }
+                    _ => return out, // wait for a keyframe carrying SPS/PPS
+                },
+                VideoCodec::Hevc => match (find(32), find(33), find(34)) {
+                    (Some(vps), Some(sps), Some(pps)) => {
+                        let mut d = vec![0x90]; // ex header, key, SequenceStart
+                        d.extend_from_slice(b"hvc1");
+                        d.extend(hvcc_record(vps, sps, pps, self.meta.bit_depth));
+                        d
+                    }
+                    _ => return out,
+                },
             };
             let ts = self.ts(dts_ms);
-            let mut d = vec![0x17, 0, 0, 0, 0];
-            d.extend(avcc_record(sps, pps));
             out.push(FlvTag {
                 typ: msg::VIDEO,
                 ts,
-                data: d,
+                data: record,
             });
             self.sent_video_header = true;
         }
         let ts = self.ts(dts_ms);
         let cts = (pts_ms - dts_ms) as i32;
-        let mut d = vec![if key { 0x17 } else { 0x27 }, 1];
+        let ft: u8 = if key { 1 } else { 2 };
+        let mut d = match codec {
+            VideoCodec::H264 => vec![ft << 4 | 7, 1],
+            VideoCodec::Hevc => {
+                let mut d = vec![0x80 | ft << 4 | 1]; // CodedFrames
+                d.extend_from_slice(b"hvc1");
+                d
+            }
+        };
         d.extend_from_slice(&cts.to_be_bytes()[1..]);
-        for n in nals.iter().filter(|n| !matches!(n[0] & 0x1f, 7 | 8 | 9)) {
+        for n in nals
+            .iter()
+            .filter(|n| !codec.is_header_nal(codec.nal_type(n)))
+        {
             d.extend_from_slice(&(n.len() as u32).to_be_bytes());
             d.extend_from_slice(n);
         }
@@ -211,6 +318,8 @@ mod tests {
     #[test]
     fn mux_roundtrip() {
         let mut m = FlvMuxer::new(FlvMeta {
+            codec: VideoCodec::H264,
+            bit_depth: 8,
             width: 1280,
             height: 720,
             fps: 30.0,
@@ -246,5 +355,40 @@ mod tests {
         assert_eq!(ah.ts, 10);
         assert_eq!(&ah.data[2..], &[0x11, 0x90]);
         assert_eq!(r.next_tag().unwrap().data, vec![0xaf, 1, 0x21, 0x10]);
+    }
+
+    #[test]
+    fn hevc_enhanced_flv() {
+        let mut m = FlvMuxer::new(FlvMeta {
+            codec: VideoCodec::Hevc,
+            bit_depth: 10,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            video_kbps: 6000,
+            audio_kbps: 160,
+            sample_rate: 48000,
+            channels: 2,
+        });
+        // VPS(32) SPS(33) PPS(34) IDR(19); SPS: header, sub-layer byte, PTL
+        let sps = [
+            0x42, 0x01, 0x01, 0x02, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x99, 0xa0,
+        ];
+        let mut au = vec![0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 0, 1];
+        au.extend(sps);
+        au.extend([0, 0, 1, 0x44, 0x01, 0xc1, 0, 0, 1, 0x26, 0x01, 0xaf]);
+        let t = m.video(&au, true, 0, 0);
+        assert_eq!(t.len(), 2);
+        assert!(t[0].is_config());
+        assert_eq!(&t[0].data[..5], b"\x90hvc1");
+        let rec = &t[0].data[5..];
+        assert_eq!(rec[1], 0x02); // general profile (Main10)
+        assert_eq!(rec[12], 0x99); // level 5.1
+        assert_eq!(rec[17], 0xfa); // 10-bit luma
+        assert_eq!(rec[22], 3); // 3 arrays
+        assert_eq!(t[1].frame_type(), 1);
+        assert!(!t[1].is_config());
+        assert_eq!(&t[1].data[1..5], b"hvc1");
+        assert_eq!(&t[1].data[8..], &[0, 0, 0, 3, 0x26, 0x01, 0xaf]);
     }
 }

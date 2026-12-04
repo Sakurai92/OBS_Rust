@@ -5,7 +5,7 @@
 use crate::ffmpeg_out::{OutputConfig, Target, VideoEncoder};
 use crate::mf_encode::{AacEncoder, H264Encoder, H264Settings};
 use obsr_core::audio::AUDIO_OUTPUT_FRAMES;
-use obsr_core::flv::{tag_bytes, FlvMeta, FlvMuxer};
+use obsr_core::flv::{tag_bytes, FlvMeta, FlvMuxer, VideoCodec};
 use obsr_core::video_io::VideoFormat;
 use std::io::Write;
 
@@ -24,10 +24,10 @@ pub struct Native {
 
 /// Whether this config can use the in-process encoders.
 pub fn eligible(cfg: &OutputConfig) -> bool {
-    let hw = matches!(
-        cfg.encoder,
-        VideoEncoder::NvencH264 | VideoEncoder::QsvH264 | VideoEncoder::AmfH264
-    );
+    let Some((codec, _)) = codec_of(cfg) else {
+        return false;
+    };
+    let hw = true;
     let target = match &cfg.target {
         Target::Stream { url } => url.starts_with("rtmp://") || url.starts_with("rtmps://"),
         Target::File { format, .. } => {
@@ -38,15 +38,39 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
         }
         _ => false,
     };
+    let fmt_ok = match codec {
+        VideoCodec::H264 => cfg.color.format == VideoFormat::Nv12,
+        VideoCodec::Hevc => matches!(cfg.color.format, VideoFormat::Nv12 | VideoFormat::P010),
+    };
     hw && target
-        && cfg.color.format == VideoFormat::Nv12
+        && fmt_ok
         && (1..=2).contains(&cfg.channels)
         && std::env::var_os("OBSR_FFMPEG_ENCODE").is_none()
 }
 
+/// Codec and bit depth for the configured encoder (hardware MFTs only).
+fn codec_of(cfg: &OutputConfig) -> Option<(VideoCodec, u8)> {
+    let codec = match cfg.encoder {
+        VideoEncoder::NvencH264 | VideoEncoder::QsvH264 | VideoEncoder::AmfH264 => VideoCodec::H264,
+        VideoEncoder::NvencHevc => VideoCodec::Hevc,
+        _ => return None,
+    };
+    let depth = if cfg.color.format == VideoFormat::P010 {
+        10
+    } else {
+        8
+    };
+    Some((codec, depth))
+}
+
 impl Native {
     pub fn new(cfg: &OutputConfig, sink: Box<dyn Write + Send>) -> Result<Self, String> {
+        let (codec, depth) = codec_of(cfg).ok_or("codec")?;
         let venc = H264Encoder::new(&H264Settings {
+            codec,
+            ten_bit: depth == 10,
+            color: cfg.color.space,
+            full_range: cfg.color.full_range,
             width: cfg.width,
             height: cfg.height,
             fps_num: cfg.fps_num,
@@ -55,14 +79,16 @@ impl Native {
             keyint_sec: 2,
             hardware: true,
         })
-        .map_err(|e| format!("h264 mft: {e}"))?;
+        .map_err(|e| format!("{codec:?} mft: {e}"))?;
         if !venc.hardware {
-            return Err("no hardware H.264 MFT".into());
+            return Err(format!("no hardware {codec:?} MFT"));
         }
         let aenc = AacEncoder::new(cfg.sample_rate, cfg.channels as u32, cfg.audio_bitrate_kbps)
             .map_err(|e| format!("aac mft: {e}"))?;
         let fps = cfg.fps_num as f64 / cfg.fps_den.max(1) as f64;
         let mux = FlvMuxer::new(FlvMeta {
+            codec,
+            bit_depth: depth,
             width: cfg.width,
             height: cfg.height,
             fps,
@@ -120,7 +146,7 @@ impl Native {
         Ok(())
     }
 
-    /// NV12 planes (Y, UV), tightly packed.
+    /// NV12 / P010 planes (Y, UV), tightly packed.
     pub fn video(&mut self, planes: &[Vec<u8>]) -> Result<(), String> {
         self.buf.clear();
         for p in planes {
