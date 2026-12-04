@@ -1404,6 +1404,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                 .ok()
                                 .map(|t| (t, f.width, f.height));
                         } else if let Some((t, _, _)) = tex {
+                            comp.before_frame_update(name, t);
                             unsafe {
                                 dev.context.UpdateSubresource(
                                     &*t,

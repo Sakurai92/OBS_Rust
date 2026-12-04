@@ -95,6 +95,10 @@ pub struct VideoEffect {
     pub delay_ms: u32,
     /// Ignore the texture's alpha (game capture without "allow transparency").
     pub opaque: bool,
+    /// hdr_tonemap_filter: (transform 0 = SDR Reinhard / 1 = HDR maxRGB,
+    /// SDR white nits, HDR input max nits, HDR output max nits). Acts on
+    /// HDR sources only, like OBS.
+    pub tonemap: Option<(u8, f32, f32, f32)>,
 }
 
 impl Default for VideoEffect {
@@ -118,6 +122,7 @@ impl Default for VideoEffect {
             scale_to: None,
             delay_ms: 0,
             opaque: false,
+            tonemap: None,
         }
     }
 }
@@ -173,8 +178,6 @@ pub fn is_supported_video_filter(id: &str) -> bool {
             | "clut_filter"
             | "scale_filter"
             | "gpu_delay"
-            // HDR tone mapping only acts on HDR sources; every source in this
-            // pipeline is 8-bit SDR, so it is an exact pass-through here
             | "hdr_tonemap_filter"
             | "crop_filter"
     )
@@ -358,6 +361,14 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                         }
                     }
                 }
+            }
+            "hdr_tonemap_filter" => {
+                e.tonemap = Some((
+                    int(s, "transform", 0).clamp(0, 1) as u8,
+                    num(s, "sdr_white_level", 300.0),
+                    num(s, "hdr_input_maximum", 4000.0),
+                    num(s, "hdr_output_maximum", 1000.0),
+                ));
             }
             "gpu_delay" => {
                 e.delay_ms = int(s, "delay_ms", 0).clamp(0, 500) as u32;

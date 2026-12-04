@@ -35,6 +35,8 @@ cbuffer Item : register(b0) {
     float4 maskp;    // mask: enabled, kind (0 alpha / 1 color), clut enabled, clut amount
     float4 maskc;    // mask color (color mask) rgba
     float4 misc;     // x: force opaque, y: deinterlace mode, z: field (0 top / 1 bottom), w: HDR canvas multiplier
+    float4 hdr0;     // x: HDR (scRGB) source, y: tonemap 0 default / 1 Reinhard / 2 maxRGB, z: SDR white / 80, w: input max / 80
+    float4 hdr1;     // x: output max / 80, y: HDR canvas
 };
 // output conversion (libobs format_conversion.effect)
 cbuffer Conv : register(b1) {
@@ -49,6 +51,20 @@ float3 srgb_to_linear(float3 c) {
 float3 linear_to_srgb(float3 c) {
     c = saturate(c);
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+float3 reinhard(float3 x) {
+    return x / (x + 1.0);
+}
+// maxRGB tone mapping (hdr-tonemap-filter "HDR: maxRGB"): extended Reinhard
+// on the brightest channel from the input to the output peak.
+float3 maxrgb_eetf(float3 l, float in_max, float out_max) {
+    float m = max(max(l.r, l.g), l.b);
+    if (m <= 0.0 || in_max <= out_max)
+        return l;
+    float x = m / out_max;
+    float w = in_max / out_max;
+    float y = x * (1.0 + x / (w * w)) / (1.0 + x);
+    return l * (y * out_max / m);
 }
 float3 rec709_to_rec2020(float3 c) {
     return float3(dot(c, float3(0.6274, 0.3293, 0.0433)),
@@ -86,6 +102,7 @@ Texture2D lumatex : register(t1);
 SamplerState samp : register(s0);
 Texture2D masktex : register(t2);
 Texture2D cluttex : register(t3);
+Texture2D prevtex : register(t4);
 
 // OBS 512x512 png LUT: 64 levels, 8x8 tiles of 64x64 (blue selects the tile)
 float3 clut_lookup(float3 rgb) {
@@ -97,12 +114,42 @@ float3 clut_lookup(float3 rgb) {
     return lerp(cluttex.SampleLevel(samp, t0, 0).rgb, cluttex.SampleLevel(samp, t1, 0).rgb, b - b0);
 }
 
+// Yadif (libobs/data/deinterlace_yadif.effect): edge-directed spatial
+// prediction clamped by the temporal difference against the previous frame.
+float4 ld(Texture2D t, float2 uv, float dx, float drow, float th, float tw) {
+    return t.Sample(samp, uv + float2(dx * tw, drow * th));
+}
+float4 yadif(float2 here, float th, float tw) {
+    float4 c = ld(tex, here, 0, -1, th, tw);
+    float4 e = ld(tex, here, 0, 1, th, tw);
+    float4 p0 = ld(prevtex, here, 0, 0, th, tw);
+    float4 n0 = ld(tex, here, 0, 0, th, tw);
+    float4 d = (p0 + n0) * 0.5;
+    float4 td0 = abs(p0 - n0);
+    float4 td1 = (abs(ld(prevtex, here, 0, -1, th, tw) - c) + abs(ld(prevtex, here, 0, 1, th, tw) - e)) * 0.5;
+    float4 diff = max(td0 * 0.5, td1);
+    float4 spred = (c + e) * 0.5;
+    float score = dot(abs(ld(tex, here, -1, -1, th, tw) - ld(tex, here, -1, 1, th, tw)) + abs(c - e)
+                    + abs(ld(tex, here, 1, -1, th, tw) - ld(tex, here, 1, 1, th, tw)), 1);
+    [unroll] for (int k = -1; k <= 1; k += 2) {
+        float s2 = dot(abs(ld(tex, here, k - 1, -1, th, tw) - ld(tex, here, -k - 1, 1, th, tw))
+                     + abs(ld(tex, here, k, -1, th, tw) - ld(tex, here, -k, 1, th, tw))
+                     + abs(ld(tex, here, k + 1, -1, th, tw) - ld(tex, here, -k + 1, 1, th, tw)), 1);
+        if (s2 < score) {
+            score = s2;
+            spred = (ld(tex, here, k, -1, th, tw) + ld(tex, here, -k, 1, th, tw)) * 0.5;
+        }
+    }
+    return clamp(spred, d - diff, d + diff);
+}
+
 // Port of libobs/data/deinterlace_*.effect (discard / retro / blend /
-// linear; yadif uses the linear spatial interpolation).
+// linear / yadif).
 float4 deint(float2 uv) {
     uint w, h;
     tex.GetDimensions(w, h);
     float th = 1.0 / h;
+    float tw = 1.0 / w;
     float row = floor(uv.y * h);
     float field = misc.z;
     int mode = (int)(misc.y + 0.5);
@@ -119,6 +166,8 @@ float4 deint(float2 uv) {
     }
     if (in_field)
         return tex.Sample(samp, here);
+    if (mode == 7 || mode == 8)
+        return yadif(here, th, tw);
     return (tex.Sample(samp, here - float2(0, th)) + tex.Sample(samp, here + float2(0, th))) * 0.5;
 }
 
@@ -200,8 +249,23 @@ float4 ps_item(VOut i) : SV_Target {
         c.a *= l <= t - soft ? 1.0 : (l >= t ? 0.0 : (t - l) / soft);
     }
     c.a *= canvas.w;
-    if (misc.w > 0.0)
+    if (hdr0.x > 0.5) {
+        // HDR source: linear scRGB, 1.0 = 80 nits (libobs GS_CS_709_SCRGB)
+        float3 l = max(c.rgb, 0.0);
+        int tm = (int)(hdr0.y + 0.5);
+        if (tm == 2)
+            l = maxrgb_eetf(l, hdr0.w, hdr1.x);
+        if (hdr1.y > 0.5) {
+            if (tm == 1)
+                l = reinhard(l / hdr0.z) * hdr0.z;
+            c.rgb = l;
+        } else {
+            // SDR canvas: tone map by the SDR white level (TonemapReinhard)
+            c.rgb = linear_to_srgb(reinhard(l / hdr0.z));
+        }
+    } else if (misc.w > 0.0) {
         c.rgb = srgb_to_linear(c.rgb) * misc.w;
+    }
     return c;
 }
 
@@ -251,6 +315,8 @@ struct ItemCb {
     maskp: [f32; 4],
     maskc: [f32; 4],
     misc: [f32; 4],
+    hdr0: [f32; 4],
+    hdr1: [f32; 4],
 }
 
 /// One filter pass (obs_source_process_filter): rendered into its own
@@ -388,6 +454,10 @@ pub struct Compositor {
     pub output: (u32, u32),
     canvas_rt: Target,
     out_planes: Vec<(Plane, Target)>,
+    /// yadif: previous frame per source (copied before each update)
+    prev_frames: HashMap<String, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// sources drawn with yadif in the last frame
+    yadif_keys: std::collections::HashSet<String>,
     readback: Option<Readback>,
     preview_rt: Option<Target>,
     preview_stage: Option<ID3D11Texture2D>,
@@ -529,6 +599,8 @@ impl Compositor {
             output,
             canvas_rt: Target::new(dev, canvas.0, canvas.1, canvas_fmt)?,
             out_planes,
+            prev_frames: HashMap::new(),
+            yadif_keys: Default::default(),
             readback: None,
             preview_rt: None,
             preview_stage: None,
@@ -622,7 +694,7 @@ impl Compositor {
             }
             self.draw_item(it, self.canvas, None)?;
         }
-        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None])) };
+        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None])) };
         self.pass_rts.retain(|_, v| v.1); // MEMORY: free textures of removed sources
         Ok(())
     }
@@ -704,7 +776,7 @@ impl Compositor {
             unsafe {
                 self.dev
                     .context
-                    .PSSetShaderResources(0, Some(&[None, None, None, None]))
+                    .PSSetShaderResources(0, Some(&[None, None, None, None, None]))
             };
             cur = out;
             cur_size = (w, h);
@@ -760,9 +832,32 @@ impl Compositor {
             ..Default::default()
         };
         let mut cbd = cbd;
-        if blend_override.is_none() && self.color.hdr() {
+        let hdr_src = matches!(&it.source, DrawSource::Texture { texture, .. }
+            if crate::d3d::texture_size(texture).2 == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if hdr_src && blend_override.is_none() {
+            let tm = it.effect.and_then(|e| e.tonemap);
+            cbd.hdr0 = [
+                1.0,
+                tm.map(|t| t.0 as f32 + 1.0).unwrap_or(0.0),
+                tm.map(|t| t.1).unwrap_or(self.color.sdr_white) / 80.0,
+                tm.map(|t| t.2).unwrap_or(10000.0) / 80.0,
+            ];
+            cbd.hdr1 = [
+                tm.map(|t| t.3).unwrap_or(self.color.hdr_peak) / 80.0,
+                self.color.hdr() as i32 as f32,
+                0.0,
+                0.0,
+            ];
+        } else if blend_override.is_none() && self.color.hdr() {
             // SDR sources on the HDR canvas: sRGB -> linear, SDR white level
             cbd.misc[3] = self.color.sdr_white / 80.0;
+        }
+        let mut prev_srv = None;
+        if let Some((m, _)) = it.deinterlace {
+            if m == 7 || m == 8 {
+                self.yadif_keys.insert(it.key.to_string());
+                prev_srv = self.prev_frames.get(it.key).map(|(_, v)| v.clone());
+            }
         }
         if let Some((m, bottom)) = it.deinterlace {
             // 2x modes alternate the field every frame
@@ -822,7 +917,8 @@ impl Compositor {
         };
         unsafe {
             ctx.UpdateSubresource(&self.cb, 0, None, &cbd as *const _ as _, 0, 0);
-            ctx.PSSetShaderResources(0, Some(&[srv, luma_srv, mask_srv, clut_srv]));
+            let prev = prev_srv.clone().or_else(|| srv.clone());
+            ctx.PSSetShaderResources(0, Some(&[srv, luma_srv, mask_srv, clut_srv, prev]));
             ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
             ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
             ctx.Draw(4, 0);
@@ -870,6 +966,35 @@ impl Compositor {
                 PlaneKind::Rgb => self.ps_copy.clone(),
             };
             self.full_pass(&ps, &src, &rtv, w, h);
+        }
+    }
+
+    /// Called before an async source's texture receives a new frame: keeps
+    /// the outgoing frame for yadif's temporal check.
+    pub fn before_frame_update(&mut self, key: &str, tex: &ID3D11Texture2D) {
+        if !self.yadif_keys.contains(key) {
+            self.prev_frames.remove(key);
+            return;
+        }
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut d) };
+        let ok = self.prev_frames.get(key).map(|(p, _)| {
+            let mut pd = D3D11_TEXTURE2D_DESC::default();
+            unsafe { p.GetDesc(&mut pd) };
+            (pd.Width, pd.Height, pd.Format) == (d.Width, d.Height, d.Format)
+        });
+        if ok != Some(true) {
+            let Ok(t) = self
+                .dev
+                .texture(d.Width, d.Height, d.Format, D3D11_BIND_SHADER_RESOURCE)
+            else {
+                return;
+            };
+            let Ok(v) = self.dev.srv(&t) else { return };
+            self.prev_frames.insert(key.to_string(), (t, v));
+        }
+        if let Some((p, _)) = self.prev_frames.get(key) {
+            unsafe { self.dev.context.CopyResource(p, tex) };
         }
     }
 
@@ -1106,6 +1231,55 @@ mod tests {
             "preview {:?}",
             &rgba[..4]
         );
+    }
+
+    /// HDR source (FP16 scRGB, 4.0 = 320 nits) on an SDR canvas is tone
+    /// mapped by the SDR white level (300): reinhard(1.0667) -> sRGB ~190.
+    #[test]
+    fn hdr_source_tonemapped_on_sdr_canvas() {
+        let Ok(dev) = Device::new() else {
+            assert!(std::env::var_os("OBSR_REQUIRE_D3D").is_none());
+            return;
+        };
+        let mut comp = Compositor::new(&dev, (16, 16), (16, 16)).unwrap();
+        let tex = dev
+            .texture(
+                16,
+                16,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D11_BIND_SHADER_RESOURCE,
+            )
+            .unwrap();
+        let px: Vec<u16> = (0..16 * 16)
+            .flat_map(|_| [0x4400u16, 0x4400, 0x4400, 0x3c00])
+            .collect();
+        unsafe {
+            dev.context
+                .UpdateSubresource(&tex, 0, None, px.as_ptr() as _, 16 * 8, 0)
+        };
+        let item = DrawItem {
+            source: DrawSource::Texture {
+                texture: &tex,
+                width: 16,
+                height: 16,
+            },
+            deinterlace: None,
+            passes: Vec::new(),
+            key: "hdr",
+            transform: Affine2::IDENTITY,
+            crop: Crop::default(),
+            filter: ScaleFilter::Disable,
+            blend: BlendType::Normal,
+            opacity: 1.0,
+            effect: None,
+            time: 0.0,
+            luma: None,
+            mask: None,
+            clut: None,
+        };
+        comp.render_scene(std::slice::from_ref(&item)).unwrap();
+        let (_, _, rgba) = comp.preview(16).unwrap();
+        assert!((rgba[0] as i32 - 190).abs() <= 6, "got {}", rgba[0]);
     }
 
     /// HDR: SDR white on a Rec. 2100 PQ canvas, P010 output. 300 nit SDR
