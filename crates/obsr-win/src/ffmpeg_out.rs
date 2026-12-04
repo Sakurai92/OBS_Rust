@@ -546,8 +546,10 @@ impl FfmpegOutput {
                 }
             });
         }
-        if let (Some((url, delay)), Some(out)) = (delayed, child.stdout.take()) {
-            spawn_delay_relay(&cfg.ffmpeg, url, delay, out)?;
+        if let Some((url, delay)) = delayed {
+            if let Some(out) = child.stdout.take() {
+                spawn_delay_relay(&cfg.ffmpeg, url, delay, out)?;
+            }
         }
         let route = match (flv_out, child.stdout.take()) {
             (true, Some(out)) => route_flv(&cfg.target, out)?,
