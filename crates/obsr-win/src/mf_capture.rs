@@ -174,6 +174,51 @@ fn open_reader(id: &str, mode: Mode) -> windows::core::Result<IMFSourceReader> {
     }
 }
 
+/// RGB32 sample -> tightly packed BGRA (alpha forced to 255).
+pub(crate) fn sample_bgra(
+    sample: &IMFSample,
+    cur: &IMFMediaType,
+    w: u32,
+    h: u32,
+) -> windows::core::Result<Vec<u8>> {
+    let buf = unsafe { sample.ConvertToContiguousBuffer()? };
+    let row = (w * 4) as usize;
+    let mut bgra = vec![0u8; row * h as usize];
+    unsafe {
+        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+            let mut p = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            b2.Lock2D(&mut p, &mut pitch)?;
+            for y in 0..h as usize {
+                let src = p.offset(y as isize * pitch as isize);
+                std::ptr::copy_nonoverlapping(src, bgra.as_mut_ptr().add(y * row), row);
+            }
+            b2.Unlock2D()?;
+        } else {
+            // plain buffer: RGB32 is bottom-up by default (MF_MT_DEFAULT_STRIDE < 0)
+            let stride = cur
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|s| s as i32)
+                .unwrap_or(-(row as i32));
+            let mut p = std::ptr::null_mut();
+            let mut len = 0u32;
+            buf.Lock(&mut p, None, Some(&mut len))?;
+            for y in 0..h as usize {
+                let sy = if stride < 0 { h as usize - 1 - y } else { y };
+                let off = sy * row;
+                if off + row <= len as usize {
+                    std::ptr::copy_nonoverlapping(p.add(off), bgra.as_mut_ptr().add(y * row), row);
+                }
+            }
+            buf.Unlock()?;
+        }
+    }
+    for px in bgra.chunks_exact_mut(4) {
+        px[3] = 255; // RGB32 'X' byte is undefined
+    }
+    Ok(bgra)
+}
+
 fn read_loop(
     reader: IMFSourceReader,
     frame: &Mutex<Option<VideoFrame>>,
@@ -194,45 +239,7 @@ fn read_loop(
             break;
         }
         let Some(sample) = sample else { continue };
-        let buf = unsafe { sample.ConvertToContiguousBuffer()? };
-        let row = (w * 4) as usize;
-        let mut bgra = vec![0u8; row * h as usize];
-        unsafe {
-            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-                let mut p = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                b2.Lock2D(&mut p, &mut pitch)?;
-                for y in 0..h as usize {
-                    let src = p.offset(y as isize * pitch as isize);
-                    std::ptr::copy_nonoverlapping(src, bgra.as_mut_ptr().add(y * row), row);
-                }
-                b2.Unlock2D()?;
-            } else {
-                // plain buffer: RGB32 is bottom-up by default (MF_MT_DEFAULT_STRIDE < 0)
-                let stride = cur
-                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                    .map(|s| s as i32)
-                    .unwrap_or(-(row as i32));
-                let mut p = std::ptr::null_mut();
-                let mut len = 0u32;
-                buf.Lock(&mut p, None, Some(&mut len))?;
-                for y in 0..h as usize {
-                    let sy = if stride < 0 { h as usize - 1 - y } else { y };
-                    let off = sy * row;
-                    if off + row <= len as usize {
-                        std::ptr::copy_nonoverlapping(
-                            p.add(off),
-                            bgra.as_mut_ptr().add(y * row),
-                            row,
-                        );
-                    }
-                }
-                buf.Unlock()?;
-            }
-        }
-        for px in bgra.chunks_exact_mut(4) {
-            px[3] = 255; // RGB32 'X' byte is undefined
-        }
+        let bgra = sample_bgra(&sample, &cur, w, h)?;
         *frame.lock() = Some(VideoFrame {
             width: w,
             height: h,
@@ -303,6 +310,7 @@ impl Drop for MfVideoIn {
 pub enum VideoIn {
     Ff(crate::ffmpeg_in::FfmpegVideoIn),
     Mf(MfVideoIn),
+    Media(crate::mf_media::MfMediaVideo),
 }
 
 impl VideoIn {
@@ -310,12 +318,14 @@ impl VideoIn {
         match self {
             Self::Ff(v) => v.serial(),
             Self::Mf(v) => v.serial(),
+            Self::Media(v) => v.serial(),
         }
     }
     pub fn with_frame<R>(&self, f: impl FnOnce(&VideoFrame) -> R) -> Option<R> {
         match self {
             Self::Ff(v) => v.with_frame(f),
             Self::Mf(v) => v.with_frame(f),
+            Self::Media(v) => v.with_frame(f),
         }
     }
 }

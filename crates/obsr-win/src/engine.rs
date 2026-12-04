@@ -1244,7 +1244,6 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                     ],
                                 ));
                             }
-                            let mut a = crate::ffmpeg_in::input_args(&s.id, &s.settings)?;
                             let mode = s
                                 .extra
                                 .get("deinterlace_mode")
@@ -1255,8 +1254,25 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                 .get("deinterlace_field_order")
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0);
+                            let vf = crate::ffmpeg_in::deinterlace_filter(mode, order);
+                            // local files decode in-process (Media Foundation)
+                            if vf.is_none() {
+                                if let Some((path, looping)) =
+                                    crate::mf_media::media_args(&s.settings)
+                                {
+                                    return Some((
+                                        s.name,
+                                        vec![
+                                            crate::mf_media::MEDIA_MARK.to_string(),
+                                            path,
+                                            looping.to_string(),
+                                        ],
+                                    ));
+                                }
+                            }
+                            let mut a = crate::ffmpeg_in::input_args(&s.id, &s.settings)?;
                             // the filter rides along as a trailing pseudo-arg (part of the restart key)
-                            if let Some(vf) = crate::ffmpeg_in::deinterlace_filter(mode, order) {
+                            if let Some(vf) = vf {
                                 a.push(format!("\u{2}{vf}"));
                             }
                             Some((s.name, a))
@@ -1288,6 +1304,35 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                 0,
                             ),
                         );
+                        continue;
+                    }
+                    if !media.contains_key(name)
+                        && args.first().map(|a| a.as_str()) == Some(crate::mf_media::MEDIA_MARK)
+                    {
+                        let dec =
+                            match crate::mf_media::MfMediaVideo::start(&args[1], args[2] == "true")
+                            {
+                                Ok(v) => Some(crate::mf_capture::VideoIn::Media(v)),
+                                Err(e) => {
+                                    log::info!("media {name}: MF cannot open ({e}), using ffmpeg");
+                                    let src = {
+                                        let c = shared.collection.lock();
+                                        c.source(name).map(|s| (s.id.clone(), s.settings.clone()))
+                                    };
+                                    src.and_then(|(id, st)| crate::ffmpeg_in::input_args(&id, &st))
+                                        .and_then(|input| {
+                                            crate::ffmpeg_in::FfmpegVideoIn::start(
+                                                &find_ffmpeg(),
+                                                &input,
+                                            )
+                                            .ok()
+                                        })
+                                        .map(crate::mf_capture::VideoIn::Ff)
+                                }
+                            };
+                        if let Some(d) = dec {
+                            media.insert(name.clone(), (args.join("\u{1}"), d, None, 0));
+                        }
                         continue;
                     }
                     if !media.contains_key(name) {
@@ -1962,7 +2007,7 @@ fn audio_thread(shared: &Arc<Shared>) {
     let rate = p.sample_rate;
     // started on first monitored source, dropped when none (MEMORY)
     let mut monitor: Option<(String, crate::wasapi::WasapiMonitor)> = None;
-    let mut ff_audio: HashMap<String, (String, crate::ffmpeg_in::FfmpegAudioIn)> = HashMap::new();
+    let mut ff_audio: HashMap<String, (String, Box<dyn Send>)> = HashMap::new();
 
     while !shared.stop.load(Ordering::Relaxed) {
         let buffering = shared
@@ -2005,6 +2050,35 @@ fn audio_thread(shared: &Arc<Shared>) {
                 }
                 let sh = shared.clone();
                 let n2 = name.clone();
+                let push = move |ts: u64, planes: &[&[f32]]| {
+                    if let Some(m) = sh.mixer.lock().as_mut() {
+                        if let Some(src) = m.source_mut(&n2) {
+                            src.push(rate, ts, planes);
+                        }
+                    }
+                };
+                // local media files: in-process Media Foundation decode
+                let mf = wanted
+                    .iter()
+                    .find(|s| &s.name == name && s.id == "ffmpeg_source")
+                    .and_then(|s| crate::mf_media::media_args(&s.settings));
+                if let Some((path, looping)) = mf {
+                    match crate::mf_media::MfMediaAudio::start(
+                        &path,
+                        looping,
+                        rate,
+                        p.channels,
+                        Box::new(push.clone()),
+                    ) {
+                        Ok(a) => {
+                            ff_audio.insert(name.clone(), (args.join("\u{1}"), Box::new(a)));
+                            continue;
+                        }
+                        Err(e) => log::info!("media {name}: MF audio ({e}), using ffmpeg"),
+                    }
+                }
+                let sh = shared.clone();
+                let n2 = name.clone();
                 if let Ok(a) = crate::ffmpeg_in::FfmpegAudioIn::start(
                     &find_ffmpeg(),
                     args,
@@ -2018,7 +2092,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                         }
                     }),
                 ) {
-                    ff_audio.insert(name.clone(), (args.join("\u{1}"), a));
+                    ff_audio.insert(name.clone(), (args.join("\u{1}"), Box::new(a)));
                 }
             }
             let mut mguard = shared.mixer.lock();
