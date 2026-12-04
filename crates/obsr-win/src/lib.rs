@@ -31,6 +31,8 @@ pub mod image;
 #[cfg(windows)]
 pub mod mf_capture;
 #[cfg(windows)]
+pub mod mf_encode;
+#[cfg(windows)]
 pub mod text;
 #[cfg(windows)]
 pub mod virtualcam;
