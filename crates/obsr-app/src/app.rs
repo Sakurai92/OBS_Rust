@@ -936,7 +936,11 @@ impl App {
     fn reconnect_tick(&mut self) {
         {
             let p = self.engine.shared.profile.lock();
-            *obsr_core::rtmp::NETWORK.lock() = (p.bind_ip.parse().ok(), p.low_latency);
+            *obsr_core::rtmp::NETWORK.lock() = (
+                p.bind_ip.parse().ok(),
+                p.low_latency,
+                obsr_core::rtmp::ip_family_code(&p.ip_family),
+            );
             obsr_core::rtmp::dbr::ENABLED
                 .store(p.dynamic_bitrate, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4758,6 +4762,22 @@ impl App {
                                     if ui.add(egui::TextEdit::singleline(&mut ip).desired_width(140.0).hint_text("既定")).changed() {
                                         p.bind_ip = if ip.trim().is_empty() { "default".into() } else { ip.trim().to_string() };
                                     }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("IP ファミリー");
+                                    egui::ComboBox::from_id_salt("ipfam")
+                                        .selected_text(match p.ip_family.as_str() {
+                                            "IPv4 Only" => "IPv4 のみ",
+                                            "IPv6 Only" => "IPv6 のみ",
+                                            _ => "IPv4 と IPv6（既定）",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for (v, l) in [("IPv4+IPv6", "IPv4 と IPv6（既定）"), ("IPv4 Only", "IPv4 のみ"), ("IPv6 Only", "IPv6 のみ")] {
+                                                if ui.selectable_label(p.ip_family == v, l).clicked() {
+                                                    p.ip_family = v.into();
+                                                }
+                                            }
+                                        });
                                 });
                                 ui.checkbox(&mut p.dynamic_bitrate, "輻輳を管理するためにビットレートを動的に変更する");
                                 ui.checkbox(&mut p.low_latency, "低遅延モードを有効にする");

@@ -629,14 +629,26 @@ pub mod dbr {
 }
 
 /// Advanced > Network (OBS: BindIP, LowLatencyEnable). None = default.
-pub static NETWORK: Mutex<(Option<std::net::IpAddr>, bool)> = Mutex::new((None, false));
+/// (bind IP, low latency, IP family: 0 both / 4 IPv4 only / 6 IPv6 only)
+pub static NETWORK: Mutex<(Option<std::net::IpAddr>, bool, u8)> = Mutex::new((None, false, 0));
+
+pub fn ip_family_code(s: &str) -> u8 {
+    match s {
+        "IPv4 Only" => 4,
+        "IPv6 Only" => 6,
+        _ => 0,
+    }
+}
 
 fn tcp_connect(host: &str, port: u16) -> io::Result<TcpStream> {
     use std::net::ToSocketAddrs;
-    let (bind, low_latency) = *NETWORK.lock();
+    let (bind, low_latency, family) = *NETWORK.lock();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "rtmp: host not found");
     for addr in (host, port).to_socket_addrs()? {
-        if bind.is_some_and(|b| b.is_ipv4() != addr.is_ipv4()) {
+        if bind.is_some_and(|b| b.is_ipv4() != addr.is_ipv4())
+            || (family == 4 && !addr.is_ipv4())
+            || (family == 6 && addr.is_ipv4())
+        {
             continue;
         }
         let sock = socket2::Socket::new(

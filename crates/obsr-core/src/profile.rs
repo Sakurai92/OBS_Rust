@@ -107,6 +107,8 @@ pub struct Profile {
     /// [Output] BindIP ("default" or an address) / LowLatencyEnable
     pub bind_ip: String,
     pub low_latency: bool,
+    /// [Output] IPFamily: "IPv4+IPv6" / "IPv4 Only" / "IPv6 Only"
+    pub ip_family: String,
     /// [Output] DynamicBitrate
     pub dynamic_bitrate: bool,
     /// [Video] ColorFormat / ColorSpace / ColorRange
@@ -300,6 +302,7 @@ impl Default for Profile {
             max_retries: 25,
             bind_ip: "default".into(),
             low_latency: false,
+            ip_family: "IPv4+IPv6".into(),
             dynamic_bitrate: false,
             color_format: "NV12".into(),
             color_space: "709".into(),
@@ -458,6 +461,7 @@ impl Profile {
         p.max_retries = ini.get_u32(o, "MaxRetries").unwrap_or(25);
         p.bind_ip = ini.get(o, "BindIP").unwrap_or("default").to_string();
         p.low_latency = b(o, "LowLatencyEnable", false);
+        p.ip_family = ini.get(o, "IPFamily").unwrap_or("IPv4+IPv6").to_string();
         p.dynamic_bitrate = b(o, "DynamicBitrate", false);
         p.stream_track = ini.get_u32("AdvOut", "TrackIndex").unwrap_or(1).clamp(1, 6);
         p.rec_tracks = ini.get_u32("AdvOut", "RecTracks").unwrap_or(1) & 0x3f;
@@ -716,6 +720,7 @@ impl Profile {
         ini.set("Output", "MaxRetries", self.max_retries);
         ini.set("Output", "BindIP", &self.bind_ip);
         ini.set("Output", "LowLatencyEnable", self.low_latency);
+        ini.set("Output", "IPFamily", &self.ip_family);
         ini.set("Output", "DynamicBitrate", self.dynamic_bitrate);
         ini.set("AdvOut", "TrackIndex", self.stream_track);
         ini.set("AdvOut", "RecTracks", self.rec_tracks);
