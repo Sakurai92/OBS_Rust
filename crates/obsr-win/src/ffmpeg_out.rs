@@ -421,12 +421,16 @@ pub struct FfmpegOutput {
     child: Option<Child>,
     /// in-process encoders (Media Foundation) when available
     #[cfg(windows)]
-    native: Option<parking_lot::Mutex<crate::native_out::Native>>,
+    native: Option<Arc<parking_lot::Mutex<crate::native_out::Native>>>,
+    /// texture encoding: frames come from the renderer, not write_video
+    #[cfg(windows)]
+    pub gpu_feed: Option<Arc<crate::native_out::GpuFeed>>,
     stdin: parking_lot::Mutex<Option<ChildStdin>>,
     audio: parking_lot::Mutex<Option<BufWriter<TcpStream>>>,
     interleave: parking_lot::Mutex<Vec<u8>>,
     channels: usize,
     failed: AtomicBool,
+    gpu_failed: Arc<AtomicBool>,
     /// Recording pause (obs_output_pause): data is dropped while paused, so
     /// the file continues seamlessly after resume.
     paused: AtomicBool,
@@ -474,9 +478,20 @@ impl Progress {
 
 impl FfmpegOutput {
     pub fn start(cfg: &OutputConfig) -> Result<Arc<Self>, OutputError> {
+        Self::start_with(cfg, None)
+    }
+
+    /// `gpu`: renderer device for texture encoding (in-process encoders).
+    pub fn start_with(
+        cfg: &OutputConfig,
+        #[cfg(windows)] gpu: Option<&crate::d3d::Device>,
+        #[cfg(not(windows))] gpu: Option<&()>,
+    ) -> Result<Arc<Self>, OutputError> {
+        #[cfg(not(windows))]
+        let _ = gpu;
         #[cfg(windows)]
         if crate::native_out::eligible(cfg) {
-            match Self::start_native(cfg) {
+            match Self::start_native(cfg, gpu) {
                 Ok(o) => return Ok(o),
                 Err(e) => log::warn!("native encode unavailable, using ffmpeg: {e}"),
             }
@@ -577,6 +592,9 @@ impl FfmpegOutput {
             child: Some(child),
             #[cfg(windows)]
             native: None,
+            #[cfg(windows)]
+            gpu_feed: None,
+            gpu_failed: Arc::new(AtomicBool::new(false)),
             stdin: parking_lot::Mutex::new(stdin),
             audio: parking_lot::Mutex::new(Some(BufWriter::with_capacity(64 * 1024, stream))),
             interleave: parking_lot::Mutex::new(Vec::new()),
@@ -593,7 +611,10 @@ impl FfmpegOutput {
     /// In-process encoders; files go through an ffmpeg copy muxer
     /// (obs-ffmpeg-mux), rtmp(s) through the own RTMP client.
     #[cfg(windows)]
-    fn start_native(cfg: &OutputConfig) -> Result<Arc<Self>, String> {
+    fn start_native(
+        cfg: &OutputConfig,
+        gpu: Option<&crate::d3d::Device>,
+    ) -> Result<Arc<Self>, String> {
         let progress = Arc::new(Progress::default());
         let (sink, child, rtmp): (Box<dyn Write + Send>, Option<Child>, _) = match &cfg.target {
             Target::Stream { url } => {
@@ -654,7 +675,7 @@ impl FfmpegOutput {
             }
             _ => return Err("target".into()),
         };
-        let native = match crate::native_out::Native::new(cfg, sink) {
+        let native = match crate::native_out::Native::new(cfg, sink, gpu) {
             Ok(n) => n,
             Err(e) => {
                 if let Some(mut c) = child {
@@ -663,10 +684,36 @@ impl FfmpegOutput {
                 return Err(e);
             }
         };
-        log::info!("output: in-process encoder '{}'", native.encoder_name());
+        log::info!(
+            "output: in-process encoder '{}' ({})",
+            native.encoder_name(),
+            if native.texture {
+                "texture"
+            } else {
+                "system memory"
+            }
+        );
+        let texture = native.texture;
+        let native = Arc::new(parking_lot::Mutex::new(native));
+        let failed = Arc::new(AtomicBool::new(false));
+        let gpu_feed = texture.then(|| {
+            let f = failed.clone();
+            crate::native_out::GpuFeed::start(
+                native.clone(),
+                cfg.width,
+                cfg.height,
+                cfg.color.format == obsr_core::video_io::VideoFormat::P010,
+                Box::new(move |e| {
+                    log::warn!("gpu encode: {e}");
+                    f.store(true, Ordering::Relaxed);
+                }),
+            )
+        });
         Ok(Arc::new(Self {
             child,
-            native: Some(parking_lot::Mutex::new(native)),
+            gpu_feed,
+            gpu_failed: failed,
+            native: Some(native),
             stdin: parking_lot::Mutex::new(None),
             audio: parking_lot::Mutex::new(None),
             interleave: parking_lot::Mutex::new(Vec::new()),
@@ -682,13 +729,27 @@ impl FfmpegOutput {
 
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(f) = &self.gpu_feed {
+            f.paused.store(p, Ordering::Relaxed);
+        }
     }
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
 
+    /// Frames handed to the encoder.
+    pub fn frames(&self) -> u64 {
+        #[cfg(windows)]
+        if let Some(f) = &self.gpu_feed {
+            return f.frames.load(Ordering::Relaxed);
+        }
+        self.frames_written.load(Ordering::Relaxed)
+    }
+
     pub fn failed(&self) -> bool {
-        self.failed.load(Ordering::Relaxed)
+        self.gpu_failed.load(Ordering::Relaxed)
+            || self.failed.load(Ordering::Relaxed)
             || self
                 .rtmp
                 .as_ref()
@@ -733,10 +794,12 @@ impl FfmpegOutput {
         }
         #[cfg(windows)]
         if let Some(n) = &self.native {
-            if let Err(e) = n.lock().audio(planar) {
+            let mut n = n.lock();
+            if let Err(e) = n.audio(planar) {
                 log::warn!("native audio: {e}");
                 self.failed.store(true, Ordering::Relaxed);
             }
+            self.progress.total_size.store(n.bytes, Ordering::Relaxed);
             return;
         }
         let mut buf = self.interleave.lock();
@@ -758,6 +821,10 @@ impl FfmpegOutput {
 
     /// Close inputs and wait for ffmpeg to finalize the file (up to 15 s).
     pub fn stop(mut self: Arc<Self>) {
+        #[cfg(windows)]
+        if let Some(f) = &self.gpu_feed {
+            f.close();
+        }
         #[cfg(windows)]
         if let Some(n) = &self.native {
             n.lock().finish();

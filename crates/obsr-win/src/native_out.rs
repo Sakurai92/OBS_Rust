@@ -7,7 +7,199 @@ use crate::mf_encode::{AacEncoder, H264Encoder, H264Settings};
 use obsr_core::audio::AUDIO_OUTPUT_FRAMES;
 use obsr_core::flv::{tag_bytes, FlvMeta, FlvMuxer, VideoCodec};
 use obsr_core::video_io::VideoFormat;
+use parking_lot::Mutex;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// D3D11 objects are free-threaded; the wrapper lets them cross threads.
+pub struct Gpu<T>(pub T);
+unsafe impl<T> Send for Gpu<T> {}
+unsafe impl<T> Sync for Gpu<T> {}
+
+/// Texture pool size: frames queued to / held by the encoder.
+const POOL: usize = 8;
+
+/// Renderer -> encoder hand-off for texture encoding (libobs
+/// obs_encoder gpu_encode_thread with its NV12 texture queue).
+pub struct GpuFeed {
+    pub width: u32,
+    pub height: u32,
+    p010: bool,
+    pool: Mutex<
+        Vec<
+            Gpu<(
+                ID3D11Texture2D,
+                ID3D11RenderTargetView,
+                ID3D11RenderTargetView,
+            )>,
+        >,
+    >,
+    next: AtomicUsize,
+    tx: Mutex<Option<mpsc::SyncSender<Gpu<ID3D11Texture2D>>>>,
+    pub closed: AtomicBool,
+    pub paused: AtomicBool,
+    pub frames: AtomicU64,
+    pub dropped: AtomicU64,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl GpuFeed {
+    /// Starts the encode thread feeding `native`.
+    pub fn start(
+        native: Arc<Mutex<Native>>,
+        width: u32,
+        height: u32,
+        p010: bool,
+        on_error: Box<dyn Fn(String) + Send>,
+    ) -> Arc<Self> {
+        Self::start_consumer(
+            Box::new(move |t| {
+                let r = native.lock().video_texture(t);
+                if let Err(e) = &r {
+                    on_error(e.clone());
+                }
+                r
+            }),
+            width,
+            height,
+            p010,
+        )
+    }
+
+    /// Feed with any consumer running on the encode thread.
+    pub fn start_consumer(
+        mut consume: Box<dyn FnMut(&ID3D11Texture2D) -> Result<(), String> + Send>,
+        width: u32,
+        height: u32,
+        p010: bool,
+    ) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Gpu<ID3D11Texture2D>>(POOL - 2);
+        let feed = Arc::new(Self {
+            width,
+            height,
+            p010,
+            pool: Mutex::new(Vec::new()),
+            next: AtomicUsize::new(0),
+            tx: Mutex::new(Some(tx)),
+            closed: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            thread: Mutex::new(None),
+        });
+        let t = std::thread::Builder::new()
+            .name("gpu encode".into())
+            .spawn(move || {
+                while let Ok(t) = rx.recv() {
+                    if consume(&t.0).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        *feed.thread.lock() = t;
+        feed
+    }
+
+    fn slot(&self, dev: &crate::d3d::Device) -> windows::core::Result<usize> {
+        let mut pool = self.pool.lock();
+        if pool.is_empty() {
+            let (fmt, yf, uvf) = if self.p010 {
+                (
+                    DXGI_FORMAT_P010,
+                    DXGI_FORMAT_R16_UNORM,
+                    DXGI_FORMAT_R16G16_UNORM,
+                )
+            } else {
+                (
+                    DXGI_FORMAT_NV12,
+                    DXGI_FORMAT_R8_UNORM,
+                    DXGI_FORMAT_R8G8_UNORM,
+                )
+            };
+            for _ in 0..POOL {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.width,
+                    Height: self.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                };
+                let mut tex = None;
+                unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+                let tex = tex.unwrap();
+                let view = |f: DXGI_FORMAT| -> windows::core::Result<ID3D11RenderTargetView> {
+                    let d = D3D11_RENDER_TARGET_VIEW_DESC {
+                        Format: f,
+                        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    };
+                    let mut v = None;
+                    unsafe {
+                        dev.device
+                            .CreateRenderTargetView(&tex, Some(&d), Some(&mut v))?
+                    };
+                    Ok(v.unwrap())
+                };
+                let (y, uv) = (view(yf)?, view(uvf)?);
+                pool.push(Gpu((tex, y, uv)));
+            }
+        }
+        Ok(self.next.fetch_add(1, Ordering::Relaxed) % POOL)
+    }
+
+    /// Graphics thread: convert the canvas into the next pool texture and
+    /// queue it for the encoder (dropped when the encoder is behind).
+    pub fn submit(&self, comp: &mut crate::compositor::Compositor, dev: &crate::d3d::Device) {
+        if self.closed.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let i = match self.slot(dev) {
+            Ok(i) => i,
+            Err(e) => {
+                log::warn!("gpu encode texture: {e}");
+                self.closed.store(true, Ordering::Relaxed);
+                return;
+            }
+        };
+        let (tex, y, uv) = {
+            let p = self.pool.lock();
+            let g = &p[i].0;
+            (g.0.clone(), g.1.clone(), g.2.clone())
+        };
+        comp.convert_into(&y, &uv, self.width, self.height);
+        unsafe { dev.context.Flush() };
+        let tx = self.tx.lock();
+        let Some(tx) = tx.as_ref() else { return };
+        match tx.try_send(Gpu(tex)) {
+            Ok(()) => {
+                self.frames.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Stop feeding; waits for queued frames to be encoded.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        *self.tx.lock() = None;
+        if let Some(t) = self.thread.lock().take() {
+            let _ = t.join();
+        }
+    }
+}
 
 pub struct Native {
     venc: H264Encoder,
@@ -20,6 +212,8 @@ pub struct Native {
     pcm: Vec<i16>,
     channels: usize,
     pub bytes: u64,
+    /// frames arrive as textures (GpuFeed) instead of `video()`
+    pub texture: bool,
 }
 
 /// Whether this config can use the in-process encoders.
@@ -64,22 +258,59 @@ fn codec_of(cfg: &OutputConfig) -> Option<(VideoCodec, u8)> {
 }
 
 impl Native {
-    pub fn new(cfg: &OutputConfig, sink: Box<dyn Write + Send>) -> Result<Self, String> {
+    /// `gpu`: the renderer's device for texture encoding; falls back to
+    /// system-memory frames when the encoder cannot take textures.
+    pub fn new(
+        cfg: &OutputConfig,
+        sink: Box<dyn Write + Send>,
+        gpu: Option<&crate::d3d::Device>,
+    ) -> Result<Self, String> {
         let (codec, depth) = codec_of(cfg).ok_or("codec")?;
-        let venc = H264Encoder::new(&H264Settings {
-            codec,
-            ten_bit: depth == 10,
-            color: cfg.color.space,
-            full_range: cfg.color.full_range,
-            width: cfg.width,
-            height: cfg.height,
-            fps_num: cfg.fps_num,
-            fps_den: cfg.fps_den,
-            kbps: cfg.video_bitrate_kbps,
-            keyint_sec: 2,
-            hardware: true,
-        })
-        .map_err(|e| format!("{codec:?} mft: {e}"))?;
+        let mut texture = false;
+        let mut venc = None;
+        if let Some(dev) = gpu {
+            match crate::mf_encode::device_manager(&dev.device).and_then(|m| {
+                H264Encoder::new(&H264Settings {
+                    codec,
+                    ten_bit: depth == 10,
+                    color: cfg.color.space,
+                    full_range: cfg.color.full_range,
+                    width: cfg.width,
+                    height: cfg.height,
+                    fps_num: cfg.fps_num,
+                    fps_den: cfg.fps_den,
+                    kbps: cfg.video_bitrate_kbps,
+                    keyint_sec: 2,
+                    hardware: true,
+                    d3d: Some(m),
+                })
+            }) {
+                Ok(e) if e.hardware => {
+                    texture = true;
+                    venc = Some(e);
+                }
+                Ok(_) => {}
+                Err(e) => log::info!("texture encoding unavailable ({e}); using system memory"),
+            }
+        }
+        let venc = match venc {
+            Some(v) => v,
+            None => H264Encoder::new(&H264Settings {
+                codec,
+                ten_bit: depth == 10,
+                color: cfg.color.space,
+                full_range: cfg.color.full_range,
+                width: cfg.width,
+                height: cfg.height,
+                fps_num: cfg.fps_num,
+                fps_den: cfg.fps_den,
+                kbps: cfg.video_bitrate_kbps,
+                keyint_sec: 2,
+                hardware: true,
+                d3d: None,
+            })
+            .map_err(|e| format!("{codec:?} mft: {e}"))?,
+        };
         if !venc.hardware {
             return Err(format!("no hardware {codec:?} MFT"));
         }
@@ -108,6 +339,7 @@ impl Native {
             pcm: Vec::new(),
             channels: cfg.channels,
             bytes: 0,
+            texture,
         };
         let mut head = FlvMuxer::file_header();
         head.extend(tag_bytes(&me.mux.metadata()));
@@ -161,6 +393,17 @@ impl Native {
         self.video_packets(pk)
     }
 
+    /// One frame as an NV12 / P010 texture (gpu_encode_thread).
+    pub fn video_texture(&mut self, tex: &ID3D11Texture2D) -> Result<(), String> {
+        let pts = (self.frame as f64 * self.frame_ms * 10_000.0) as i64;
+        self.frame += 1;
+        let pk = self
+            .venc
+            .encode_texture(tex, pts, self.frame == 1)
+            .map_err(|e| e.to_string())?;
+        self.video_packets(pk)
+    }
+
     /// One mixer tick, planar f32.
     pub fn audio(&mut self, planar: &[f32]) -> Result<(), String> {
         self.pcm.clear();
@@ -188,5 +431,88 @@ impl Native {
         if let Some(mut s) = self.sink.take() {
             let _ = s.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::*;
+    use crate::d3d::Device;
+    use obsr_core::scene::{BlendType, Crop, ScaleFilter};
+
+    /// The renderer converts straight into an NV12 texture that a consumer
+    /// on another thread reads (texture-encoding hand-off).
+    #[test]
+    fn nv12_texture_feed() {
+        let Ok(dev) = Device::new() else {
+            assert!(std::env::var_os("OBSR_REQUIRE_D3D").is_none());
+            return;
+        };
+        let mut comp = Compositor::new(&dev, (16, 16), (16, 16)).unwrap();
+        let item = DrawItem {
+            source: DrawSource::Color {
+                rgba: [1.0, 1.0, 1.0, 1.0],
+                width: 16,
+                height: 16,
+            },
+            deinterlace: None,
+            passes: Vec::new(),
+            key: "w",
+            transform: obsr_core::math::Affine2::IDENTITY,
+            crop: Crop::default(),
+            filter: ScaleFilter::Disable,
+            blend: BlendType::Normal,
+            opacity: 1.0,
+            effect: None,
+            time: 0.0,
+            luma: None,
+            mask: None,
+            clut: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        let d2 = Gpu(dev.clone());
+        let feed = GpuFeed::start_consumer(
+            Box::new(move |t| {
+                let g = &d2;
+                let dev = &g.0;
+                unsafe {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    t.GetDesc(&mut desc);
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    let mut st = None;
+                    dev.device
+                        .CreateTexture2D(&desc, None, Some(&mut st))
+                        .map_err(|e| e.to_string())?;
+                    let st = st.unwrap();
+                    dev.context.CopyResource(&st, t);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    dev.context
+                        .Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                        .map_err(|e| e.to_string())?;
+                    let p = m.pData as *const u8;
+                    let y = *p;
+                    let u = *p.add(m.RowPitch as usize * 16);
+                    dev.context.Unmap(&st, 0);
+                    let _ = tx.send((y, u));
+                }
+                Ok(())
+            }),
+            16,
+            16,
+            false,
+        );
+        comp.render_scene(std::slice::from_ref(&item)).unwrap();
+        comp.convert_output();
+        feed.submit(&mut comp, &dev);
+        let (y, u) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("frame");
+        feed.close();
+        assert!((y as i32 - 235).abs() <= 2, "Y {y}");
+        assert!((u as i32 - 128).abs() <= 2, "U {u}");
+        assert_eq!(feed.frames.load(Ordering::Relaxed), 1);
     }
 }

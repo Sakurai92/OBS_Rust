@@ -24,18 +24,31 @@ impl Device {
     pub fn new() -> Result<Self> {
         let mut device = None;
         let mut context = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
+        // VIDEO_SUPPORT lets Media Foundation encoders read our textures
+        // (texture encoding); fall back when the driver refuses it.
+        for flags in [
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        ] {
+            let r = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    flags,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            };
+            if r.is_ok() {
+                break;
+            }
+            if flags == D3D11_CREATE_DEVICE_BGRA_SUPPORT {
+                r?;
+            }
         }
         let device = device.unwrap();
         let context = context.unwrap();

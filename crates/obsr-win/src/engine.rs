@@ -109,6 +109,10 @@ pub struct Shared {
     pub browser_pids: Mutex<HashMap<String, u32>>,
     /// media source controls (in-process decoded files), by source name
     pub media: Mutex<HashMap<String, Arc<crate::mf_media::MediaCtl>>>,
+    /// renderer device, for texture encoders
+    pub gpu_device: Mutex<Option<crate::native_out::Gpu<Device>>>,
+    /// active texture-encoding outputs (fed by the graphics thread)
+    pub gpu_feeds: Mutex<Vec<Arc<crate::native_out::GpuFeed>>>,
 }
 
 pub struct Engine {
@@ -181,6 +185,8 @@ impl Engine {
             browser_input: Mutex::new(Vec::new()),
             browser_pids: Mutex::new(HashMap::new()),
             media: Mutex::new(HashMap::new()),
+            gpu_device: Mutex::new(None),
+            gpu_feeds: Mutex::new(Vec::new()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -314,12 +320,20 @@ impl EngineHandle {
             color: obsr_core::color::VideoColor::from_profile(&p),
         };
         cfg.validate()?;
-        let out = FfmpegOutput::start(&cfg).map_err(|e| e.to_string())?;
+        let gpu = self.shared.gpu_device.lock().as_ref().map(|d| d.0.clone());
+        let out = FfmpegOutput::start_with(&cfg, gpu.as_ref()).map_err(|e| e.to_string())?;
         if let Some(m) = self.shared.mixer.lock().as_mut() {
             m.set_track_active(0, true);
         }
         let o2 = out.clone();
-        let video_input = video.connect(1, Box::new(move |f| o2.write_video(&f.data)));
+        // texture encoding takes frames from the renderer instead
+        let video_input = match &out.gpu_feed {
+            Some(f) => {
+                self.shared.gpu_feeds.lock().push(f.clone());
+                u64::MAX
+            }
+            None => video.connect(1, Box::new(move |f| o2.write_video(&f.data))),
+        };
         self.shared.outputs.lock().insert(
             kind,
             ActiveOutput {
@@ -353,7 +367,7 @@ impl EngineHandle {
                         .as_ref()
                         .map(|r| r.dropped_frames.load(Relaxed))
                         .unwrap_or(0),
-                o.out.frames_written.load(Relaxed),
+                o.out.frames(),
             )
         })
     }
@@ -922,6 +936,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
     };
     crate::wasapi::com_init();
     let dev = Device::new()?;
+    *shared.gpu_device.lock() = Some(crate::native_out::Gpu(dev.clone()));
     let p = shared.profile.lock().clone();
     let mut canvas = (p.base_width, p.base_height);
     let mut output = (p.output_width, p.output_height);
@@ -1794,6 +1809,15 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         let live: Vec<_> = frames.values().map(|(t, _, _)| t.clone()).collect();
         comp.trim_cache(&live);
         comp.convert_output();
+        // texture encoders (gpu_encode_thread)
+        let feeds: Vec<_> = {
+            let mut f = shared.gpu_feeds.lock();
+            f.retain(|x| !x.closed.load(Ordering::Relaxed));
+            f.clone()
+        };
+        for f in &feeds {
+            f.submit(&mut comp, &dev);
+        }
         let raw = video.raw_active();
         comp.download(raw, |planes| {
             if let Some(l) = video.lock_frame(count, frame_ts) {

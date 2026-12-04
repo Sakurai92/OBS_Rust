@@ -294,6 +294,8 @@ pub struct H264Settings {
     pub ten_bit: bool,
     pub color: obsr_core::color::ColorSpace,
     pub full_range: bool,
+    /// texture encoding: D3D11 device manager shared with the renderer
+    pub d3d: Option<IMFDXGIDeviceManager>,
 }
 
 impl Default for H264Settings {
@@ -310,7 +312,23 @@ impl Default for H264Settings {
             ten_bit: false,
             color: obsr_core::color::ColorSpace::Rec709,
             full_range: false,
+            d3d: None,
         }
+    }
+}
+
+/// DXGI device manager for a D3D11 device (MFCreateDXGIDeviceManager).
+pub fn device_manager(
+    dev: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+) -> Result<IMFDXGIDeviceManager> {
+    startup();
+    unsafe {
+        let mut token = 0u32;
+        let mut mgr = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
+        let mgr = mgr.ok_or_else(|| windows::core::Error::from(MF_E_UNEXPECTED))?;
+        mgr.ResetDevice(dev, token)?;
+        Ok(mgr)
     }
 }
 
@@ -460,6 +478,16 @@ impl H264Encoder {
                     .and_then(|at| at.GetUINT32(&MF_TRANSFORM_ASYNC))
                     .unwrap_or(0)
                     != 0;
+            if let Some(m) = &s.d3d {
+                let aware = t
+                    .GetAttributes()
+                    .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE))
+                    .unwrap_or(0);
+                if aware == 0 {
+                    return Err(windows::core::Error::from(MF_E_UNSUPPORTED_D3D_TYPE));
+                }
+                t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize)?;
+            }
             let mut mft = Mft::new(t, is_async)?;
             codec_api(&mft.t, s);
             let (sub_in, sub_out) = subtypes(s);
@@ -560,6 +588,39 @@ impl H264Encoder {
     pub fn flush(&mut self) -> Result<Vec<Packet>> {
         let mut v = Vec::new();
         self.mft.flush(&mut v)?;
+        self.packets(v)
+    }
+
+    /// Texture encoding (obs_encoder_encode_texture): the frame stays on the
+    /// GPU; the encoder reads the NV12 / P010 texture directly.
+    pub fn encode_texture(
+        &mut self,
+        tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        pts: i64,
+        force_key: bool,
+    ) -> Result<Vec<Packet>> {
+        let s = unsafe {
+            let buf = MFCreateDXGISurfaceBuffer(
+                &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D::IID,
+                tex,
+                0,
+                false,
+            )?;
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                let len = b2.GetContiguousLength()?;
+                buf.SetCurrentLength(len)?;
+            }
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            s.SetSampleTime(pts)?;
+            s.SetSampleDuration(self.frame_dur)?;
+            if force_key {
+                let _ = s.SetUINT32(&MFSampleExtension_VideoEncodePictureType, 1);
+            }
+            s
+        };
+        let mut v = Vec::new();
+        self.mft.input(&s, &mut v)?;
         self.packets(v)
     }
 }

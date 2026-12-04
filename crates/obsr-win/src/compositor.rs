@@ -873,6 +873,20 @@ impl Compositor {
         }
     }
 
+    /// render_convert_texture into an encoder texture (NV12 / P010 plane
+    /// views): Y and interleaved UV, for texture-based encoders.
+    pub fn convert_into(
+        &mut self,
+        y: &ID3D11RenderTargetView,
+        uv: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+    ) {
+        let src = self.canvas_rt.srv.clone();
+        self.full_pass(&self.ps_y.clone(), &src, y, w, h);
+        self.full_pass(&self.ps_uv.clone(), &src, uv, w.div_ceil(2), h.div_ceil(2));
+    }
+
     /// Output planes as GPU textures (for texture-based encoders).
     pub fn output_textures(&self) -> Vec<&ID3D11Texture2D> {
         self.out_planes.iter().map(|(_, t)| &t.tex).collect()
