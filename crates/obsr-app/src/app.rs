@@ -6,6 +6,7 @@ mod filters_ui;
 mod frontend;
 mod general;
 mod extras;
+mod youtube;
 mod interact;
 mod menus;
 mod missing;
@@ -163,6 +164,7 @@ struct App {
     always_on_top: bool,
     about_open: bool,
     hidden_to_tray: bool,
+    yt_was_streaming: bool,
     captions: extras::CaptionsState,
     tray: Option<extras::TrayHandle>,
     title: String,
@@ -242,6 +244,7 @@ impl App {
             always_on_top: false,
             about_open: false,
             hidden_to_tray: false,
+            yt_was_streaming: false,
             captions: Default::default(),
             tray: None,
             title: String::new(),
@@ -840,6 +843,9 @@ impl App {
     /// Start/stop button (OBSBasic::StreamActionTriggered etc.): asks first
     /// when the matching "warn before" option is on.
     fn request_toggle(&mut self, kind: OutputKind) {
+        if kind == OutputKind::Streaming && self.youtube_intercept_start() {
+            return;
+        }
         let active = self.engine.is_active(kind);
         let g = &self.general;
         let warn = match kind {
@@ -2596,6 +2602,7 @@ impl App {
         let w = ui.available_width();
         let streaming = self.engine.is_active(OutputKind::Streaming);
         let recording = self.engine.is_active(OutputKind::Recording);
+        self.youtube_manage_button(ui, w);
         if ui
             .add_sized(
                 [w, 26.0],
@@ -3736,6 +3743,11 @@ impl App {
                                     .desired_width(320.0),
                             );
                             ui.end_row();
+                            if p.stream_service_type == "rtmp_common"
+                                && youtube::is_youtube(&p.stream_service_name)
+                            {
+                                youtube::account_rows(ui);
+                            }
                             ui.label("配信遅延");
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut p.delay_enable, "有効");
@@ -4019,6 +4031,7 @@ impl eframe::App for App {
         self.about_window(&ctx);
         self.captions_window(&ctx);
         self.tray_tick(&ctx);
+        self.youtube_tick(&ctx);
         self.title_tick(&ctx);
         if self
             .engine

@@ -29,6 +29,7 @@ pub mod source;
 pub mod theme;
 pub mod transition;
 pub mod updater;
+pub mod youtube;
 pub mod video_filters;
 pub mod video_io;
 

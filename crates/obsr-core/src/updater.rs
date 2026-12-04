@@ -89,6 +89,55 @@ pub fn http_body(resp: &[u8]) -> Option<(u16, Vec<u8>)> {
     Some((status, out))
 }
 
+/// One HTTPS request; returns (status, decoded body).
+pub fn https_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<(u16, Vec<u8>)> {
+    let mut extra = String::new();
+    for (k, v) in headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: obs-rust\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut req = head.into_bytes();
+    req.extend_from_slice(body);
+    let resp = tls_exchange(host, &req)?;
+    http_body(&resp).ok_or_else(|| io::Error::other("bad HTTP response"))
+}
+
+fn tls_exchange(host: &str, req: &[u8]) -> io::Result<Vec<u8>> {
+    let tcp = TcpStream::connect((host, 443))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(io::Error::other)?;
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    s.write_all(req)?;
+    let mut resp = Vec::new();
+    match s.read_to_end(&mut resp) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !resp.is_empty() => {}
+        Err(e) => return Err(e),
+    }
+    Ok(resp)
+}
+
 fn https_get(host: &str, path: &str) -> io::Result<Vec<u8>> {
     let tcp = TcpStream::connect((host, 443))?;
     tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
