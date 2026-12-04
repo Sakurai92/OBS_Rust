@@ -934,6 +934,53 @@ fn flatten_source(
     Some(size)
 }
 
+/// Scene item show/hide transitions (obs_sceneitem_set_transition):
+/// (scene, item id) -> (last visible, active: (start, showing, ms, kind)).
+type ItemAnim = (bool, Option<(std::time::Instant, bool, u64, String)>);
+static ITEM_VIS: parking_lot::Mutex<Option<HashMap<(String, i64), ItemAnim>>> = parking_lot::Mutex::new(None);
+
+/// The item's transition for showing / hiding: (transition id, duration ms).
+fn item_transition(it: &obsr_core::SceneItem, show: bool) -> Option<(String, u64)> {
+    let t = it.extra.get(if show { "show_transition" } else { "hide_transition" })?;
+    let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() {
+        return None;
+    }
+    let ms = t
+        .get("duration")
+        .or_else(|| it.extra.get(if show { "show_transition_duration" } else { "hide_transition_duration" }))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300);
+    Some((id.to_string(), ms))
+}
+
+/// Returns (draw at all, opacity factor, extra translation in canvas px).
+fn item_anim(scene: &str, it: &obsr_core::SceneItem, canvas: (u32, u32)) -> (bool, f32, (f32, f32)) {
+    let mut g = ITEM_VIS.lock();
+    let map = g.get_or_insert_with(HashMap::new);
+    let key = (scene.to_string(), it.id);
+    let e = map.entry(key).or_insert((it.visible, None));
+    if e.0 != it.visible {
+        e.0 = it.visible;
+        e.1 = item_transition(it, it.visible).map(|(k, ms)| (std::time::Instant::now(), it.visible, ms.max(1), k));
+    }
+    let Some((start, showing, ms, kind)) = e.1.clone() else {
+        return (it.visible, 1.0, (0.0, 0.0));
+    };
+    let t = (start.elapsed().as_millis() as f32 / ms as f32).min(1.0);
+    if t >= 1.0 {
+        e.1 = None;
+        return (it.visible, 1.0, (0.0, 0.0));
+    }
+    let v = if showing { t } else { 1.0 - t };
+    let off = (1.0 - v) * canvas.0 as f32;
+    match kind.as_str() {
+        "cut_transition" => (it.visible, 1.0, (0.0, 0.0)),
+        "slide_transition" | "swipe_transition" => (true, 1.0, (-off, 0.0)),
+        _ => (true, v, (0.0, 0.0)),
+    }
+}
+
 fn flatten(
     c: &mut SceneCollection,
     scene: &str,
@@ -984,15 +1031,21 @@ fn flatten(
         if it.needs_update(lw, lh) || it.box_scale == obsr_core::Vec2::ZERO {
             it.update_transform(lw, lh);
         }
-        if !visible || !src.enabled || w == 0 || h == 0 {
+        let _ = visible;
+        let (draw, anim_op, (ax, ay)) = item_anim(scene, it, canvas);
+        if !draw || !src.enabled || w == 0 || h == 0 {
             continue;
         }
+        let opacity = opacity * anim_op;
         let pre = if (lw, lh) != (w, h) {
             Affine2::IDENTITY.scale(lw as f32 / w as f32, lh as f32 / h as f32)
         } else {
             Affine2::IDENTITY
         };
-        let transform = pre.then(it.draw_transform).then(parent);
+        let transform = pre
+            .then(it.draw_transform)
+            .then(Affine2::IDENTITY.translate(ax, ay))
+            .then(parent);
         let mut crop = it.total_crop();
         let mut effect = fx;
         if src.id == "game_capture"

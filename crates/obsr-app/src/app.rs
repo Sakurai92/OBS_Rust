@@ -2548,6 +2548,51 @@ impl App {
                 }
             }
         });
+        for (key, label) in [("show_transition", "表示トランジション"), ("hide_transition", "非表示トランジション")] {
+            let cur = it.extra.get(key).cloned().unwrap_or(serde_json::Value::Null);
+            let cur_id = cur.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut dur = cur.get("duration").and_then(|v| v.as_u64()).unwrap_or(300);
+            ui.menu_button(label, |ui| {
+                for (tid, tl) in [
+                    ("", "なし"),
+                    ("fade_transition", "フェード"),
+                    ("cut_transition", "カット"),
+                    ("slide_transition", "スライド"),
+                    ("swipe_transition", "スワイプ"),
+                ] {
+                    if ui.radio(cur_id == tid, tl).clicked() {
+                        let v = if tid.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::json!({"id": tid, "name": tl, "settings": {}, "duration": dur}))
+                        };
+                        set(self, &|i| match &v {
+                            Some(v) => {
+                                i.extra.insert(key.to_string(), v.clone());
+                            }
+                            None => {
+                                i.extra.remove(key);
+                            }
+                        });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("期間");
+                    if ui
+                        .add_enabled(!cur_id.is_empty(), egui::DragValue::new(&mut dur).range(50..=20000).suffix(" ms"))
+                        .changed()
+                    {
+                        set(self, &|i| {
+                            if let Some(o) = i.extra.get_mut(key).and_then(|v| v.as_object_mut()) {
+                                o.insert("duration".into(), dur.into());
+                            }
+                        });
+                    }
+                });
+            });
+        }
         ui.menu_button("ブレンドモード", |ui| {
             for (v, l) in [
                 (BlendType::Normal, "通常"),
