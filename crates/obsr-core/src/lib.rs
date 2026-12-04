@@ -14,6 +14,7 @@ pub mod collection;
 pub mod color;
 pub mod flv;
 pub mod hotkey;
+pub mod importers;
 pub mod lut;
 pub mod math;
 pub mod noise_suppress;

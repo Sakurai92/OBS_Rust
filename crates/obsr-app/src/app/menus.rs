@@ -341,7 +341,22 @@ impl App {
             {
                 let mut n = 0;
                 for f in files {
-                    match SceneCollection::load(&f) {
+                    let loaded = match std::fs::read_to_string(&f)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    {
+                        Some(v) if obsr_core::importers::is_slobs(&v) => {
+                            let stem = f
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            SceneCollection::from_json(
+                                &obsr_core::importers::slobs_to_obs(&v, &stem).to_string(),
+                            )
+                        }
+                        _ => SceneCollection::load(&f),
+                    };
+                    match loaded {
                         Ok(mut c) => {
                             // keep the name; avoid clobbering an existing collection
                             let base = if c.name.is_empty() {
