@@ -4512,15 +4512,6 @@ impl App {
                                     ui.end_row();
                                 }
                             }
-                            ui.label("縮小フィルタ");
-                            egui::ComboBox::from_id_salt("st")
-                                .selected_text(p.scale_type.clone())
-                                .show_ui(ui, |ui| {
-                                    for f in ["bilinear", "area", "bicubic", "lanczos"] {
-                                        ui.selectable_value(&mut p.scale_type, f.to_string(), f);
-                                    }
-                                });
-                            ui.end_row();
                             ui.label("自動的に MP4 へリマックス");
                             ui.checkbox(&mut p.auto_remux, "");
                             ui.end_row();
@@ -4971,46 +4962,109 @@ impl App {
                             ui.end_row();
                         }
                         _ => {
-                            ui.label("基本(キャンバス)解像度");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut p.base_width).range(16..=8192));
-                                ui.label("x");
-                                ui.add(egui::DragValue::new(&mut p.base_height).range(16..=8192));
-                            });
-                            ui.end_row();
-                            ui.label("出力(スケーリング)解像度");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut p.output_width).range(16..=8192));
-                                ui.label("x");
-                                ui.add(egui::DragValue::new(&mut p.output_height).range(16..=8192));
-                            });
-                            ui.end_row();
-                            ui.label("FPS");
-                            egui::ComboBox::from_id_salt("fps")
-                                .selected_text(format!(
-                                    "{:.2}",
-                                    p.fps_num as f64 / p.fps_den as f64
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for (n, dd, l) in [
-                                        (30, 1, "30"),
-                                        (60, 1, "60"),
-                                        (30000, 1001, "29.97"),
-                                        (60000, 1001, "59.94"),
-                                        (24, 1, "24"),
-                                        (25, 1, "25"),
-                                        (50, 1, "50"),
-                                        (120, 1, "120"),
-                                    ] {
-                                        if ui
-                                            .selectable_label(p.fps_num == n && p.fps_den == dd, l)
-                                            .clicked()
-                                        {
-                                            p.fps_num = n;
-                                            p.fps_den = dd;
-                                        }
-                                    }
+                            const RES: [(u32, u32); 10] = [
+                                (3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720),
+                                (1080, 1920), (1024, 768), (960, 540), (854, 480), (640, 360),
+                            ];
+                            let aspect = |w: u32, h: u32| {
+                                fn gcd(a: u32, b: u32) -> u32 { if b == 0 { a } else { gcd(b, a % b) } }
+                                let g = gcd(w, h).max(1);
+                                format!("アスペクト比 {}:{}", w / g, h / g)
+                            };
+                            for (label, w, h, salt) in [
+                                ("基本(キャンバス)解像度", &mut p.base_width, &mut p.base_height, "base"),
+                                ("出力(スケーリング)解像度", &mut p.output_width, &mut p.output_height, "outres"),
+                            ] {
+                                ui.label(label);
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt(salt)
+                                        .selected_text(format!("{}x{}", *w, *h))
+                                        .show_ui(ui, |ui| {
+                                            for (rw, rh) in RES {
+                                                if ui.selectable_label((*w, *h) == (rw, rh), format!("{rw}x{rh}")).clicked() {
+                                                    (*w, *h) = (rw, rh);
+                                                }
+                                            }
+                                        });
+                                    ui.add(egui::DragValue::new(w).range(16..=8192));
+                                    ui.label("x");
+                                    ui.add(egui::DragValue::new(h).range(16..=8192));
+                                    ui.weak(aspect(*w, *h));
                                 });
+                                ui.end_row();
+                            }
+                            let scaled = (p.base_width, p.base_height) != (p.output_width, p.output_height);
+                            ui.label("縮小フィルタ");
+                            let sts = [
+                                ("bilinear", "バイリニア (最速、拡大縮小時はぼやける)"),
+                                ("area", "エリア (超サンプリング、わずかに鮮明)"),
+                                ("bicubic", "バイキュービック (鮮明なスケーリング、16 サンプル)"),
+                                ("lanczos", "ランチョス (鮮明なスケーリング、36 サンプル)"),
+                            ];
+                            ui.add_enabled_ui(scaled, |ui| {
+                                egui::ComboBox::from_id_salt("st")
+                                    .selected_text(sts.iter().find(|x| x.0 == p.scale_type).map(|x| x.1).unwrap_or(sts[2].1))
+                                    .show_ui(ui, |ui| {
+                                        for (v, l) in sts {
+                                            ui.selectable_value(&mut p.scale_type, v.to_string(), l);
+                                        }
+                                    });
+                            });
+                            ui.end_row();
+                            // OBS FPSType: common / integer / fraction
+                            const COMMON: [(u32, u32, &str); 8] = [
+                                (60, 1, "60"), (30, 1, "30"), (60000, 1001, "59.94"), (30000, 1001, "29.97"),
+                                (50, 1, "50"), (25, 1, "25"), (48, 1, "48"), (24000, 1001, "23.976"),
+                            ];
+                            let id = egui::Id::NULL.with("obsr_fps_type");
+                            let mut ft: u8 = ui.data(|d| d.get_temp(id)).unwrap_or(
+                                if COMMON.iter().any(|c| (c.0, c.1) == (p.fps_num, p.fps_den)) { 0 } else if p.fps_den == 1 { 1 } else { 2 },
+                            );
+                            ui.label("FPS の種類");
+                            egui::ComboBox::from_id_salt("fpst")
+                                .selected_text(["共通 FPS 値", "整数 FPS 値", "分数 FPS 値"][ft as usize])
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut ft, 0, "共通 FPS 値");
+                                    ui.selectable_value(&mut ft, 1, "整数 FPS 値");
+                                    ui.selectable_value(&mut ft, 2, "分数 FPS 値");
+                                });
+                            ui.data_mut(|d| d.insert_temp(id, ft));
+                            ui.end_row();
+                            match ft {
+                                0 => {
+                                    ui.label("共通 FPS 値");
+                                    egui::ComboBox::from_id_salt("fps")
+                                        .selected_text(
+                                            COMMON.iter().find(|c| (c.0, c.1) == (p.fps_num, p.fps_den)).map(|c| c.2.to_string())
+                                                .unwrap_or_else(|| format!("{:.2}", p.fps_num as f64 / p.fps_den.max(1) as f64)),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (n, dd, l) in COMMON {
+                                                if ui.selectable_label(p.fps_num == n && p.fps_den == dd, l).clicked() {
+                                                    p.fps_num = n;
+                                                    p.fps_den = dd;
+                                                }
+                                            }
+                                        });
+                                }
+                                1 => {
+                                    ui.label("整数 FPS 値");
+                                    let mut v = (p.fps_num / p.fps_den.max(1)).max(1);
+                                    if ui.add(egui::DragValue::new(&mut v).range(1..=120)).changed() || p.fps_den != 1 {
+                                        p.fps_num = v;
+                                        p.fps_den = 1;
+                                    }
+                                }
+                                _ => {
+                                    ui.label("分数 FPS 値");
+                                    ui.horizontal(|ui| {
+                                        ui.label("分子");
+                                        ui.add(egui::DragValue::new(&mut p.fps_num).range(1..=1_000_000));
+                                        ui.label("分母");
+                                        ui.add(egui::DragValue::new(&mut p.fps_den).range(1..=1_000_000));
+                                    });
+                                }
+                            }
                             ui.end_row();
                             ui.label("");
                             ui.label("※ 映像設定は出力中でなければすぐに反映されます（出力中は再起動後）");
