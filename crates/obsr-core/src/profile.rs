@@ -80,6 +80,8 @@ pub struct Profile {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub replay_buffer_seconds: u32,
+    /// RecRBSize (MB)
+    pub replay_buffer_mb: u32,
     pub stream_server: String,
     pub stream_key: String,
     /// service.json "type": rtmp_common, rtmp_custom or whip_custom
@@ -133,6 +135,7 @@ impl Default for Profile {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             replay_buffer_seconds: 20,
+            replay_buffer_mb: 512,
             stream_server: String::new(),
             stream_key: String::new(),
             filename_format: DEFAULT_FILENAME_FORMAT.into(),
@@ -384,6 +387,7 @@ impl Profile {
                 .unwrap_or(&p.stream_encoder)
                 .to_string();
             p.replay_buffer_seconds = ini.get_u32("SimpleOutput", "RecRBTime").unwrap_or(20);
+            p.replay_buffer_mb = ini.get_u32("SimpleOutput", "RecRBSize").unwrap_or(512);
         } else {
             p.rec_path = ini.get("AdvOut", "RecFilePath").unwrap_or("").to_string();
             p.rec_format = ini
@@ -400,6 +404,7 @@ impl Profile {
                 .unwrap_or("none")
                 .to_string();
             p.replay_buffer_seconds = ini.get_u32("AdvOut", "RecRBTime").unwrap_or(20);
+            p.replay_buffer_mb = ini.get_u32("AdvOut", "RecRBSize").unwrap_or(512);
         }
         if let Some(svc) = service {
             p.stream_server = svc
@@ -448,6 +453,7 @@ impl Profile {
         ini.set("SimpleOutput", "ABitrate", self.audio_bitrate_kbps);
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
+        ini.set("SimpleOutput", "RecRBSize", self.replay_buffer_mb);
         ini.set("Output", "DelayEnable", self.delay_enable);
         ini.set("Output", "FilenameFormatting", &self.filename_format);
         ini.set("Output", "OverwriteIfExists", self.overwrite_if_exists);

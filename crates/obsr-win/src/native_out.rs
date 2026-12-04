@@ -223,11 +223,14 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
     };
     let hw = true;
     let target = match &cfg.target {
-        Target::Stream { url } => url.starts_with("rtmp://") || url.starts_with("rtmps://"),
+        Target::Stream { url } | Target::DelayedStream { url, .. } => {
+            crate::ffmpeg_out::is_rtmp(url)
+        }
+        Target::Replay { .. } => true,
         Target::File { format, .. } => {
             matches!(
                 format.as_str(),
-                "mp4" | "mkv" | "mov" | "flv" | "ts" | "mpegts"
+                "mp4" | "mkv" | "mov" | "flv" | "ts" | "mpegts" | "hybrid_mp4" | "fragmented_mp4"
             )
         }
         _ => false,

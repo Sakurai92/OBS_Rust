@@ -125,10 +125,9 @@ pub enum Target {
     File { path: PathBuf, format: String },
     /// rtmp://, rtmps:// or srt:// URL (key already appended for RTMP).
     Stream { url: String },
-    /// Replay buffer: rolling 1-second MPEG-TS segments in `dir`
-    /// (port of replay-buffer behaviour of obs-ffmpeg-mux.c; MEMORY: kept on
-    /// disk instead of an in-RAM packet queue).
-    Segments { dir: PathBuf, wrap: u32 },
+    /// Replay buffer: encoded packets kept in memory for `seconds` /
+    /// `max_mb` (RecRBTime / RecRBSize), saved on request (replay_buffer).
+    Replay { seconds: u32, max_mb: u32 },
     /// Stream with delay (port of obs-output-delay.c): encoded MPEG-TS is
     /// held for `delay_sec` before a relay ffmpeg sends it to `url`.
     DelayedStream { url: String, delay_sec: u32 },
@@ -346,24 +345,20 @@ impl OutputConfig {
             Target::File { path, format } => {
                 a.extend(file_mux_args(path, format));
             }
-            Target::Segments { dir, wrap } => {
+            Target::Replay { .. } => {
                 a.extend(
-                    [
-                        "-f",
-                        "segment",
-                        "-segment_time",
-                        "1",
-                        "-segment_format",
-                        "mpegts",
-                        "-segment_wrap",
-                        &wrap.to_string(),
-                        "-reset_timestamps",
-                        "1",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
+                    ["-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"]
+                        .iter()
+                        .map(|s| s.to_string()),
                 );
-                a.push(dir.join("seg%05d.ts").display().to_string());
+            }
+            Target::DelayedStream { url, .. } if is_rtmp(url) => {
+                // packets held in memory, then our RTMP client (obs-output-delay)
+                a.extend(
+                    ["-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"]
+                        .iter()
+                        .map(|s| s.to_string()),
+                );
             }
             Target::DelayedStream { .. } => {
                 a.extend(["-f", "mpegts", "pipe:1"].iter().map(|s| s.to_string()));
@@ -440,6 +435,10 @@ pub struct FfmpegOutput {
     pub progress: Arc<Progress>,
     /// own RTMP client (rtmp:// streams): bytes sent, dropped frames
     pub rtmp: Option<Arc<obsr_core::rtmp::Stats>>,
+    /// replay buffer packets (Target::Replay)
+    pub replay: Option<Arc<parking_lot::Mutex<obsr_core::replay::ReplayBuffer>>>,
+    /// stream delay: drop the held packets instead of sending them on stop
+    pub delay_cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Output statistics reported by ffmpeg (-progress).
@@ -500,18 +499,17 @@ impl FfmpegOutput {
         let port = listener.local_addr()?.port();
         let mut cmd = Command::new(&cfg.ffmpeg);
         let delayed = match &cfg.target {
-            Target::DelayedStream { url, delay_sec } => Some((url.clone(), *delay_sec)),
-            _ => None,
-        };
-        let rtmp_url = match &cfg.target {
-            Target::Stream { url } if url.starts_with("rtmp://") || url.starts_with("rtmps://") => {
-                Some(url.clone())
+            Target::DelayedStream { url, delay_sec } if !is_rtmp(url) => {
+                Some((url.clone(), *delay_sec))
             }
             _ => None,
         };
+        let flv_out = matches!(&cfg.target,
+            Target::Stream { url } | Target::DelayedStream { url, .. } if is_rtmp(url))
+            || matches!(cfg.target, Target::Replay { .. });
         cmd.args(cfg.args(port))
             .stdin(Stdio::piped())
-            .stdout(if delayed.is_some() || rtmp_url.is_some() {
+            .stdout(if delayed.is_some() || flv_out {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -551,20 +549,13 @@ impl FfmpegOutput {
         if let (Some((url, delay)), Some(out)) = (delayed, child.stdout.take()) {
             spawn_delay_relay(&cfg.ffmpeg, url, delay, out)?;
         }
-        let rtmp = match (rtmp_url, child.stdout.take()) {
-            (Some(url), Some(out)) => {
-                let st = Arc::new(obsr_core::rtmp::Stats::default());
-                let st2 = st.clone();
-                std::thread::Builder::new()
-                    .name("rtmp-stream".into())
-                    .spawn(move || {
-                        if let Err(e) = obsr_core::rtmp::Publisher::run(&url, out, st2) {
-                            log::warn!("rtmp: {e}");
-                        }
-                    })?;
-                Some(st)
-            }
+        let route = match (flv_out, child.stdout.take()) {
+            (true, Some(out)) => route_flv(&cfg.target, out)?,
             _ => None,
+        };
+        let (rtmp, replay, delay_cancel) = match route {
+            Some(r) => (r.rtmp, r.replay, r.cancel),
+            None => (None, None, None),
         };
         let stdin = child.stdin.take();
         // ffmpeg connects to the audio socket as its first input.
@@ -604,6 +595,8 @@ impl FfmpegOutput {
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             rtmp,
+            replay,
+            delay_cancel,
             progress,
         }))
     }
@@ -616,25 +609,9 @@ impl FfmpegOutput {
         gpu: Option<&crate::d3d::Device>,
     ) -> Result<Arc<Self>, String> {
         let progress = Arc::new(Progress::default());
+        let mut replay = None;
+        let mut delay_cancel = None;
         let (sink, child, rtmp): (Box<dyn Write + Send>, Option<Child>, _) = match &cfg.target {
-            Target::Stream { url } => {
-                let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
-                let st = Arc::new(obsr_core::rtmp::Stats::default());
-                let (st2, url) = (st.clone(), url.clone());
-                std::thread::Builder::new()
-                    .name("rtmp-stream".into())
-                    .spawn(move || {
-                        if let Err(e) = obsr_core::rtmp::Publisher::run(&url, r, st2) {
-                            log::warn!("rtmp: {e}");
-                        }
-                    })
-                    .map_err(|e| e.to_string())?;
-                (
-                    Box::new(BufWriter::with_capacity(256 * 1024, w)),
-                    None,
-                    Some(st),
-                )
-            }
             Target::File { path, format } => {
                 let mut cmd = Command::new(&cfg.ffmpeg);
                 cmd.args([
@@ -673,7 +650,19 @@ impl FfmpegOutput {
                     None,
                 )
             }
-            _ => return Err("target".into()),
+            t => {
+                let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
+                let route = route_flv(t, r)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("target")?;
+                replay = route.replay;
+                delay_cancel = route.cancel;
+                (
+                    Box::new(BufWriter::with_capacity(256 * 1024, w)),
+                    None,
+                    route.rtmp,
+                )
+            }
         };
         let native = match crate::native_out::Native::new(cfg, sink, gpu) {
             Ok(n) => n,
@@ -723,6 +712,8 @@ impl FfmpegOutput {
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             rtmp,
+            replay,
+            delay_cancel,
             progress,
         }))
     }
@@ -842,7 +833,8 @@ impl FfmpegOutput {
                 let Some(child) = me.child.as_mut() else {
                     // native stream: give the RTMP thread time to send the tail
                     if let Some(r) = &me.rtmp {
-                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        let deadline = std::time::Instant::now()
+                            + Duration::from_secs(if me.delay_cancel.is_some() { 3600 } else { 5 });
                         while !r.finished.load(Ordering::Relaxed)
                             && std::time::Instant::now() < deadline
                         {
@@ -867,6 +859,126 @@ impl FfmpegOutput {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+pub fn is_rtmp(url: &str) -> bool {
+    url.starts_with("rtmp://") || url.starts_with("rtmps://")
+}
+
+/// Where an encoded FLV stream goes (shared by the ffmpeg and in-process
+/// encoders): replay memory buffer, delayed RTMP, or RTMP.
+struct FlvRoute {
+    rtmp: Option<Arc<obsr_core::rtmp::Stats>>,
+    replay: Option<Arc<parking_lot::Mutex<obsr_core::replay::ReplayBuffer>>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Spawns the consumers for `target` reading FLV from `src`; None when the
+/// target does not take FLV here.
+fn route_flv(
+    target: &Target,
+    src: impl std::io::Read + Send + 'static,
+) -> std::io::Result<Option<FlvRoute>> {
+    let publish = |url: String,
+                   r: Box<dyn std::io::Read + Send>|
+     -> std::io::Result<Arc<obsr_core::rtmp::Stats>> {
+        let st = Arc::new(obsr_core::rtmp::Stats::default());
+        let st2 = st.clone();
+        std::thread::Builder::new()
+            .name("rtmp-stream".into())
+            .spawn(move || {
+                if let Err(e) = obsr_core::rtmp::Publisher::run(&url, r, st2) {
+                    log::warn!("rtmp: {e}");
+                }
+            })?;
+        Ok(st)
+    };
+    Ok(Some(match target {
+        Target::Stream { url } if is_rtmp(url) => FlvRoute {
+            rtmp: Some(publish(url.clone(), Box::new(src))?),
+            replay: None,
+            cancel: None,
+        },
+        Target::DelayedStream { url, delay_sec } if is_rtmp(url) => {
+            let (r, w) = std::io::pipe()?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (c2, d) = (cancel.clone(), Duration::from_secs(*delay_sec as u64));
+            std::thread::Builder::new()
+                .name("stream delay".into())
+                .spawn(move || {
+                    if let Err(e) = obsr_core::replay::delay_flv(src, w, d, c2) {
+                        log::warn!("stream delay: {e}");
+                    }
+                })?;
+            FlvRoute {
+                rtmp: Some(publish(url.clone(), Box::new(r))?),
+                replay: None,
+                cancel: Some(cancel),
+            }
+        }
+        Target::Replay { seconds, max_mb } => {
+            let buf = Arc::new(parking_lot::Mutex::new(
+                obsr_core::replay::ReplayBuffer::new(*seconds, *max_mb),
+            ));
+            let b2 = buf.clone();
+            std::thread::Builder::new()
+                .name("replay buffer".into())
+                .spawn(move || {
+                    let mut r = obsr_core::rtmp::FlvReader::new(src);
+                    while let Ok(t) = r.next_tag() {
+                        b2.lock().push(t);
+                    }
+                })?;
+            FlvRoute {
+                rtmp: None,
+                replay: Some(buf),
+                cancel: None,
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Writes a replay snapshot to `out` through an ffmpeg copy muxer
+/// (obs-ffmpeg-mux). Blocking.
+pub fn save_flv(
+    ffmpeg: &std::path::Path,
+    flv: &[u8],
+    out: &std::path::Path,
+    format: &str,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "flv",
+        "-i",
+        "pipe:0",
+        "-c",
+        "copy",
+    ])
+    .args(file_mux_args(out, format))
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut i) = child.stdin.take() {
+        i.write_all(flv).map_err(|e| e.to_string())?;
+    }
+    let o = child.wait_with_output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
     }
 }
 
@@ -979,68 +1091,6 @@ fn spawn_delay_relay(
         let _ = relay.wait();
     });
     Ok(())
-}
-
-/// Save the newest `seconds` of replay segments to `out` (stream copy).
-/// Runs ffmpeg's concat demuxer; blocking.
-pub fn save_replay(
-    ffmpeg: &std::path::Path,
-    dir: &std::path::Path,
-    seconds: u32,
-    out: &std::path::Path,
-) -> Result<(), String> {
-    let mut segs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter(|e| e.path().extension().map(|x| x == "ts").unwrap_or(false))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    segs.sort();
-    // the newest segment is still being written: include it, ffmpeg copies what exists
-    let take = (seconds as usize + 1).min(segs.len());
-    if take == 0 {
-        return Err("リプレイバッファにまだデータがありません".into());
-    }
-    let list: String = segs[segs.len() - take..]
-        .iter()
-        .map(|(_, p)| {
-            format!(
-                "file '{}'\n",
-                p.display().to_string().replace('\'', "'\\''")
-            )
-        })
-        .collect();
-    let list_path = dir.join("concat.txt");
-    std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-    ])
-    .arg(&list_path)
-    .args(["-c", "copy"])
-    .arg(out)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let st = cmd.status().map_err(|e| e.to_string())?;
-    if st.success() {
-        Ok(())
-    } else {
-        Err(format!("ffmpeg が失敗しました ({st})"))
-    }
 }
 
 /// Find ffmpeg: next to the executable, then PATH.
@@ -1211,7 +1261,10 @@ mod delay_tests {
                 out.write_video(&[y.clone(), uv.clone()]);
             }
             a.join().unwrap();
+            let rb = out.replay.clone();
             out.stop();
+            std::thread::sleep(Duration::from_millis(500));
+            rb.and_then(|r| r.lock().snapshot())
         };
         let flv = dir.join("delayed.flv");
         let t0 = std::time::Instant::now();
@@ -1219,6 +1272,16 @@ mod delay_tests {
             url: flv.display().to_string(),
             delay_sec: 1,
         });
+        // replay buffer: packets in memory, saved through the copy muxer
+        std::thread::sleep(Duration::from_millis(200));
+        let snap = run(Target::Replay {
+            seconds: 2,
+            max_mb: 64,
+        })
+        .expect("replay snapshot");
+        let replay = dir.join("replay.mkv");
+        save_flv(std::path::Path::new("ffmpeg"), &snap, &replay, "mkv").unwrap();
+        assert!(std::fs::metadata(&replay).unwrap().len() > 1000);
         // relay finishes after the delay
         for _ in 0..100 {
             if std::fs::metadata(&flv)
@@ -1232,15 +1295,5 @@ mod delay_tests {
         }
         std::thread::sleep(Duration::from_millis(1500));
         assert!(std::fs::metadata(&flv).unwrap().len() > 1000);
-
-        let seg = dir.join("seg");
-        std::fs::create_dir_all(&seg).unwrap();
-        run(Target::Segments {
-            dir: seg.clone(),
-            wrap: 10,
-        });
-        let replay = dir.join("replay.mkv");
-        save_replay(std::path::Path::new("ffmpeg"), &seg, 5, &replay).unwrap();
-        assert!(std::fs::metadata(&replay).unwrap().len() > 1000);
     }
 }

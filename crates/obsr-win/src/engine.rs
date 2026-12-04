@@ -291,19 +291,13 @@ impl EngineHandle {
                     (Target::Stream { url }, None)
                 }
             }
-            OutputKind::ReplayBuffer => {
-                let dir = replay_dir();
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| format!("リプレイ用フォルダを作れません: {e}"))?;
-                (
-                    Target::Segments {
-                        dir,
-                        wrap: p.replay_buffer_seconds.max(1) + 3,
-                    },
-                    None,
-                )
-            }
+            OutputKind::ReplayBuffer => (
+                Target::Replay {
+                    seconds: p.replay_buffer_seconds.max(1),
+                    max_mb: p.replay_buffer_mb.max(1),
+                },
+                None,
+            ),
         };
         let cfg = OutputConfig {
             ffmpeg: find_ffmpeg(),
@@ -455,14 +449,22 @@ impl EngineHandle {
         } else {
             PathBuf::from(&p.rec_path)
         };
-        let out = output_path(&p, &dir, &p.replay_prefix, &p.replay_suffix, "mkv");
+        let fmt = p.rec_format.clone();
+        let ext = OutputConfig::file_extension(&fmt);
+        let out = output_path(&p, &dir, &p.replay_prefix, &p.replay_suffix, ext);
+        let flv = self
+            .shared
+            .outputs
+            .lock()
+            .get(&OutputKind::ReplayBuffer)
+            .and_then(|o| o.out.replay.clone())
+            .and_then(|r| r.lock().snapshot())
+            .ok_or("リプレイバッファにまだデータがありません")?;
         let o2 = out.clone();
         *self.shared.last_replay.lock() = Some(out.clone());
-        let secs = p.replay_buffer_seconds.max(1);
         let sh = self.shared.clone();
         std::thread::spawn(move || {
-            if let Err(e) = crate::ffmpeg_out::save_replay(&find_ffmpeg(), &replay_dir(), secs, &o2)
-            {
+            if let Err(e) = crate::ffmpeg_out::save_flv(&find_ffmpeg(), &flv, &o2, &fmt) {
                 sh.stats.lock().last_error = Some(format!("リプレイの保存に失敗: {e}"));
             }
         });
@@ -575,10 +577,6 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     let out = o.out;
     std::thread::spawn(move || out.stop());
     o.path
-}
-
-fn replay_dir() -> PathBuf {
-    std::env::temp_dir().join("obs-rust-replay")
 }
 
 fn default_video_dir() -> PathBuf {
