@@ -58,7 +58,7 @@ pub fn connected() -> bool {
     !state().lock().auth.refresh_token.is_empty()
 }
 
-fn open_url(u: &str) {
+pub(super) fn open_url(u: &str) {
     let _ = std::process::Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", u])
         .spawn();

@@ -15,6 +15,8 @@ pub struct Service {
     pub max_audio_bitrate: Option<u32>,
     /// "rtmp", "whip", "srt", ...
     pub protocol: Option<String>,
+    /// "stream_key_link": page where the user gets the stream key
+    pub stream_key_link: Option<String>,
 }
 
 pub fn parse(json: &str) -> Vec<Service> {
@@ -54,6 +56,7 @@ pub fn parse(json: &str) -> Vec<Service> {
                         max_video_bitrate: num("max video bitrate"),
                         max_audio_bitrate: num("max audio bitrate"),
                         protocol: s.get("protocol").and_then(|x| x.as_str()).map(String::from),
+                        stream_key_link: s.get("stream_key_link").and_then(|x| x.as_str()).map(String::from),
                     })
                 })
                 .collect()

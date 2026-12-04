@@ -142,6 +142,8 @@ pub struct Profile {
     pub ff: FfOutput,
     /// [AdvOut] Rescale / RescaleRes and RecRescale / RecRescaleRes
     pub stream_rescale: Option<(u32, u32)>,
+    /// [Stream1] IgnoreRecommended
+    pub ignore_recommended: bool,
     pub rec_rescale: Option<(u32, u32)>,
 }
 
@@ -318,6 +320,7 @@ impl Default for Profile {
             track_names: Default::default(),
             ff: FfOutput::default(),
             stream_rescale: None,
+            ignore_recommended: false,
             rec_rescale: None,
             rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
@@ -466,6 +469,10 @@ impl Profile {
             Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
         };
         p.stream_rescale = res("Rescale", "RescaleRes");
+        p.ignore_recommended = ini
+            .get("Stream1", "IgnoreRecommended")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
         p.rec_rescale = res("RecRescale", "RecRescaleRes");
         {
             let a = "AdvOut";
@@ -712,6 +719,7 @@ impl Profile {
         ini.set("Output", "DynamicBitrate", self.dynamic_bitrate);
         ini.set("AdvOut", "TrackIndex", self.stream_track);
         ini.set("AdvOut", "RecTracks", self.rec_tracks);
+        ini.set("Stream1", "IgnoreRecommended", self.ignore_recommended);
         for (on, r, v) in [("Rescale", "RescaleRes", self.stream_rescale), ("RecRescale", "RecRescaleRes", self.rec_rescale)] {
             ini.set("AdvOut", on, v.is_some());
             if let Some((w, h)) = v {

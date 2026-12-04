@@ -4655,8 +4655,17 @@ impl App {
                                             }
                                         }
                                     });
+                                if sv.max_video_bitrate.is_some() || sv.max_audio_bitrate.is_some() {
+                                    ui.end_row();
+                                    ui.label("");
+                                    ui.checkbox(&mut p.ignore_recommended, "配信サービスの推奨設定を無視する");
+                                }
                                 if let Some(max) = sv.max_video_bitrate {
-                                    if p.video_bitrate_kbps > max {
+                                    if !p.ignore_recommended {
+                                        // OBS caps the bitrate to the service maximum
+                                        p.video_bitrate_kbps = p.video_bitrate_kbps.min(max);
+                                        p.stream_tuning.bitrate = p.stream_tuning.bitrate.min(max);
+                                    } else if p.video_bitrate_kbps > max {
                                         ui.end_row();
                                         ui.label("");
                                         ui.colored_label(
@@ -4664,6 +4673,9 @@ impl App {
                                             format!("推奨の最大映像ビットレートは {max} Kbps です"),
                                         );
                                     }
+                                }
+                                if let (Some(max), false) = (sv.max_audio_bitrate, p.ignore_recommended) {
+                                    p.audio_bitrate_kbps = p.audio_bitrate_kbps.min(max);
                                 }
                             } else {
                                 ui.add(
@@ -4678,11 +4690,27 @@ impl App {
                             } else {
                                 "ストリームキー"
                             });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut p.stream_key)
-                                    .password(true)
-                                    .desired_width(320.0),
-                            );
+                            {
+                                let link = svc.and_then(|sv| sv.stream_key_link.clone());
+                                let id = egui::Id::NULL.with("obsr_show_key");
+                                let mut show: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut p.stream_key)
+                                            .password(!show)
+                                            .desired_width(320.0),
+                                    );
+                                    if ui.button(if show { "非表示" } else { "表示" }).clicked() {
+                                        show = !show;
+                                    }
+                                    if let Some(l) = link {
+                                        if ui.button("ストリームキーを取得").clicked() {
+                                            youtube::open_url(&l);
+                                        }
+                                    }
+                                });
+                                ui.data_mut(|d| d.insert_temp(id, show));
+                            }
                             ui.end_row();
                             if p.stream_service_type == "rtmp_common"
                                 && youtube::is_youtube(&p.stream_service_name)
