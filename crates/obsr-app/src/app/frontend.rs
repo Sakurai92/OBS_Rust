@@ -161,7 +161,10 @@ impl App {
 
     /// Drop a source view no projector / dialog uses any more.
     pub(super) fn release_source_view(&mut self, name: &str) {
-        if self.src_proj.open.iter().any(|(_, n)| n == name) {
+        if self.src_proj.open.iter().any(|(_, n)| n == name)
+            || self.props.as_deref() == Some(name)
+            || self.filters_for.as_ref().map(|f| f.0.as_str()) == Some(name)
+        {
             return;
         }
         self.engine.shared.source_views.lock().remove(name);
@@ -258,6 +261,7 @@ impl App {
             self.src_proj.open.retain(|(i, _)| !closed.contains(i));
             let mut still: Vec<String> = self.src_proj.open.iter().map(|(_, n)| n.clone()).collect();
             still.extend(self.props.clone()); // properties preview
+            still.extend(self.filters_for.as_ref().map(|f| f.0.clone()));
             self.engine
                 .shared
                 .source_views

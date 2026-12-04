@@ -465,6 +465,8 @@ impl App {
         let mut vst_msg: Option<String> = None;
         let before = filters.clone();
         let mut open = true;
+        // OBS shows the filtered source above the filter properties
+        let preview = if has_video { self.source_view_tex(ctx, &name) } else { None };
         egui::Window::new(format!("'{name}' のフィルタ"))
             .open(&mut open)
             .default_width(640.0)
@@ -522,6 +524,13 @@ impl App {
                         }
                     });
                     let ui = &mut cols[1];
+                    if let Some((t, sz)) = preview {
+                        let w = ui.available_width();
+                        let h = (w * sz.y / sz.x.max(1.0)).min(220.0);
+                        let w = h * sz.x / sz.y.max(1.0);
+                        ui.add(egui::Image::new((t, egui::vec2(w, h))));
+                        ui.separator();
+                    }
                     if let Some(f) = filters.get_mut(sel) {
                         ui.horizontal(|ui| {
                             ui.label("名前");
@@ -611,6 +620,11 @@ impl App {
                 }
             });
         }
-        self.filters_for = if open { Some((name, sel)) } else { None };
+        if open {
+            self.filters_for = Some((name, sel));
+        } else {
+            self.filters_for = None;
+            self.release_source_view(&name);
+        }
     }
 }
