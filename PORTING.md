@@ -104,7 +104,11 @@
   FLV mux (`obsr-core/flv.rs`, flv-mux.c) → own RTMP client for streams,
   ffmpeg `-c copy` mux process for recordings (obs-ffmpeg-mux). Others still
   encode in ffmpeg.exe. `OBSR_FFMPEG_ENCODE` forces the ffmpeg path.
+- NVENC HEVC (Main / Main10 P010, BT.709/PQ/HLG tags) also runs in-process;
+  FLV carries it as Enhanced RTMP 'hvc1'. AV1, x264, QSV/AMF HEVC still use ffmpeg.
 - Media source: local files decode in-process via the MF source reader
   (`mf_media.rs`), real-time paced with looping. Network input, speed ≠ 100 %,
   deinterlacing and MF-unsupported files fall back to ffmpeg.exe
   (`OBSR_FFMPEG_DECODE` forces it).
+- Media controls (play/pause/stop/restart/seek) for in-process media sources:
+  UI bar under the preview and obs-websocket Get/SetMediaInput*/TriggerMediaInputAction.
