@@ -65,6 +65,10 @@ pub struct Profile {
     pub base_height: u32,
     pub output_width: u32,
     pub output_height: u32,
+    /// [Video] FPSType: 0 common, 1 integer, 2 fraction
+    pub fps_type: u32,
+    /// [Video] FPSCommon ("60", "59.94", "24 NTSC" ...)
+    pub fps_common: String,
     pub fps_num: u32,
     pub fps_den: u32,
     pub sample_rate: u32,
@@ -302,14 +306,16 @@ impl Default for Profile {
             base_height: 1080,
             output_width: 1920,
             output_height: 1080,
-            fps_num: 60,
+            fps_type: 0,
+            fps_common: "30".into(),
+            fps_num: 30,
             fps_den: 1,
             sample_rate: 48_000,
             monitoring_device: "default".into(),
             channels: 2,
             output_mode: "Simple".into(),
             rec_path: String::new(),
-            rec_format: "mkv".into(),
+            rec_format: "hybrid_mp4".into(),
             mux_custom: String::new(),
             simple_use_advanced: false,
             simple_preset_x264: "veryfast".into(),
@@ -606,7 +612,9 @@ impl Profile {
         p.base_height = ini.get_u32(v, "BaseCY").unwrap_or(p.base_height);
         p.output_width = ini.get_u32(v, "OutputCX").unwrap_or(p.base_width);
         p.output_height = ini.get_u32(v, "OutputCY").unwrap_or(p.base_height);
-        match ini.get_u32(v, "FPSType").unwrap_or(0) {
+        p.fps_type = ini.get_u32(v, "FPSType").unwrap_or(0).min(2);
+        p.fps_common = ini.get(v, "FPSCommon").unwrap_or("30").to_string();
+        match p.fps_type {
             1 => {
                 p.fps_num = ini.get_u32(v, "FPSInt").unwrap_or(30);
                 p.fps_den = 1;
@@ -616,7 +624,7 @@ impl Profile {
                 p.fps_den = ini.get_u32(v, "FPSDen").unwrap_or(1).max(1);
             }
             _ => {
-                let common = ini.get(v, "FPSCommon").unwrap_or("60");
+                let common = ini.get(v, "FPSCommon").unwrap_or("30");
                 (p.fps_num, p.fps_den) = match common {
                     "10" => (10, 1),
                     "20" => (20, 1),
@@ -626,8 +634,9 @@ impl Profile {
                     "48" => (48, 1),
                     "50" | "50 PAL" => (50, 1),
                     "59.94" => (60000, 1001),
-                    "30" => (30, 1),
-                    _ => (60, 1),
+                    "60" => (60, 1),
+                    // OBSBasic::GetFPSCommon: anything else is 30
+                    _ => (30, 1),
                 };
             }
         }
@@ -665,7 +674,7 @@ impl Profile {
             p.rec_format = ini
                 .get("SimpleOutput", "RecFormat2")
                 .or(ini.get("SimpleOutput", "RecFormat"))
-                .unwrap_or("mkv")
+                .unwrap_or("hybrid_mp4")
                 .to_string();
             p.video_bitrate_kbps = ini
                 .get_u32("SimpleOutput", "VBitrate")
@@ -691,11 +700,11 @@ impl Profile {
             p.rec_format = ini
                 .get("AdvOut", "RecFormat2")
                 .or(ini.get("AdvOut", "RecFormat"))
-                .unwrap_or("mkv")
+                .unwrap_or("hybrid_mp4")
                 .to_string();
             p.stream_encoder = ini
                 .get("AdvOut", "Encoder")
-                .unwrap_or("obs_nvenc_h264_tex")
+                .unwrap_or("obs_x264")
                 .to_string();
             p.rec_encoder = ini
                 .get("AdvOut", "RecEncoder")
@@ -742,7 +751,10 @@ impl Profile {
         ini.set("Video", "BaseCY", self.base_height);
         ini.set("Video", "OutputCX", self.output_width);
         ini.set("Video", "OutputCY", self.output_height);
-        ini.set("Video", "FPSType", 2);
+        // OBSBasicSettings::SaveVideoSettings writes every FPS key
+        ini.set("Video", "FPSType", self.fps_type);
+        ini.set("Video", "FPSCommon", &self.fps_common);
+        ini.set("Video", "FPSInt", (self.fps_num / self.fps_den.max(1)).max(1));
         ini.set("Video", "FPSNum", self.fps_num);
         ini.set("Video", "FPSDen", self.fps_den);
         ini.set("Audio", "SampleRate", self.sample_rate);

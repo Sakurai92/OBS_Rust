@@ -127,6 +127,18 @@ impl Paths {
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
         let mut p = Profile::from_ini(&ini, svc.as_ref());
+        // InitBasicConfigDefaults2: simple-mode encoders default to NVENC when
+        // an NVIDIA encoder is present, x264 otherwise
+        if p.output_mode != "Advanced" && ini.get("SimpleOutput", "StreamEncoder").is_none() {
+            let nv = obsr_win::mf_encode::h264_encoders()
+                .iter()
+                .any(|(n, hw)| *hw && n.to_ascii_uppercase().contains("NVIDIA"));
+            let d = if nv { "nvenc" } else { "x264" };
+            p.stream_encoder = d.into();
+            if ini.get("SimpleOutput", "RecEncoder").is_none() {
+                p.rec_encoder = d.into();
+            }
+        }
         let enc = |f: &str| {
             std::fs::read_to_string(self.profile_dir.join(f))
                 .ok()

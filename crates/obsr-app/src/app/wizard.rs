@@ -334,6 +334,9 @@ impl App {
                 p.base_height = w.base.1;
                 p.output_width = r.output.0;
                 p.output_height = r.output.1;
+                // AutoConfig::SaveSettings: FPSType 0 + FPSCommon
+                p.fps_type = 0;
+                p.fps_common = r.fps.to_string();
                 p.fps_num = r.fps;
                 p.fps_den = 1;
                 p.video_bitrate_kbps = r.video_kbps;

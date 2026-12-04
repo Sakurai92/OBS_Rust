@@ -230,6 +230,8 @@ impl EngineHandle {
                 let mut p = self.shared.profile.lock();
                 let u = |k: &str| d.get(k).and_then(|v| v.as_u64()).map(|v| v as u32);
                 if let (Some(n), Some(dn)) = (u("fpsNumerator"), u("fpsDenominator")) {
+                    // RequestHandler::SetVideoSettings: FPSType 2 (fraction)
+                    p.fps_type = 2;
                     p.fps_num = n;
                     p.fps_den = dn.max(1);
                 }

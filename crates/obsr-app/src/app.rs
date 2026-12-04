@@ -5315,35 +5315,47 @@ impl App {
                             });
                             ui.end_row();
                             // OBS FPSType: common / integer / fraction
-                            const COMMON: [(u32, u32, &str); 8] = [
-                                (60, 1, "60"), (30, 1, "30"), (60000, 1001, "59.94"), (30000, 1001, "29.97"),
-                                (50, 1, "50"), (25, 1, "25"), (48, 1, "48"), (24000, 1001, "23.976"),
+                            // OBSBasicSettings.ui fpsCommon (GetFPSCommon)
+                            const COMMON: [(u32, u32, &str); 10] = [
+                                (10, 1, "10"), (20, 1, "20"), (24000, 1001, "24 NTSC"), (25, 1, "25 PAL"),
+                                (30000, 1001, "29.97"), (30, 1, "30"), (48, 1, "48"), (50, 1, "50 PAL"),
+                                (60000, 1001, "59.94"), (60, 1, "60"),
                             ];
-                            let id = egui::Id::NULL.with("obsr_fps_type");
-                            let mut ft: u8 = ui.data(|d| d.get_temp(id)).unwrap_or(
-                                if COMMON.iter().any(|c| (c.0, c.1) == (p.fps_num, p.fps_den)) { 0 } else if p.fps_den == 1 { 1 } else { 2 },
-                            );
+                            let mut ft = p.fps_type.min(2);
+                            const TYPES: [&str; 3] = ["FPS 共通値", "FPS 整数値", "FPS 分数値"];
                             ui.label("FPS の種類");
                             egui::ComboBox::from_id_salt("fpst")
-                                .selected_text(["共通 FPS 値", "整数 FPS 値", "分数 FPS 値"][ft as usize])
+                                .selected_text(TYPES[ft as usize])
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut ft, 0, "共通 FPS 値");
-                                    ui.selectable_value(&mut ft, 1, "整数 FPS 値");
-                                    ui.selectable_value(&mut ft, 2, "分数 FPS 値");
+                                    for (i, t) in TYPES.iter().enumerate() {
+                                        ui.selectable_value(&mut ft, i as u32, *t);
+                                    }
                                 });
-                            ui.data_mut(|d| d.insert_temp(id, ft));
+                            if ft != p.fps_type {
+                                p.fps_type = ft;
+                                // switching type applies that type's value
+                                match ft {
+                                    0 => {
+                                        let c = COMMON.iter().find(|c| c.2 == p.fps_common).unwrap_or(&COMMON[5]);
+                                        (p.fps_num, p.fps_den) = (c.0, c.1);
+                                    }
+                                    1 => {
+                                        p.fps_num = (p.fps_num / p.fps_den.max(1)).clamp(1, 120);
+                                        p.fps_den = 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             ui.end_row();
                             match ft {
                                 0 => {
-                                    ui.label("共通 FPS 値");
+                                    ui.label("FPS 共通値");
                                     egui::ComboBox::from_id_salt("fps")
-                                        .selected_text(
-                                            COMMON.iter().find(|c| (c.0, c.1) == (p.fps_num, p.fps_den)).map(|c| c.2.to_string())
-                                                .unwrap_or_else(|| format!("{:.2}", p.fps_num as f64 / p.fps_den.max(1) as f64)),
-                                        )
+                                        .selected_text(p.fps_common.clone())
                                         .show_ui(ui, |ui| {
                                             for (n, dd, l) in COMMON {
-                                                if ui.selectable_label(p.fps_num == n && p.fps_den == dd, l).clicked() {
+                                                if ui.selectable_label(p.fps_common == l, l).clicked() {
+                                                    p.fps_common = l.to_string();
                                                     p.fps_num = n;
                                                     p.fps_den = dd;
                                                 }
@@ -5351,15 +5363,15 @@ impl App {
                                         });
                                 }
                                 1 => {
-                                    ui.label("整数 FPS 値");
-                                    let mut v = (p.fps_num / p.fps_den.max(1)).max(1);
+                                    ui.label("FPS 整数値");
+                                    let mut v = (p.fps_num / p.fps_den.max(1)).clamp(1, 120);
                                     if ui.add(egui::DragValue::new(&mut v).range(1..=120)).changed() || p.fps_den != 1 {
                                         p.fps_num = v;
                                         p.fps_den = 1;
                                     }
                                 }
                                 _ => {
-                                    ui.label("分数 FPS 値");
+                                    ui.label("FPS 分数値");
                                     ui.horizontal(|ui| {
                                         ui.label("分子");
                                         ui.add(egui::DragValue::new(&mut p.fps_num).range(1..=1_000_000));
