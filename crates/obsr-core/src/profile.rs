@@ -87,6 +87,8 @@ pub struct Profile {
     pub simple_x264_opts: String,
     /// RecRB: replay buffer enabled (button shown)
     pub replay_enabled: bool,
+    /// [General] OpenStatsOnStartup (profile basic.ini)
+    pub open_stats_on_startup: bool,
     /// FileNameWithoutSpace / RecFileNameWithoutSpace
     pub no_space_filename: bool,
     pub rec_encoder: String,
@@ -313,9 +315,10 @@ impl Default for Profile {
             simple_preset_x264: "veryfast".into(),
             simple_preset_nvenc: "p5".into(),
             simple_preset_qsv: "balanced".into(),
-            simple_preset_amd: "quality".into(),
+            simple_preset_amd: "balanced".into(),
             simple_x264_opts: String::new(),
             replay_enabled: false,
+            open_stats_on_startup: false,
             no_space_filename: false,
             rec_encoder: "nvenc".into(),
             stream_encoder: "nvenc".into(),
@@ -646,10 +649,11 @@ impl Profile {
         {
             let s = |k: &str, d: &str| ini.get("SimpleOutput", k).unwrap_or(d).to_string();
             p.simple_use_advanced = b("SimpleOutput", "UseAdvanced", false);
+            p.open_stats_on_startup = b("General", "OpenStatsOnStartup", false);
             p.simple_preset_x264 = s("Preset", "veryfast");
             p.simple_preset_nvenc = s("NVENCPreset2", "p5");
             p.simple_preset_qsv = s("QSVPreset", "balanced");
-            p.simple_preset_amd = s("AMDPreset", "quality");
+            p.simple_preset_amd = s("AMDPreset", "balanced");
             p.simple_x264_opts = s("x264Settings", "");
         }
         let simple = p.output_mode != "Advanced";
@@ -763,6 +767,7 @@ impl Profile {
         ini.set("AdvOut", "RecRBSize", self.replay_buffer_mb);
         ini.set("SimpleOutput", "MuxerCustom", &self.mux_custom);
         ini.set("SimpleOutput", "RecRB", self.replay_enabled);
+        ini.set("General", "OpenStatsOnStartup", self.open_stats_on_startup);
         ini.set("AdvOut", "RecRB", self.replay_enabled);
         ini.set("SimpleOutput", "UseAdvanced", self.simple_use_advanced);
         ini.set("SimpleOutput", "Preset", &self.simple_preset_x264);

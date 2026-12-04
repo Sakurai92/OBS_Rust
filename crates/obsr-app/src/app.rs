@@ -182,6 +182,8 @@ struct App {
     transform_edit: Option<i64>,
     /// Open projector windows (OBSProjector): true = program, false = preview.
     projectors: Vec<(u64, bool)>,
+    /// SwapScenesMode: scene to put in preview once the transition stops
+    pending_swap: Option<String>,
     src_proj: frontend::SourceProjectors,
     /// properties dialog: source name and its settings when opened (キャンセル)
     props_orig: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -272,6 +274,7 @@ impl App {
             name_prompt: None,
             transform_edit: None,
             projectors: Vec::new(),
+            pending_swap: None,
             src_proj: Default::default(),
             props_orig: None,
             ws_cfg: obsr_win::websocket::Config::default(),
@@ -1347,23 +1350,33 @@ impl App {
             (c.current_scene.clone(), c.current_program_scene.clone())
         };
         self.engine.transition_to(&ps);
+        // OBSBasic::TransitionToScene / TransitionStopped
         if self.general.swap_scenes_mode && !old.is_empty() && old != ps {
-            self.with_coll(|c| c.current_scene = old);
-            self.selected_item = None;
+            self.pending_swap = Some(old);
+        }
+    }
+
+    fn swap_tick(&mut self) {
+        if self.pending_swap.is_some()
+            && self.engine.transition_progress().is_none_or(|p| p >= 1.0)
+            && self.engine.tbar().is_none()
+        {
+            let old = self.pending_swap.take().unwrap();
+            if self.engine.shared.collection.lock().scene(&old).is_some() {
+                self.with_coll(|c| c.current_scene = old);
+                self.selected_item = None;
+            }
         }
     }
 
     fn studio_center(&mut self, ui: &mut egui::Ui, h: f32) {
+        self.swap_tick();
         ui.add_space(h * 0.25);
         let r = ui.add_sized([110.0, 28.0], egui::Button::new("トランジション"));
         if r.clicked() {
             self.studio_transition();
         }
-        r.context_menu(|ui| {
-            if ui.checkbox(&mut self.general.swap_scenes_mode, "シーンを入れ替える").changed() {
-                self.general.save();
-            }
-        });
+
         ui.add_space(8.0);
         ui.label("クイックトランジション");
         // OBS: collection "quick_transitions" [{id, name, duration, fade_to_black}]
@@ -1404,14 +1417,26 @@ impl App {
                 });
             });
         }
-        ui.menu_button("＋", |ui| {
-            for n in &names {
-                if ui.button(n).clicked() {
-                    let id = qts.iter().filter_map(|q| q["id"].as_i64()).max().unwrap_or(0) + 1;
-                    qts.push(serde_json::json!({"id": id, "name": n, "duration": 300, "fade_to_black": false}));
-                    ui.close();
+        ui.horizontal(|ui| {
+            ui.menu_button("＋", |ui| {
+                for n in &names {
+                    if ui.button(n).clicked() {
+                        let id = qts.iter().filter_map(|q| q["id"].as_i64()).max().unwrap_or(0) + 1;
+                        qts.push(serde_json::json!({"id": id, "name": n, "duration": 300, "fade_to_black": false}));
+                        ui.close();
+                    }
                 }
-            }
+            });
+            // OBSBasic::CreateProgramOptions configTransitions menu
+            ui.menu_button("⚙", |ui| {
+                if ui
+                    .checkbox(&mut self.general.swap_scenes_mode, "シーンを入れ替える")
+                    .on_hover_text("トランジション後に、直前の番組シーンをプレビューに入れ替えます")
+                    .changed()
+                {
+                    self.general.save();
+                }
+            });
         });
         if let Some(i) = remove {
             qts.remove(i);
@@ -4435,7 +4460,7 @@ impl App {
                                     egui::Checkbox::new(&mut g.keep_replay_when_stream_stops, "配信停止時もリプレイバッファを継続"),
                                 );
                                 ui.checkbox(&mut g.confirm_on_exit, "配信・録画中の終了時に確認する");
-                                ui.checkbox(&mut g.open_stats_on_startup, "起動時に統計ダイアログを開く");
+                                ui.checkbox(&mut p.open_stats_on_startup, "起動時に統計ダイアログを開く");
                             });
                             ui.end_row();
                             ui.label("システムトレイ");

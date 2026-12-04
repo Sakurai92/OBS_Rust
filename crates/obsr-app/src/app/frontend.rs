@@ -78,16 +78,19 @@ impl App {
             c.extra.remove("saved_projectors");
             return;
         }
+        // OBS ProjectorType: Source 0, Scene 1, Preview 2, StudioProgram 3,
+        // Multiview 4; monitor -1 = windowed
         let mut v: Vec<serde_json::Value> = self
             .projectors
             .iter()
-            .map(|(_, program)| serde_json::json!({"type": if *program { "Program" } else { "Preview" }}))
+            .map(|(_, program)| serde_json::json!({"type": if *program { 3 } else { 2 }, "monitor": -1}))
             .collect();
         if self.mv.open {
-            v.push(serde_json::json!({"type": "Multiview"}));
+            v.push(serde_json::json!({"type": 4, "monitor": -1}));
         }
         for (_, n) in &self.src_proj.open {
-            v.push(serde_json::json!({"type": "Source", "name": n}));
+            let ty = if c.scene(n).is_some() { 1 } else { 0 };
+            v.push(serde_json::json!({"type": ty, "name": n, "monitor": -1}));
         }
         c.extra.insert("saved_projectors".into(), v.into());
     }
@@ -107,15 +110,15 @@ impl App {
             .cloned()
             .unwrap_or_default();
         for p in list {
-            match p["type"].as_str().unwrap_or("") {
-                "Multiview" => self.mv.open = true,
-                "Source" => {
+            match p["type"].as_i64().unwrap_or(-1) {
+                4 => self.mv.open = true,
+                0 | 1 => {
                     if let Some(n) = p["name"].as_str() {
                         self.open_source_projector(n);
                     }
                 }
-                t @ ("Program" | "Preview") => {
-                    self.projectors.push((self.next_projector, t == "Program"));
+                t @ (2 | 3) => {
+                    self.projectors.push((self.next_projector, t == 3));
                     self.next_projector += 1;
                 }
                 _ => {}
@@ -135,7 +138,7 @@ impl App {
             if self.general.preview_program_mode {
                 self.set_studio(true);
             }
-            if self.general.open_stats_on_startup {
+            if self.engine.shared.profile.lock().open_stats_on_startup {
                 self.stats.open = true;
             }
             self.restore_projectors();
