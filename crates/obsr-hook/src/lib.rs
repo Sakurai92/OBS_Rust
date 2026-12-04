@@ -39,10 +39,14 @@ pub struct HookInfo {
     /// diagnostics: last hook step reached and its HRESULT
     pub step: u32,
     pub hresult: i32,
+    /// game capture "limit_framerate": minimum microseconds between captured
+    /// frames (0 = every present), written by the capture side
+    pub min_interval_us: u32,
+    pub _pad: u32,
 }
 
 pub const HOOK_MAGIC: u32 = 0x4F42_5352; // "OBSR"
-pub const HOOK_VERSION: u32 = 2;
+pub const HOOK_VERSION: u32 = 3;
 pub const KIND_SHTEX: u32 = 0;
 pub const KIND_SHMEM: u32 = 1;
 /// D3D12: a shared resource opened by name (`texture_name(pid, serial)`).

@@ -3609,6 +3609,21 @@ impl App {
                         if ui.checkbox(&mut t, "透過を許可").changed() {
                             s.insert("allow_transparency".into(), t.into());
                         }
+                        let mut lf = s.get("limit_framerate").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ui.checkbox(&mut lf, "キャプチャのフレームレートを制限する").changed() {
+                            s.insert("limit_framerate".into(), lf.into());
+                        }
+                        let rates = [(0i64, "遅い"), (1, "通常 (推奨)"), (2, "速い"), (3, "最速")];
+                        let hr = s.get("hook_rate").and_then(|v| v.as_i64()).unwrap_or(1);
+                        egui::ComboBox::from_label("フックの頻度")
+                            .selected_text(rates.iter().find(|x| x.0 == hr).map(|x| x.1).unwrap_or(rates[1].1))
+                            .show_ui(ui, |ui| {
+                                for (v, l) in rates {
+                                    if ui.selectable_label(hr == v, l).clicked() {
+                                        s.insert("hook_rate".into(), v.into());
+                                    }
+                                }
+                            });
                     }
                     let cur = s.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let cur_label = cur.split(':').next().map(|t| t.replace("#3A", ":")).filter(|t| !t.is_empty()).unwrap_or_else(|| "（未選択）".into());

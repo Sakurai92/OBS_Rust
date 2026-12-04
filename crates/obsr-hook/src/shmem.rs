@@ -58,8 +58,28 @@ pub fn with_info<R>(f: impl FnOnce(&mut HookInfo) -> R) -> Option<R> {
 
 /// True while the capture side has read recently (else skip work).
 pub fn wanted() -> bool {
-    with_info(|i| tick().saturating_sub(unsafe { std::ptr::read_volatile(&i.keepalive) }) <= 3000)
-        .unwrap_or(false)
+    let Some((alive, iv)) = with_info(|i| unsafe {
+        (
+            tick().saturating_sub(std::ptr::read_volatile(&i.keepalive)) <= 3000,
+            std::ptr::read_volatile(&i.min_interval_us),
+        )
+    }) else {
+        return false;
+    };
+    if !alive {
+        return false;
+    }
+    if iv > 0 {
+        // limit_framerate: skip presents faster than the capture fps
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let Ok(mut l) = LAST.lock() else { return true };
+        let now = std::time::Instant::now();
+        if l.is_some_and(|t| now.duration_since(t).as_micros() < iv as u128 * 95 / 100) {
+            return false;
+        }
+        *l = Some(now);
+    }
+    true
 }
 
 struct Data {

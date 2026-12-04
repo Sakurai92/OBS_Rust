@@ -2101,7 +2101,23 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         Some(AnyCapture::Gdi(GdiCapture::start(h, cursor, client)))
                     }
                     (Some(CaptureTarget::Window(h)), "game_capture", _) => {
-                        Some(AnyCapture::Game(GameCapture::start(h, cursor)))
+                        let opts = crate::game_capture::GameOptions {
+                            min_interval_us: if settings
+                                .get("limit_framerate")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                            {
+                                let p = shared.profile.lock();
+                                (1_000_000u64 * p.fps_den.max(1) as u64 / p.fps_num.max(1) as u64) as u32
+                            } else {
+                                0
+                            },
+                            hook_rate: settings
+                                .get("hook_rate")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(1) as u8,
+                        };
+                        Some(AnyCapture::Game(GameCapture::start(h, cursor, opts)))
                     }
                     (Some(t), _, _) => wgc(t),
                     (None, _, _) => None,

@@ -171,10 +171,20 @@ struct Inner {
     fallback: Option<WgcCapture>,
 }
 
+/// game_capture options beyond the target (OBS properties).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GameOptions {
+    /// limit_framerate: minimum µs between hooked frames (0 = off)
+    pub min_interval_us: u32,
+    /// hook_rate 0 slow / 1 normal / 2 fast / 3 fastest
+    pub hook_rate: u8,
+}
+
 pub struct GameCapture {
     /// "any fullscreen application" mode: follow the foreground fullscreen window
     any: bool,
     cursor: bool,
+    opts: GameOptions,
     inner: Mutex<Inner>,
 }
 
@@ -184,11 +194,12 @@ fn tick() -> u64 {
 
 impl GameCapture {
     /// `hwnd` 0 = any fullscreen application.
-    pub fn start(hwnd: isize, cursor: bool) -> Self {
+    pub fn start(hwnd: isize, cursor: bool, opts: GameOptions) -> Self {
         let pid = window_pid(hwnd);
         Self {
             any: hwnd == 0,
             cursor,
+            opts,
             inner: Mutex::new(Inner {
                 data: None,
                 pid,
@@ -227,7 +238,13 @@ impl GameCapture {
             return None;
         }
         if g.shm.is_none() && now >= g.retry_at {
-            g.retry_at = now + std::time::Duration::from_secs(2);
+            g.retry_at = now
+                + std::time::Duration::from_millis(match self.opts.hook_rate {
+                    0 => 4000,
+                    2 => 1000,
+                    3 => 250,
+                    _ => 2000,
+                });
             g.shm = open_shm(g.pid);
             if g.shm.is_none() && !g.injected && g.pid != 0 && g.pid != std::process::id() {
                 g.injected = true; // one attempt, like OBS' inject-helper per hook
@@ -240,7 +257,10 @@ impl GameCapture {
         let mut hooked = None;
         if let Some(shm) = &g.shm {
             let info = unsafe { &mut *shm.view };
-            unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
+            unsafe {
+                std::ptr::write_volatile(&mut info.keepalive, tick());
+                std::ptr::write_volatile(&mut info.min_interval_us, self.opts.min_interval_us);
+            }
             let snap = unsafe { std::ptr::read_volatile(info) };
             if snap.magic == HOOK_MAGIC && snap.kind == KIND_SHTEX_NAMED && snap.serial != 0 {
                 hooked = Some(snap);
