@@ -6243,7 +6243,14 @@ fn generic_settings_editor(
 }
 
 /// Media controls bar for the selected media source (OBS MediaControls).
-pub(crate) fn media_controls(ui: &mut egui::Ui, m: &obsr_win::mf_media::MediaCtl) {
+/// Media controls (MediaControls): clicking the duration toggles the
+/// countdown display (MediaControlsCountdownTimer). Returns true when toggled.
+pub(crate) fn media_controls(
+    ui: &mut egui::Ui,
+    m: &obsr_win::mf_media::MediaCtl,
+    countdown: &mut bool,
+) -> bool {
+    let mut toggled = false;
     use obsr_win::mf_media::state;
     use std::sync::atomic::Ordering::Relaxed;
     let fmt = |ms: i64| {
@@ -6278,10 +6285,23 @@ pub(crate) fn media_controls(ui: &mut egui::Ui, m: &obsr_win::mf_media::MediaCtl
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             m.seek(cur as i64);
         }
-        ui.label(fmt(dur));
+        let t = if *countdown {
+            format!("-{}", fmt(dur - cur as i64))
+        } else {
+            fmt(dur)
+        };
+        if ui
+            .add(egui::Label::new(t).sense(egui::Sense::click()))
+            .on_hover_text("クリックで残り時間表示を切り替え")
+            .clicked()
+        {
+            *countdown = !*countdown;
+            toggled = true;
+        }
     });
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(250));
+    toggled
 }
 
 #[derive(Clone, Default)]

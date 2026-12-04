@@ -60,6 +60,7 @@ pub struct GeneralSettings {
     pub open_stats_on_startup: bool,
     pub multiview_mouse_switch: bool,
     pub swap_scenes_mode: bool,
+    pub media_countdown: bool,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -145,6 +146,7 @@ impl Default for GeneralSettings {
             open_stats_on_startup: false,
             multiview_mouse_switch: true,
             swap_scenes_mode: true,
+            media_countdown: false,
         }
     }
 }
@@ -238,6 +240,7 @@ impl GeneralSettings {
             open_stats_on_startup: b("General", "OpenStatsOnStartup", false),
             multiview_mouse_switch: b(w, "MultiviewMouseSwitch", true),
             swap_scenes_mode: b(w, "SwapScenesMode", true),
+            media_countdown: b(w, "MediaControlsCountdownTimer", false),
         }
     }
 
@@ -299,6 +302,7 @@ impl GeneralSettings {
         ini.set("General", "OpenStatsOnStartup", self.open_stats_on_startup);
         ini.set(w, "MultiviewMouseSwitch", self.multiview_mouse_switch);
         ini.set(w, "SwapScenesMode", self.swap_scenes_mode);
+        ini.set(w, "MediaControlsCountdownTimer", self.media_countdown);
     }
 
     pub fn apply_hotkey_focus(&self) {

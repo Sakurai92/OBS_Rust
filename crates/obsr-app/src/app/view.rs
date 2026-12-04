@@ -245,7 +245,9 @@ impl App {
                 match id.as_str() {
                     "ffmpeg_source" | "vlc_source" => {
                         if let Some(m) = self.engine.shared.media(&name) {
-                            super::media_controls(ui, &m);
+                            if super::media_controls(ui, &m, &mut self.general.media_countdown) {
+                                self.general.save();
+                            }
                         }
                     }
                     x if x.starts_with("text_") => {
