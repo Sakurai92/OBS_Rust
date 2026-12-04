@@ -231,6 +231,7 @@ unsafe fn install() -> windows::core::Result<()> {
     drop(dev);
     let _ = DestroyWindow(hwnd);
     // other APIs (OBS hooks every loaded API)
+    crate::d3d12::install();
     crate::gl::install();
     crate::d3d9::install();
     Ok(())

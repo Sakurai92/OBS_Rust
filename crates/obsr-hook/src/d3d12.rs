@@ -184,11 +184,93 @@ fn diag(step: u32, hr: windows::core::HRESULT) {
     });
 }
 
+type ExecFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, *const *mut std::ffi::c_void);
+static ORIG_EXEC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Queues(Vec<ID3D12CommandQueue>);
+unsafe impl Send for Queues {}
+/// Direct queues the app has submitted to (graphics-hook hooks
+/// ExecuteCommandLists for the same reason: a swap chain doesn't expose
+/// its queue).
+static QUEUES: Mutex<Queues> = Mutex::new(Queues(Vec::new()));
+
+unsafe extern "system" fn exec_hook(
+    this: *mut std::ffi::c_void,
+    n: u32,
+    lists: *const *mut std::ffi::c_void,
+) {
+    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&this) {
+        if q.GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT {
+            if let Ok(mut g) = QUEUES.lock() {
+                if !g.0.iter().any(|x| x.as_raw() == this) {
+                    if g.0.len() >= 8 {
+                        g.0.remove(0);
+                    }
+                    g.0.push(q.clone());
+                }
+            }
+        }
+    }
+    let orig: ExecFn = std::mem::transmute(ORIG_EXEC.load(std::sync::atomic::Ordering::Acquire));
+    orig(this, n, lists)
+}
+
+/// Hook ID3D12CommandQueue::ExecuteCommandLists (vtable slot 10) through
+/// a throw-away device and queue.
+pub unsafe fn install() {
+    let mut dev: Option<ID3D12Device> = None;
+    if D3D12CreateDevice(
+        None,
+        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+        &mut dev,
+    )
+    .is_err()
+    {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+            return;
+        };
+        let Ok(warp) = f.EnumWarpAdapter::<IDXGIAdapter>() else {
+            return;
+        };
+        if D3D12CreateDevice(
+            &warp,
+            windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+            &mut dev,
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+    let Some(dev) = dev else { return };
+    let Ok(q) = dev.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let vtbl = *(q.as_raw() as *const *mut usize);
+    crate::hook::patch(vtbl.add(10), exec_hook as *const () as usize, &ORIG_EXEC);
+}
+
 pub unsafe fn capture(sc: &IDXGISwapChain) {
     diag(10, windows::core::HRESULT(0));
-    let queue = match sc.GetDevice::<ID3D12CommandQueue>() {
-        Ok(q) => q,
+    let dev = match sc.GetDevice::<ID3D12Device>() {
+        Ok(d) => d,
         Err(e) => return diag(11, e.code()),
+    };
+    let queue = {
+        let Ok(g) = QUEUES.lock() else { return };
+        g.0.iter()
+            .rev()
+            .find(|q| {
+                let mut d: Option<ID3D12Device> = None;
+                q.GetDevice(&mut d).is_ok() && d.as_ref() == Some(&dev)
+            })
+            .cloned()
+    };
+    let Some(queue) = queue else {
+        return diag(14, windows::core::HRESULT(0));
     };
     let Ok(sc3) = sc.cast::<IDXGISwapChain3>() else {
         return;
