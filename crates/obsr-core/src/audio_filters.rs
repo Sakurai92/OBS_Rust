@@ -301,9 +301,10 @@ impl AudioFilter {
                     string(s, "method", "rnnoise").to_string()
                 };
                 Kind::Rnnoise(std::sync::Arc::new(parking_lot::Mutex::new(
-                    crate::noise_suppress::NoiseSuppress::new(
+                    crate::noise_suppress::NoiseSuppress::with_intensity(
                         &method,
                         num(s, "suppress_level", -30.0),
+                        num(s, "intensity", 1.0) as f32,
                         rate,
                     ),
                 )))

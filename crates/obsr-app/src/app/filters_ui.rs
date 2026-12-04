@@ -139,10 +139,14 @@ pub const SPECS: &[Spec] = &[
                 &[
                     ("speex", "Speex (低CPU, 低品質)"),
                     ("rnnoise", "RNNoise (高品質, 高CPU)"),
+                    ("denoiser", "NVIDIA ノイズ除去"),
+                    ("dereverb", "NVIDIA 室内エコー除去"),
+                    ("dereverb_denoiser", "NVIDIA ノイズ除去 + 室内エコー除去"),
                 ],
                 "rnnoise",
             ),
             P::Int("suppress_level", "抑制レベル (dB, Speex)", -60, 0, -30),
+            P::Num("intensity", "強度 (NVIDIA)", 0.0, 1.0, 1.0, 0.01),
         ],
     },
     Spec {

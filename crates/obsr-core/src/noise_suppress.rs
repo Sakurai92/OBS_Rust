@@ -5,14 +5,121 @@
 //!
 //! method "speex" (and the v1 filter) uses the same network, with the
 //! attenuation limited to `suppress_level` dB (Speex' noise floor knob).
-//! NVIDIA AFX methods need the Broadcast SDK and also fall back to RNNoise.
+//! NVIDIA methods ("denoiser", "dereverb", "dereverb_denoiser") load the
+//! NVIDIA Audio Effects SDK runtime (NVAudioEffects.dll) at run time like
+//! OBS' nvafx code; without it (or on non-RTX GPUs) they fall back to RNNoise.
 
 use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 
 const FRAME: usize = DenoiseState::FRAME_SIZE; // 480
 
+/// NVIDIA Audio Effects (nvAudioEffects.h), loaded dynamically.
+mod nvafx {
+    use std::ffi::{c_char, c_void, CString};
+    type Handle = *mut c_void;
+    type Status = i32;
+    pub struct Api {
+        _lib: libloading::Library,
+        create: unsafe extern "C" fn(*const c_char, *mut Handle) -> Status,
+        destroy: unsafe extern "C" fn(Handle) -> Status,
+        set_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> Status,
+        set_u32: unsafe extern "C" fn(Handle, *const c_char, u32) -> Status,
+        set_float: unsafe extern "C" fn(Handle, *const c_char, f32) -> Status,
+        get_u32: unsafe extern "C" fn(Handle, *const c_char, *mut u32) -> Status,
+        load: unsafe extern "C" fn(Handle) -> Status,
+        run: unsafe extern "C" fn(Handle, *const *const f32, *mut *mut f32, u32, u32) -> Status,
+    }
+
+    /// SDK folder: NVAFX_SDK_DIR or the default install path (OBS does the same).
+    pub fn sdk_dir() -> std::path::PathBuf {
+        std::env::var_os("NVAFX_SDK_DIR")
+            .map(Into::into)
+            .unwrap_or_else(|| r"C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK".into())
+    }
+
+    pub fn api() -> Option<&'static Api> {
+        static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = libloading::Library::new(sdk_dir().join("NVAudioEffects.dll")).ok()?;
+            macro_rules! sym {
+                ($n:literal) => {
+                    *lib.get(concat!($n, "\0").as_bytes()).ok()?
+                };
+            }
+            Some(Api {
+                create: sym!("NvAFX_CreateEffect"),
+                destroy: sym!("NvAFX_DestroyEffect"),
+                set_string: sym!("NvAFX_SetString"),
+                set_u32: sym!("NvAFX_SetU32"),
+                set_float: sym!("NvAFX_SetFloat"),
+                get_u32: sym!("NvAFX_GetU32"),
+                load: sym!("NvAFX_Load"),
+                run: sym!("NvAFX_Run"),
+                _lib: lib,
+            })
+        })
+        .as_ref()
+    }
+
+    pub struct Effect {
+        api: &'static Api,
+        h: Handle,
+        pub frame: usize,
+    }
+    unsafe impl Send for Effect {}
+
+    impl Effect {
+        /// `kind`: denoiser / dereverb / dereverb_denoiser; 48 kHz mono.
+        pub fn new(kind: &str, intensity: f32) -> Option<Effect> {
+            let api = api()?;
+            let c = |s: &str| CString::new(s).unwrap();
+            unsafe {
+                let mut h: Handle = std::ptr::null_mut();
+                if (api.create)(c(kind).as_ptr(), &mut h) != 0 || h.is_null() {
+                    return None;
+                }
+                let e = Effect { api, h, frame: 480 };
+                let model = super::nvafx::sdk_dir().join("models").join(format!("{kind}_48k.trtpkg"));
+                let ok = (api.set_string)(h, c("model_path").as_ptr(), c(&model.display().to_string()).as_ptr()) == 0
+                    && (api.set_u32)(h, c("sample_rate").as_ptr(), 48000) == 0
+                    && (api.set_u32)(h, c("num_streams").as_ptr(), 1) == 0
+                    && (api.set_float)(h, c("intensity_ratio").as_ptr(), intensity) == 0
+                    && (api.load)(h) == 0;
+                if !ok {
+                    return None;
+                }
+                let mut n = 0u32;
+                let mut e = e;
+                if (api.get_u32)(h, c("num_samples_per_input_frame").as_ptr(), &mut n) == 0 && n > 0 {
+                    e.frame = n as usize;
+                }
+                Some(e)
+            }
+        }
+        pub fn run(&mut self, input: &[f32], output: &mut [f32]) -> bool {
+            let i = [input.as_ptr()];
+            let mut o = [output.as_mut_ptr()];
+            unsafe { (self.api.run)(self.h, i.as_ptr(), o.as_mut_ptr(), input.len() as u32, 1) == 0 }
+        }
+    }
+    impl Drop for Effect {
+        fn drop(&mut self) {
+            unsafe {
+                (self.api.destroy)(self.h);
+            }
+        }
+    }
+}
+
+/// Whether the NVIDIA Audio Effects runtime is installed (shows the NVIDIA methods).
+pub fn nvafx_available() -> bool {
+    nvafx::api().is_some()
+}
+
 pub struct NoiseSuppress {
+    /// NVIDIA effect per channel (method denoiser / dereverb ...)
+    nv: Option<(String, f32, Vec<nvafx::Effect>)>,
     states: Vec<Box<DenoiseState<'static>>>,
     inq: Vec<VecDeque<f32>>,
     outq: Vec<VecDeque<f32>>,
@@ -25,8 +132,15 @@ impl NoiseSuppress {
     /// `suppress_level` is negative dB (speex), `rate` must be 48000 for
     /// processing; other rates pass through like an unsupported device.
     pub fn new(method: &str, suppress_level: f64, rate: u32) -> Self {
+        Self::with_intensity(method, suppress_level, 1.0, rate)
+    }
+
+    pub fn with_intensity(method: &str, suppress_level: f64, intensity: f32, rate: u32) -> Self {
         let floor = (method == "speex").then(|| 10f32.powf(suppress_level.min(0.0) as f32 / 20.0));
+        let nv = matches!(method, "denoiser" | "dereverb" | "dereverb_denoiser")
+            .then(|| (method.to_string(), intensity, Vec::new()));
         Self {
+            nv,
             states: Vec::new(),
             inq: Vec::new(),
             outq: Vec::new(),
@@ -40,6 +154,44 @@ impl NoiseSuppress {
             return;
         }
         let ch = planes.len();
+        if let Some((kind, intensity, fx)) = &mut self.nv {
+            while fx.len() < ch {
+                match nvafx::Effect::new(kind, *intensity) {
+                    Some(e) => fx.push(e),
+                    None => {
+                        log::warn!("NVIDIA {kind} unavailable; using RNNoise");
+                        self.nv = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((_, _, fx)) = &mut self.nv {
+            while self.inq.len() < ch {
+                self.inq.push(VecDeque::new());
+                let n = fx[self.inq.len() - 1].frame;
+                self.outq.push(std::iter::repeat(0.0).take(n).collect());
+            }
+            for (c, p) in planes.iter_mut().enumerate() {
+                let n = fx[c].frame;
+                self.inq[c].extend(p.iter().copied());
+                let mut inb = vec![0f32; n];
+                let mut outb = vec![0f32; n];
+                while self.inq[c].len() >= n {
+                    for (d, s) in inb.iter_mut().zip(self.inq[c].drain(..n)) {
+                        *d = s;
+                    }
+                    if !fx[c].run(&inb, &mut outb) {
+                        outb.copy_from_slice(&inb);
+                    }
+                    self.outq[c].extend(outb.iter().copied());
+                }
+                for s in p.iter_mut() {
+                    *s = self.outq[c].pop_front().unwrap_or(0.0);
+                }
+            }
+            return;
+        }
         while self.states.len() < ch {
             self.states.push(DenoiseState::new());
             self.inq.push(VecDeque::new());
