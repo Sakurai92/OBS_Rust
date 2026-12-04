@@ -177,9 +177,18 @@ unsafe fn copy(st: &mut State, bb: &ID3D12Resource) -> windows::core::Result<()>
 }
 
 /// Called from the DXGI Present hook for swap chains without a D3D11 device.
+fn diag(step: u32, hr: windows::core::HRESULT) {
+    crate::shmem::with_info(|i| {
+        i.step = step;
+        i.hresult = hr.0;
+    });
+}
+
 pub unsafe fn capture(sc: &IDXGISwapChain) {
-    let Ok(queue) = sc.GetDevice::<ID3D12CommandQueue>() else {
-        return;
+    diag(10, windows::core::HRESULT(0));
+    let queue = match sc.GetDevice::<ID3D12CommandQueue>() {
+        Ok(q) => q,
+        Err(e) => return diag(11, e.code()),
     };
     let Ok(sc3) = sc.cast::<IDXGISwapChain3>() else {
         return;
@@ -201,11 +210,13 @@ pub unsafe fn capture(sc: &IDXGISwapChain) {
         *g = None;
         match setup(&queue, &d, key) {
             Ok(s) => *g = Some(s),
-            Err(_) => return,
+            Err(e) => return diag(12, e.code()),
         }
     }
     let st = g.as_mut().unwrap();
-    if copy(st, &bb).is_ok() {
+    if let Err(e) = copy(st, &bb) {
+        diag(13, e.code());
+    } else {
         crate::shmem::with_info(|info| {
             std::ptr::write_volatile(&mut info.frame, info.frame.wrapping_add(1))
         });

@@ -36,6 +36,9 @@ pub struct HookInfo {
     pub serial: u32,
     /// which API is hooked: 1 d3d11/dxgi, 2 opengl, 3 d3d9, 4 d3d12
     pub api: u32,
+    /// diagnostics: last hook step reached and its HRESULT
+    pub step: u32,
+    pub hresult: i32,
 }
 
 pub const HOOK_MAGIC: u32 = 0x4F42_5352; // "OBSR"

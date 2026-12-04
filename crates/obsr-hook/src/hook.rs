@@ -43,6 +43,7 @@ unsafe fn capture(swap: *mut c_void) {
         tex: None,
         key: (0, 0, 0, 0),
     });
+    crate::shmem::with_info(|i| i.step = i.step.max(1));
     if !crate::shmem::wanted() {
         return;
     }
