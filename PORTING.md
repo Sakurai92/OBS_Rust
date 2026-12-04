@@ -7,7 +7,7 @@
 
 | OBS側 | Rust側 | 状態 | メモ |
 |---|---|---|---|
-| obs-scene.c（変換・バウンディングボックス・切り取り・ヒットテスト） | `obsr-core/scene.rs` | ✅ | `update_item_transform` / `calculate_bounds_data` を移植。グループの再サイズは未対応 |
+| obs-scene.c（変換・バウンディングボックス・切り取り・ヒットテスト） | `obsr-core/scene.rs` | ✅ | `update_item_transform` / `calculate_bounds_data` を移植。グループは子アイテムに合わせて再サイズ |
 | obs-scene.c（入れ子シーン） | `obsr-win/engine.rs` | ✅ | 深さ8まで |
 | obs-scene.c（グループ） | — | ✅ | 読み込み・描画・グループ化/解除 |
 | media-io/video-io.c | `obsr-core/video_io.rs` | ✅ | **省メモリ**: 生フレームキャッシュを使う時だけ確保 |
@@ -66,7 +66,7 @@
 | obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。window.obsstudio API（権限レベル・全関数）、フロントエンドイベント（obsSceneChanged 等）、対話ウィンドウ（マウス/ホイール/キー）、ページキャッシュ更新、OBSで音声を制御（専用ブラウザプロセス＋プロセス音声キャプチャ）。カスタムブラウザドック（user.ini ExtraBrowserDocks、操作可能）にも対応 |
 | obs-websocket v5 | ✅ | 認証・公式の全リクエスト・イベント・スクリーンショット |
 | obs-vst（VST 2.x） | ✅ | プラグイン選択・エディタ表示・チャンク保存 |
-| スクリプト（Lua / Python） | ✅ | LuaJIT（ffi・jit 利用可）と Python 3。ソース作成/削除/フィルタ/メディア制御/音声設定、シーンアイテム（配置・バウンディング・クロップ・ブレンド・順序・info2）、トランジション、プロファイル/コレクション、スタジオモード/T バー、録画一時停止/分割/チャプター、仮想カメラ、スクリーンショット、ダイアログ/プロジェクター、`obs_hotkey_register_frontend`/save/load（設定のホットキー欄に表示）。ソース種別の登録（`obs_register_source`）は未対応 |
+| スクリプト（Lua / Python） | ✅ | LuaJIT（ffi・jit 利用可）と Python 3。ソース作成/削除/フィルタ/メディア制御/音声設定、シーンアイテム（配置・バウンディング・クロップ・ブレンド・順序・info2）、トランジション、プロファイル/コレクション、スタジオモード/T バー、録画一時停止/分割/チャプター、仮想カメラ、スクリーンショット、ダイアログ/プロジェクター、`obs_hotkey_register_frontend`/save/load（設定のホットキー欄に表示）。ソース種別の登録（`obs_register_source`、video_render の gs 描画・画像読み込み）にも対応 |
 | ネイティブプラグイン（.dll）読込 | ➖ | libobs の C ABI 全体の再現が必要なため対象外 |
 | frontend-tools | ✅ | 出力タイマー・自動シーン切替（設定保存）・ログビューア・スクリプト |
 | 仮想カメラ | ✅ | OBS互換の共有メモリ `OBSVirtualCamVideo` に出力し、同梱の DirectShow モジュール `obsr_vcam.dll`/`obsr_vcam32.dll`（OBSと同じCLSID、NV12/I420/YUY2）を初回開始時に管理者権限の regsvr32 で登録。Windows 11 の Media Foundation 仮想カメラは未対応 |

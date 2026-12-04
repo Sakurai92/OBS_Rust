@@ -104,6 +104,9 @@ pub struct Profile {
     pub reconnect: bool,
     pub retry_delay: u32,
     pub max_retries: u32,
+    /// [Output] BindIP ("default" or an address) / LowLatencyEnable
+    pub bind_ip: String,
+    pub low_latency: bool,
     /// [Video] ColorFormat / ColorSpace / ColorRange
     pub color_format: String,
     pub color_space: String,
@@ -155,6 +158,8 @@ impl Default for Profile {
             reconnect: true,
             retry_delay: 2,
             max_retries: 25,
+            bind_ip: "default".into(),
+            low_latency: false,
             color_format: "NV12".into(),
             color_space: "709".into(),
             color_range: "Partial".into(),
@@ -300,6 +305,8 @@ impl Profile {
         p.reconnect = b(o, "Reconnect", true);
         p.retry_delay = ini.get_u32(o, "RetryDelay").unwrap_or(2);
         p.max_retries = ini.get_u32(o, "MaxRetries").unwrap_or(25);
+        p.bind_ip = ini.get(o, "BindIP").unwrap_or("default").to_string();
+        p.low_latency = b(o, "LowLatencyEnable", false);
         p.replay_prefix = ini
             .get("SimpleOutput", "RecRBPrefix")
             .unwrap_or("Replay")
@@ -505,6 +512,8 @@ impl Profile {
         ini.set("Output", "Reconnect", self.reconnect);
         ini.set("Output", "RetryDelay", self.retry_delay);
         ini.set("Output", "MaxRetries", self.max_retries);
+        ini.set("Output", "BindIP", &self.bind_ip);
+        ini.set("Output", "LowLatencyEnable", self.low_latency);
         ini.set("SimpleOutput", "RecRBPrefix", &self.replay_prefix);
         ini.set("SimpleOutput", "RecRBSuffix", &self.replay_suffix);
         ini.set("Video", "ColorFormat", &self.color_format);

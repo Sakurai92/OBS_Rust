@@ -574,8 +574,39 @@ fn send(c: &Conn, data: &[u8]) -> io::Result<()> {
     g.flush()
 }
 
+/// Advanced > Network (OBS: BindIP, LowLatencyEnable). None = default.
+pub static NETWORK: Mutex<(Option<std::net::IpAddr>, bool)> = Mutex::new((None, false));
+
+fn tcp_connect(host: &str, port: u16) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let (bind, low_latency) = *NETWORK.lock();
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "rtmp: host not found");
+    for addr in (host, port).to_socket_addrs()? {
+        if bind.is_some_and(|b| b.is_ipv4() != addr.is_ipv4()) {
+            continue;
+        }
+        let sock = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        if let Some(b) = bind {
+            sock.bind(&std::net::SocketAddr::new(b, 0).into())?;
+        }
+        if low_latency {
+            // small send buffer so congestion is seen (and frames dropped) early
+            let _ = sock.set_send_buffer_size(64 * 1024);
+        }
+        match sock.connect_timeout(&addr.into(), Duration::from_secs(10)) {
+            Ok(()) => return Ok(sock.into()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 fn open(u: &RtmpUrl) -> io::Result<Conn> {
-    let tcp = TcpStream::connect((u.host.as_str(), u.port))?;
+    let tcp = tcp_connect(&u.host, u.port)?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_millis(5)))?;
     let t: Box<dyn Transport> = if u.tls {

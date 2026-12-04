@@ -920,6 +920,10 @@ impl App {
 
     /// Stream reconnect (OBS: rtmp reconnect with RetryDelay / MaxRetries).
     fn reconnect_tick(&mut self) {
+        {
+            let p = self.engine.shared.profile.lock();
+            *obsr_core::rtmp::NETWORK.lock() = (p.bind_ip.parse().ok(), p.low_latency);
+        }
         let due = self.engine.shared.stats.lock().reconnect;
         if let Some((_, at)) = due {
             if self.engine.is_active(OutputKind::Streaming) {
@@ -4286,6 +4290,18 @@ impl App {
                                 ui.checkbox(&mut p.reconnect, "有効");
                                 ui.add_enabled(p.reconnect, egui::DragValue::new(&mut p.retry_delay).range(1..=30).prefix("再試行の遅延 ").suffix(" 秒"));
                                 ui.add_enabled(p.reconnect, egui::DragValue::new(&mut p.max_retries).range(1..=10000).prefix("最大再試行回数 "));
+                            });
+                            ui.end_row();
+                            ui.label("ネットワーク");
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("IP アドレスにバインド");
+                                    let mut ip = if p.bind_ip == "default" { String::new() } else { p.bind_ip.clone() };
+                                    if ui.add(egui::TextEdit::singleline(&mut ip).desired_width(140.0).hint_text("既定")).changed() {
+                                        p.bind_ip = if ip.trim().is_empty() { "default".into() } else { ip.trim().to_string() };
+                                    }
+                                });
+                                ui.checkbox(&mut p.low_latency, "低遅延モードを有効にする");
                             });
                             ui.end_row();
                         }
