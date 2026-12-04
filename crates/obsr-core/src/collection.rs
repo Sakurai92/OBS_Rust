@@ -451,6 +451,69 @@ impl SceneCollection {
         self.scenes.iter_mut().find(|s| s.name == name)
     }
 
+    /// Size of a group (its settings cx / cy, kept up to date by resize_group).
+    pub fn group_size(&self, name: &str) -> Option<(u32, u32)> {
+        let s = self.source(name)?;
+        Some((
+            s.setting_i64("cx")?.max(0) as u32,
+            s.setting_i64("cy")?.max(0) as u32,
+        ))
+    }
+
+    /// libobs resize_group: fit a group to the boxes of its items. The items
+    /// are moved so the top-left corner is at 0,0; returns that old corner
+    /// (in group space) and the new size when anything changed, so the
+    /// caller can move the group item to keep everything in place.
+    pub fn resize_group(
+        &mut self,
+        group: &str,
+        size_of: &dyn Fn(&SceneCollection, &str) -> (u32, u32),
+    ) -> Option<(Vec2, (u32, u32))> {
+        let sizes: Vec<(u32, u32)> = self
+            .scene(group)?
+            .items
+            .iter()
+            .map(|it| size_of(self, &it.source))
+            .collect();
+        let old = self.group_size(group);
+        let sc = self.scene_mut(group)?;
+        let (mut min, mut max) = (Vec2::new(f32::MAX, f32::MAX), Vec2::new(f32::MIN, f32::MIN));
+        for (it, &(w, h)) in sc.items.iter_mut().zip(&sizes) {
+            if it.needs_update(w, h) || it.box_scale == Vec2::ZERO {
+                it.update_transform(w, h);
+            }
+            for c in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let p = it.box_transform.apply(Vec2::new(c.0, c.1));
+                min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
+                max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
+            }
+        }
+        if sc.items.is_empty() {
+            min = Vec2::ZERO;
+            max = Vec2::ZERO;
+        }
+        let size = (
+            (max.x - min.x).ceil().max(0.0) as u32,
+            (max.y - min.y).ceil().max(0.0) as u32,
+        );
+        let moved = min.x.abs() > 0.001 || min.y.abs() > 0.001;
+        if !moved && old == Some(size) {
+            return None;
+        }
+        if moved {
+            for (it, &(w, h)) in sc.items.iter_mut().zip(&sizes) {
+                it.pos = Vec2::new(it.pos.x - min.x, it.pos.y - min.y);
+                it.update_transform(w, h);
+            }
+        }
+        if let Some(src) = self.source_mut(group) {
+            src.settings.insert("cx".into(), size.0.into());
+            src.settings.insert("cy".into(), size.1.into());
+            src.settings.insert("custom_size".into(), true.into());
+        }
+        Some((min, size))
+    }
+
     pub fn add_scene(&mut self, name: &str) {
         if self.scene(name).is_some() {
             return;
@@ -711,5 +774,27 @@ mod tests {
         assert_eq!(s.items[0].source, "A");
         assert_eq!(s.items[0].pos, crate::Vec2::new(110.0, 50.0));
         assert!(c.source("Group").is_none());
+    }
+
+    #[test]
+    fn group_resizes_to_items() {
+        let mut c = SceneCollection::default();
+        c.add_scene("S");
+        c.sources.push(Source::new("group", "G"));
+        c.scenes.push(Scene::new("G"));
+        for (id, x, y) in [(1, 100.0, 50.0), (2, 300.0, 250.0)] {
+            let mut it = SceneItem::new(id, "Img");
+            it.pos = Vec2::new(x, y);
+            c.scene_mut("G").unwrap().items.push(it);
+        }
+        let size = |_: &SceneCollection, _: &str| (50u32, 40u32);
+        let (min, sz) = c.resize_group("G", &size).unwrap();
+        assert_eq!((min.x, min.y), (100.0, 50.0));
+        assert_eq!(sz, (250, 240));
+        let g = c.scene("G").unwrap();
+        assert_eq!((g.items[0].pos.x, g.items[0].pos.y), (0.0, 0.0));
+        assert_eq!((g.items[1].pos.x, g.items[1].pos.y), (200.0, 200.0));
+        assert_eq!(c.group_size("G"), Some((250, 240)));
+        assert!(c.resize_group("G", &size).is_none());
     }
 }

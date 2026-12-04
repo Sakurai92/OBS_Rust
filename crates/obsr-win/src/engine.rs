@@ -827,6 +827,27 @@ fn obs_color(v: i64) -> [f32; 4] {
 }
 
 /// Update transforms and flatten a scene, recursing into nested scenes.
+/// Base size of a source as the scene sees it (obs_source_get_width/height).
+fn source_size(
+    c: &SceneCollection,
+    name: &str,
+    sizes: &HashMap<String, (u32, u32)>,
+    canvas: (u32, u32),
+) -> (u32, u32) {
+    let Some(src) = c.source(name) else {
+        return (0, 0);
+    };
+    match src.kind {
+        SourceKind::Scene => canvas,
+        SourceKind::Group => c.group_size(name).unwrap_or(canvas),
+        _ if src.id.starts_with("color_source") => (
+            src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
+            src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
+        ),
+        _ => sizes.get(name).copied().unwrap_or((0, 0)),
+    }
+}
+
 /// Scenes shown in the multiview (private setting show_in_multiview).
 pub fn multiview_scenes(c: &SceneCollection) -> Vec<String> {
     c.scene_order
@@ -850,15 +871,8 @@ fn flatten_source(
     canvas: (u32, u32),
     out: &mut Vec<Flat>,
 ) -> Option<(u32, u32)> {
-    let src = c.source(name)?.clone();
-    let size = match src.kind {
-        SourceKind::Scene | SourceKind::Group => canvas,
-        _ if src.id.starts_with("color_source") => (
-            src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
-            src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
-        ),
-        _ => sizes.get(name).copied().unwrap_or((0, 0)),
-    };
+    c.source(name)?;
+    let size = source_size(c, name, sizes, canvas);
     if size.0 == 0 || size.1 == 0 {
         return None;
     }
@@ -899,14 +913,25 @@ fn flatten(
         let Some(src) = c.source(&src_name).cloned() else {
             continue;
         };
-        let (w, h) = match src.kind {
-            SourceKind::Scene | SourceKind::Group => canvas,
-            _ if src.id.starts_with("color_source") => (
-                src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
-                src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
-            ),
-            _ => sizes.get(&src_name).copied().unwrap_or((0, 0)),
-        };
+        if src.kind == SourceKind::Group {
+            // libobs resize_group, then keep the items where they were on screen
+            let old = c.group_size(&src_name).unwrap_or(canvas);
+            let f = |c: &SceneCollection, n: &str| source_size(c, n, sizes, canvas);
+            if let Some((min, (nw, nh))) = c.resize_group(&src_name, &f) {
+                let it = &mut c.scenes[sc].items[idx];
+                if it.needs_update(old.0, old.1) || it.box_scale == obsr_core::Vec2::ZERO {
+                    it.update_transform(old.0, old.1);
+                }
+                let world = it.draw_transform.apply(min);
+                it.pos = obsr_core::Vec2::ZERO;
+                it.update_transform(nw, nh);
+                let o = it.draw_transform.apply(obsr_core::Vec2::ZERO);
+                it.pos = obsr_core::Vec2::new(world.x - o.x, world.y - o.y);
+                it.update_transform(nw, nh);
+            }
+        }
+        let (w, h) = source_size(c, &src_name, sizes, canvas);
+        let src = c.source(&src_name).cloned().unwrap_or(src);
         let fx = obsr_core::video_filters::build_effect(&src.filters, w, h);
         let (lw, lh) = fx.scale_to.unwrap_or((w, h));
         let it = &mut c.scenes[sc].items[idx];
