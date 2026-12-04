@@ -147,29 +147,37 @@ impl Follow {
 /// Marker arg for the engine's restart key.
 pub const MEDIA_MARK: &str = "\u{3}mfmedia";
 
-/// MF settings for a media source, or None when ffmpeg must handle it
-/// (network input, speed change, deinterlacing).
-pub fn media_args(s: &serde_json::Map<String, serde_json::Value>) -> Option<(String, bool)> {
-    if !s
-        .get("is_local_file")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
-    {
+/// MF settings for a media source: (path or URL, looping, speed percent),
+/// or None when ffmpeg must handle it (protocols Media Foundation lacks).
+pub fn media_args(s: &serde_json::Map<String, serde_json::Value>) -> Option<(String, bool, u32)> {
+    if std::env::var_os("OBSR_FFMPEG_DECODE").is_some() {
         return None;
     }
+    let local = s
+        .get("is_local_file")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let speed = s
         .get("speed_percent")
         .and_then(|v| v.as_i64())
-        .unwrap_or(100);
-    if speed != 100 {
-        return None;
-    }
-    let path = s.get("local_file").and_then(|v| v.as_str()).unwrap_or("");
-    if path.is_empty() || std::env::var_os("OBSR_FFMPEG_DECODE").is_some() {
-        return None;
-    }
+        .unwrap_or(100)
+        .clamp(1, 200) as u32;
     let looping = s.get("looping").and_then(|v| v.as_bool()).unwrap_or(false);
-    Some((path.to_string(), looping))
+    let path = if local {
+        s.get("local_file").and_then(|v| v.as_str()).unwrap_or("")
+    } else {
+        let url = s.get("input").and_then(|v| v.as_str()).unwrap_or("");
+        let l = url.to_ascii_lowercase();
+        // MF scheme handlers: http(s) (progressive, HLS) and RTSP
+        if !(l.starts_with("http://") || l.starts_with("https://") || l.starts_with("rtsp://")) {
+            return None;
+        }
+        url
+    };
+    if path.is_empty() {
+        return None;
+    }
+    Some((path.to_string(), looping && local, speed))
 }
 
 fn startup() {
@@ -221,6 +229,8 @@ struct Pace {
     start: Instant,
     offset: i64,
     last_end: i64,
+    /// playback speed, percent
+    speed: u32,
 }
 
 impl Pace {
@@ -229,6 +239,7 @@ impl Pace {
             start: Instant::now(),
             offset: 0,
             last_end: 0,
+            speed: 100,
         }
     }
     fn at(&mut self, pts: i64, dur: i64) -> i64 {
@@ -246,7 +257,8 @@ impl Pace {
         self.last_end = 0;
     }
     fn wait(&self, t: i64, stop: &AtomicBool) {
-        let due = self.start + Duration::from_nanos(t.max(0) as u64 * 100);
+        let due =
+            self.start + Duration::from_nanos(t.max(0) as u64 * 100 * 100 / self.speed as u64);
         while !stop.load(Ordering::Relaxed) {
             let now = Instant::now();
             if now >= due {
@@ -258,7 +270,7 @@ impl Pace {
     fn wall_ns(&self, t: i64) -> u64 {
         crate::clock::now_ns()
             .saturating_sub(self.start.elapsed().as_nanos() as u64)
-            .saturating_add(t.max(0) as u64 * 100)
+            .saturating_add(t.max(0) as u64 * 100 * 100 / self.speed as u64)
     }
 }
 
@@ -291,7 +303,12 @@ pub struct MfMediaVideo {
 }
 
 impl MfMediaVideo {
-    pub fn start(path: &str, looping: bool, ctl: Arc<MediaCtl>) -> Result<Self, String> {
+    pub fn start(
+        path: &str,
+        looping: bool,
+        speed: u32,
+        ctl: Arc<MediaCtl>,
+    ) -> Result<Self, String> {
         let frame = Arc::new(Mutex::new(None));
         let serial = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -322,7 +339,8 @@ impl MfMediaVideo {
                 }
             };
             ctl.duration_ms.store(duration_ms(&r), Ordering::Relaxed);
-            if let Err(e) = video_loop(&r, looping, &f2, &s2, &st2, Follow::new(ctl.clone())) {
+            if let Err(e) = video_loop(&r, looping, speed, &f2, &s2, &st2, Follow::new(ctl.clone()))
+            {
                 ctl.state.store(state::ERROR, Ordering::Relaxed);
                 log::warn!("media '{p}': {e}");
             }
@@ -355,6 +373,7 @@ impl Drop for MfMediaVideo {
 fn video_loop(
     r: &IMFSourceReader,
     looping: bool,
+    speed: u32,
     frame: &Mutex<Option<VideoFrame>>,
     serial: &AtomicU64,
     stop: &AtomicBool,
@@ -363,6 +382,7 @@ fn video_loop(
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut cur = unsafe { r.GetCurrentMediaType(stream)? };
     let mut pace = Pace::new();
+    pace.speed = speed.max(1);
     while follow.sync(r, &mut pace, stop) {
         let mut flags = 0u32;
         let mut sample = None;
@@ -418,10 +438,11 @@ impl MfMediaAudio {
     pub fn start(
         path: &str,
         looping: bool,
+        speed: u32,
         rate: u32,
         channels: usize,
         ctl: Arc<MediaCtl>,
-        mut sink: Box<dyn FnMut(u64, &[&[f32]]) + Send>,
+        mut sink: Box<dyn FnMut(u32, u64, &[&[f32]]) + Send>,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
@@ -463,6 +484,10 @@ impl MfMediaAudio {
                 }
             };
             let mut pace = Pace::new();
+            pace.speed = speed.max(1);
+            // OBS plays faster/slower audio by declaring a scaled sample
+            // rate (pitch follows the speed)
+            let out_rate = (rate as u64 * pace.speed as u64 / 100) as u32;
             let mut follow = Follow::new(ctl);
             let mut planes: Vec<Vec<f32>> = vec![Vec::new(); channels];
             let mut at_end = false;
@@ -503,7 +528,7 @@ impl MfMediaAudio {
                         continue;
                     }
                     let refs: Vec<&[f32]> = planes.iter().map(|p| p.as_slice()).collect();
-                    sink(pace.wall_ns(t), &refs);
+                    sink(out_rate, pace.wall_ns(t), &refs);
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     if !looping || rewind(&r).is_err() {
@@ -573,10 +598,11 @@ mod tests {
         let a = MfMediaAudio::start(
             path.to_str().unwrap(),
             false,
+            100,
             48000,
             2,
             ctl.clone(),
-            Box::new(move |_, planes| {
+            Box::new(move |_, _, planes| {
                 let mut g = g2.lock();
                 g.0 += planes[0].len();
                 g.1 = planes[1].iter().fold(g.1, |m, v| m.max(v.abs()));
@@ -617,7 +643,21 @@ mod tests {
     }
 
     #[test]
+    fn args_for_speed_and_network() {
+        let m = |j: &str| media_args(&serde_json::from_str(j).unwrap());
+        assert_eq!(
+            m(r#"{"local_file":"a.mp4","speed_percent":50,"looping":true}"#),
+            Some(("a.mp4".into(), true, 50))
+        );
+        assert_eq!(
+            m(r#"{"is_local_file":false,"input":"https://x/a.m3u8","looping":true}"#),
+            Some(("https://x/a.m3u8".into(), false, 100))
+        );
+        assert_eq!(m(r#"{"is_local_file":false,"input":"srt://x:1"}"#), None);
+    }
+
+    #[test]
     fn rejects_missing_file() {
-        assert!(MfMediaVideo::start("C:\\nope\\missing.mp4", false, MediaCtl::new()).is_err());
+        assert!(MfMediaVideo::start("C:\\nope\\missing.mp4", false, 100, MediaCtl::new()).is_err());
     }
 }

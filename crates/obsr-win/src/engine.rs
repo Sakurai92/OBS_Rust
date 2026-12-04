@@ -1283,37 +1283,24 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                     ],
                                 ));
                             }
-                            let mode = s
-                                .extra
-                                .get("deinterlace_mode")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let order = s
-                                .extra
-                                .get("deinterlace_field_order")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let vf = crate::ffmpeg_in::deinterlace_filter(mode, order);
-                            // local files decode in-process (Media Foundation)
-                            if vf.is_none() {
-                                if let Some((path, looping)) =
-                                    crate::mf_media::media_args(&s.settings)
-                                {
-                                    return Some((
-                                        s.name,
-                                        vec![
-                                            crate::mf_media::MEDIA_MARK.to_string(),
-                                            path,
-                                            looping.to_string(),
-                                        ],
-                                    ));
-                                }
+                            // decoded in-process (Media Foundation); deinterlacing
+                            // happens on the GPU like any async source
+                            if let Some((path, looping, speed)) =
+                                crate::mf_media::media_args(&s.settings)
+                            {
+                                return Some((
+                                    s.name,
+                                    vec![
+                                        crate::mf_media::MEDIA_MARK.to_string(),
+                                        path,
+                                        looping.to_string(),
+                                        speed.to_string(),
+                                    ],
+                                ));
                             }
-                            let mut a = crate::ffmpeg_in::input_args(&s.id, &s.settings)?;
+                            let a = crate::ffmpeg_in::input_args(&s.id, &s.settings)?;
                             // the filter rides along as a trailing pseudo-arg (part of the restart key)
-                            if let Some(vf) = vf {
-                                a.push(format!("\u{2}{vf}"));
-                            }
+                            // deinterlacing is done on the GPU (obs-source-deinterlace)
                             Some((s.name, a))
                         })
                         .collect()
@@ -1351,6 +1338,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         let dec = match crate::mf_media::MfMediaVideo::start(
                             &args[1],
                             args[2] == "true",
+                            args.get(3).and_then(|v| v.parse().ok()).unwrap_or(100),
                             shared.media_ctl(name),
                         ) {
                             Ok(v) => Some(crate::mf_capture::VideoIn::Media(v)),
@@ -2098,28 +2086,28 @@ fn audio_thread(shared: &Arc<Shared>) {
                 if ff_audio.contains_key(name) {
                     continue;
                 }
-                let sh = shared.clone();
-                let n2 = name.clone();
-                let push = move |ts: u64, planes: &[&[f32]]| {
-                    if let Some(m) = sh.mixer.lock().as_mut() {
-                        if let Some(src) = m.source_mut(&n2) {
-                            src.push(rate, ts, planes);
-                        }
-                    }
-                };
                 // local media files: in-process Media Foundation decode
                 let mf = wanted
                     .iter()
                     .find(|s| &s.name == name && s.id == "ffmpeg_source")
                     .and_then(|s| crate::mf_media::media_args(&s.settings));
-                if let Some((path, looping)) = mf {
+                if let Some((path, looping, speed)) = mf {
+                    let sh = shared.clone();
+                    let n3 = name.clone();
                     match crate::mf_media::MfMediaAudio::start(
                         &path,
                         looping,
+                        speed,
                         rate,
                         p.channels,
                         shared.media_ctl(name),
-                        Box::new(push.clone()),
+                        Box::new(move |r, ts, planes| {
+                            if let Some(m) = sh.mixer.lock().as_mut() {
+                                if let Some(src) = m.source_mut(&n3) {
+                                    src.push(r, ts, planes);
+                                }
+                            }
+                        }),
                     ) {
                         Ok(a) => {
                             ff_audio.insert(name.clone(), (args.join("\u{1}"), Box::new(a)));
