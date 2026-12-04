@@ -167,9 +167,9 @@ impl OutputConfig {
             "-progress",
             "pipe:2",
         ]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        .into_iter()
+        .map(String::from)
+        .collect();
         a.extend(
             [
                 // audio first: ffmpeg probes inputs in order, and the audio
@@ -392,14 +392,18 @@ pub struct Progress {
 impl Progress {
     /// Parse one `key=value` progress line; returns false for other lines.
     pub fn parse(&self, line: &str) -> bool {
-        let Some((k, v)) = line.split_once('=') else { return false };
+        let Some((k, v)) = line.split_once('=') else {
+            return false;
+        };
         let n = || v.trim().parse::<u64>().ok();
         let slot = match k {
             "total_size" => &self.total_size,
             "drop_frames" => &self.drop_frames,
             "dup_frames" => &self.dup_frames,
             "out_time_us" => &self.out_time_us,
-            "frame" | "fps" | "bitrate" | "out_time_ms" | "out_time" | "speed" | "progress" => return true,
+            "frame" | "fps" | "bitrate" | "out_time_ms" | "out_time" | "speed" | "progress" => {
+                return true
+            }
             _ if k.starts_with("stream_") => return true,
             _ => return false,
         };

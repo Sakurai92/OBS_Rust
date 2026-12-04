@@ -136,7 +136,10 @@ pub const SPECS: &[Spec] = &[
             P::Choice(
                 "method",
                 "方式",
-                &[("speex", "Speex (低CPU, 低品質)"), ("rnnoise", "RNNoise (高品質, 高CPU)")],
+                &[
+                    ("speex", "Speex (低CPU, 低品質)"),
+                    ("rnnoise", "RNNoise (高品質, 高CPU)"),
+                ],
                 "rnnoise",
             ),
             P::Int("suppress_level", "抑制レベル (dB, Speex)", -60, 0, -30),

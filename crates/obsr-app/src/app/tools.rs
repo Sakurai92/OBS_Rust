@@ -26,7 +26,11 @@ fn stamp() -> String {
 /// OBS keeps the 10 newest files in logs/ and crashes/.
 fn prune(dir: &std::path::Path, keep: usize) {
     if let Ok(rd) = std::fs::read_dir(dir) {
-        let mut v: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).collect();
+        let mut v: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+            .collect();
         v.sort();
         while v.len() > keep {
             let _ = std::fs::remove_file(v.remove(0));
@@ -62,7 +66,10 @@ fn install_crash_handler() {
             unsafe {
                 MessageBoxW(
                     None,
-                    &HSTRING::from(format!("OBS_Rust がクラッシュしました。\n\nクラッシュログ: {}\n\n{info}", path.display())),
+                    &HSTRING::from(format!(
+                        "OBS_Rust がクラッシュしました。\n\nクラッシュログ: {}\n\n{info}",
+                        path.display()
+                    )),
                     &HSTRING::from("OBS_Rust クラッシュ"),
                     MB_OK | MB_ICONERROR,
                 );

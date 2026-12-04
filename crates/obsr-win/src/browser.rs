@@ -31,6 +31,10 @@ pub struct BrowserSettings {
     pub height: u32,
     pub fps: u32,
     pub css: String,
+    /// obs-browser "webpage_control_level" (0 none .. 5 all, default 1).
+    pub control_level: u8,
+    /// obs-browser "reroute_audio": the page's audio goes to the source.
+    pub reroute_audio: bool,
 }
 
 impl BrowserSettings {
@@ -70,8 +74,100 @@ impl BrowserSettings {
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .unwrap_or_else(|| DEFAULT_CSS.into()),
+            control_level: num("webpage_control_level", 1).min(5) as u8,
+            reroute_audio: s
+                .get("reroute_audio")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
+}
+
+/// Work for the browser thread.
+#[derive(Clone, Debug)]
+pub enum Cmd {
+    /// Run JavaScript in the page.
+    Js(String),
+    /// DevTools protocol call (method, params JSON).
+    Devtools(String, String),
+}
+
+impl Cmd {
+    /// `window.dispatchEvent(new CustomEvent(name, {detail}))`, like
+    /// obs-browser's DispatchJSEvent.
+    pub fn event(name: &str, detail: &serde_json::Value) -> Self {
+        Cmd::Js(format!(
+            "window.dispatchEvent(new CustomEvent({},{{detail:{}}}));",
+            serde_json::to_string(name).unwrap_or_default(),
+            detail
+        ))
+    }
+    /// Answer an `obsstudio.*` call.
+    pub fn reply(id: u64, v: &serde_json::Value) -> Self {
+        Cmd::Js(format!(
+            "window.__obsr_reply&&window.__obsr_reply({id},{v});"
+        ))
+    }
+    /// Mouse input (obs-browser's mouse_click/mouse_move/mouse_wheel).
+    /// kind: "mouseMoved" | "mousePressed" | "mouseReleased" | "mouseWheel";
+    /// button: "none" | "left" | "middle" | "right".
+    pub fn mouse(kind: &str, x: f32, y: f32, button: &str, clicks: u32, dx: f32, dy: f32) -> Self {
+        Cmd::Devtools(
+            "Input.dispatchMouseEvent".into(),
+            serde_json::json!({"type": kind, "x": x, "y": y, "button": button,
+                "clickCount": clicks, "deltaX": dx, "deltaY": dy})
+            .to_string(),
+        )
+    }
+    /// Key input with a Windows virtual key code (obs-browser key_click).
+    pub fn key(down: bool, vk: u32, key: &str) -> Self {
+        Cmd::Devtools(
+            "Input.dispatchKeyEvent".into(),
+            serde_json::json!({"type": if down {"rawKeyDown"} else {"keyUp"},
+                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "key": key})
+            .to_string(),
+        )
+    }
+    /// Typed text.
+    pub fn text(t: &str) -> Self {
+        Cmd::Devtools(
+            "Input.insertText".into(),
+            serde_json::json!({ "text": t }).to_string(),
+        )
+    }
+    /// "Refresh cache of current page".
+    pub fn refresh_nocache() -> Self {
+        Cmd::Devtools("Page.reload".into(), r#"{"ignoreCache":true}"#.into())
+    }
+}
+
+/// A call from page JavaScript: (callback id, method, argument).
+pub type Request = (u64, String, serde_json::Value);
+
+/// The `window.obsstudio` object obs-browser exposes (obs-browser
+/// browser-app.cpp / README), forwarded with `chrome.webview.postMessage`.
+fn obsstudio_js(level: u8) -> String {
+    format!(
+        r#"(function(){{
+if(window.obsstudio&&window.obsstudio.__obsr)return;
+var cbs={{}},n=0;
+function call(m,a,cb){{var id=++n;if(typeof cb==='function')cbs[id]=cb;
+try{{window.chrome.webview.postMessage(JSON.stringify({{id:id,m:m,a:(a===undefined?null:a)}}));}}catch(e){{}}}}
+window.__obsr_reply=function(id,v){{var cb=cbs[id];delete cbs[id];if(cb)cb(v);}};
+var o={{__obsr:true,pluginVersion:"2.24.4"}};
+o.getControlLevel=function(cb){{if(typeof cb==='function')cb({level});}};
+['getStatus','getCurrentScene','getScenes','getTransitions','getCurrentTransition',
+ 'saveReplayBuffer','startReplayBuffer','stopReplayBuffer','startStreaming','stopStreaming',
+ 'startRecording','stopRecording','pauseRecording','unpauseRecording','startVirtualcam',
+ 'stopVirtualcam'].forEach(function(m){{o[m]=function(cb){{call(m,null,cb);}};}});
+o.setCurrentScene=function(name,cb){{call('setCurrentScene',name,cb);}};
+o.setCurrentTransition=function(name,cb){{call('setCurrentTransition',name,cb);}};
+o.onVisibilityChange=null;o.onActiveChange=null;
+window.addEventListener('obsSourceVisibleChanged',function(e){{if(typeof o.onVisibilityChange==='function')o.onVisibilityChange(e.detail.visible);}});
+window.addEventListener('obsSourceActiveChanged',function(e){{if(typeof o.onActiveChange==='function')o.onActiveChange(e.detail.active);}});
+window.obsstudio=o;
+}})();"#
+    )
 }
 
 #[derive(Default)]
@@ -84,6 +180,12 @@ pub struct BrowserFrame {
 
 pub struct BrowserSource {
     pub frame: Arc<Mutex<BrowserFrame>>,
+    /// Commands for the page (JS, input, reload).
+    pub cmds: Arc<Mutex<Vec<Cmd>>>,
+    /// `obsstudio.*` calls made by the page, answered with [`Cmd::reply`].
+    pub requests: Arc<Mutex<Vec<Request>>>,
+    /// WebView2 browser process (for reroute_audio's process loopback).
+    pub pid: Arc<std::sync::atomic::AtomicU32>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     thread_id: Arc<Mutex<u32>>,
@@ -194,12 +296,32 @@ fn devtools(wv: &ICoreWebView2, method: &str, params: &str) -> Result<String> {
     Ok(s)
 }
 
-fn run(cfg: BrowserSettings, frame: Arc<Mutex<BrowserFrame>>, stop: Arc<AtomicBool>) -> Result<()> {
+struct Chan {
+    cmds: Arc<Mutex<Vec<Cmd>>>,
+    requests: Arc<Mutex<Vec<Request>>>,
+    pid: Arc<std::sync::atomic::AtomicU32>,
+}
+
+fn run(
+    cfg: BrowserSettings,
+    frame: Arc<Mutex<BrowserFrame>>,
+    stop: Arc<AtomicBool>,
+    chan: Chan,
+) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let hwnd = host_window(cfg.width, cfg.height)?;
-    let dir = HSTRING::from(user_data_dir().to_string_lossy().as_ref());
+    // reroute_audio needs its own browser process (one per user data folder)
+    // so the source's audio can be taken with process loopback
+    let mut dir = user_data_dir();
+    if cfg.reroute_audio {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cfg.url.hash(&mut h);
+        dir = dir.join(format!("audio-{:016x}", h.finish()));
+    }
+    let dir = HSTRING::from(dir.to_string_lossy().as_ref());
     let env = {
         let slot = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
@@ -265,10 +387,40 @@ fn run(cfg: BrowserSettings, frame: Arc<Mutex<BrowserFrame>>, stop: Arc<AtomicBo
         serde_json::to_string(&cfg.css).unwrap_or_else(|_| "''".into())
     );
     let script = HSTRING::from(format!(
-        "document.addEventListener('DOMContentLoaded', function(){{{css_js}}});"
+        "{}\ndocument.addEventListener('DOMContentLoaded', function(){{{css_js}}});",
+        obsstudio_js(cfg.control_level)
     ));
     unsafe {
         let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), None);
+        let mut pid = 0u32;
+        if wv.BrowserProcessId(&mut pid).is_ok() {
+            chan.pid.store(pid, Ordering::Relaxed);
+        }
+        let reqs = chan.requests.clone();
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
+            if let Some(args) = args {
+                let mut p = windows::core::PWSTR::null();
+                if args.TryGetWebMessageAsString(&mut p).is_ok() {
+                    let msg = take_pwstr(p);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
+                        let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let m = v
+                            .get("m")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let a = v.get("a").cloned().unwrap_or(serde_json::Value::Null);
+                        let mut q = reqs.lock();
+                        if q.len() < 256 {
+                            q.push((id, m, a));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        let _ = wv.add_WebMessageReceived(&handler, &mut token);
     }
     let _ = devtools(
         &wv,
@@ -295,6 +447,20 @@ fn run(cfg: BrowserSettings, frame: Arc<Mutex<BrowserFrame>>, stop: Arc<AtomicBo
     let mut serial = 0u64;
     while !stop.load(Ordering::Relaxed) {
         let t0 = std::time::Instant::now();
+        let cmds: Vec<Cmd> = std::mem::take(&mut *chan.cmds.lock());
+        for c in cmds {
+            match c {
+                Cmd::Js(js) => {
+                    let js = HSTRING::from(js);
+                    unsafe {
+                        let _ = wv.ExecuteScript(PCWSTR(js.as_ptr()), None);
+                    }
+                }
+                Cmd::Devtools(m, p) => {
+                    let _ = devtools(&wv, &m, &p);
+                }
+            }
+        }
         if let Ok(json) = devtools(&wv, "Page.captureScreenshot", &params) {
             let data = serde_json::from_str::<serde_json::Value>(&json)
                 .ok()
@@ -331,18 +497,29 @@ impl BrowserSource {
         let frame = Arc::new(Mutex::new(BrowserFrame::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_id = Arc::new(Mutex::new(0u32));
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let chan = Chan {
+            cmds: cmds.clone(),
+            requests: requests.clone(),
+            pid: pid.clone(),
+        };
         let (f2, s2, t2) = (frame.clone(), stop.clone(), thread_id.clone());
         let thread = std::thread::Builder::new()
             .name("browser-source".into())
             .spawn(move || {
                 *t2.lock() = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-                if let Err(e) = run(cfg, f2, s2) {
+                if let Err(e) = run(cfg, f2, s2, chan) {
                     log::warn!("browser source: {e:?} (WebView2 runtime installed?)");
                 }
             })
             .ok();
         Self {
             frame,
+            cmds,
+            requests,
+            pid,
             stop,
             thread,
             thread_id,
@@ -364,6 +541,8 @@ mod tests {
             height: 120,
             fps: 30,
             css: DEFAULT_CSS.into(),
+            control_level: 1,
+            reroute_audio: false,
         };
         let b = BrowserSource::start(cfg);
         let t0 = std::time::Instant::now();
@@ -386,6 +565,58 @@ mod tests {
             assert!(
                 t0.elapsed().as_secs() < 60,
                 "no browser frame (WebView2 runtime missing?)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// `window.obsstudio` call → host reply → callback, and a dispatched
+    /// event, observed through the rendered pixels.
+    #[test]
+    fn obsstudio_api_roundtrip() {
+        let html = "<html><body style='margin:0'><div id=d style='width:100px;height:100px;background:rgb(255,0,0)'></div><script>\
+            obsstudio.getStatus(function(s){if(s&&s.streaming===true)document.getElementById('d').style.background='rgb(0,255,0)';});\
+            window.addEventListener('obsSceneChanged',function(e){if(e.detail.name==='S2')document.body.style.background='rgb(0,0,255)';});\
+            </script></body></html>";
+        let cfg = BrowserSettings {
+            url: format!("data:text/html,{}", html.replace('#', "%23")),
+            width: 200,
+            height: 120,
+            fps: 30,
+            css: DEFAULT_CSS.into(),
+            control_level: 1,
+            reroute_audio: false,
+        };
+        let b = BrowserSource::start(cfg);
+        let t0 = std::time::Instant::now();
+        let mut answered = false;
+        loop {
+            for (id, m, _) in std::mem::take(&mut *b.requests.lock()) {
+                assert_eq!(m, "getStatus");
+                b.cmds
+                    .lock()
+                    .push(Cmd::reply(id, &serde_json::json!({"streaming": true})));
+                b.cmds.lock().push(Cmd::event(
+                    "obsSceneChanged",
+                    &serde_json::json!({"name": "S2"}),
+                ));
+                answered = true;
+            }
+            {
+                let f = b.frame.lock();
+                if answered && f.width == 200 {
+                    let px = |x: u32, y: u32| {
+                        let i = ((y * f.width + x) * 4) as usize;
+                        [f.bgra[i], f.bgra[i + 1], f.bgra[i + 2], f.bgra[i + 3]]
+                    };
+                    if px(50, 50) == [0, 255, 0, 255] && px(150, 60) == [255, 0, 0, 255] {
+                        return;
+                    }
+                }
+            }
+            assert!(
+                t0.elapsed().as_secs() < 60,
+                "obsstudio roundtrip failed (answered={answered})"
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }

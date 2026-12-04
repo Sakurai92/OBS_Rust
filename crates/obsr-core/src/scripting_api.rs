@@ -7,13 +7,22 @@ use crate::SceneCollection;
 use serde_json::{json, Value};
 
 fn s(args: &[Value], i: usize) -> String {
-    args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+    args.get(i)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 fn n(args: &[Value], i: usize) -> f64 {
     args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
 
-fn find_item(c: &SceneCollection, scene: &str, name: &str, rec: bool, d: u32) -> Option<(String, i64)> {
+fn find_item(
+    c: &SceneCollection,
+    scene: &str,
+    name: &str,
+    rec: bool,
+    d: u32,
+) -> Option<(String, i64)> {
     if d > 8 {
         return None;
     }
@@ -24,7 +33,9 @@ fn find_item(c: &SceneCollection, scene: &str, name: &str, rec: bool, d: u32) ->
     if !rec {
         return None;
     }
-    sc.items.iter().find_map(|i| find_item(c, &i.source, name, true, d + 1))
+    sc.items
+        .iter()
+        .find_map(|i| find_item(c, &i.source, name, true, d + 1))
 }
 
 fn item_json(it: &crate::SceneItem) -> Value {
@@ -38,7 +49,10 @@ pub fn dispatch(host: &dyn FrontendHost, name: &str, a: &[Value]) -> Value {
     match name {
         "output_active" => json!(host.output_active(&s(a, 0))),
         "output_set" => {
-            host.output_set(&s(a, 0), a.get(1).and_then(|v| v.as_bool()).unwrap_or(false));
+            host.output_set(
+                &s(a, 0),
+                a.get(1).and_then(|v| v.as_bool()).unwrap_or(false),
+            );
             Value::Null
         }
         "replay_save" => {
@@ -73,7 +87,9 @@ fn collection_call(c: &mut SceneCollection, name: &str, a: &[Value], studio: boo
         }
         "source_info" => {
             let n0 = s(a, 0);
-            let src = c.source(&n0).or_else(|| c.global_audio.iter().map(|(_, x)| x).find(|x| x.name == n0));
+            let src = c
+                .source(&n0)
+                .or_else(|| c.global_audio.iter().map(|(_, x)| x).find(|x| x.name == n0));
             match src {
                 Some(x) => json!({
                     "id": x.id, "versioned_id": x.versioned_id, "settings": x.settings,
@@ -88,7 +104,10 @@ fn collection_call(c: &mut SceneCollection, name: &str, a: &[Value], studio: boo
             let src = if c.source(&n0).is_some() {
                 c.source_mut(&n0)
             } else {
-                c.global_audio.iter_mut().map(|(_, x)| x).find(|x| x.name == n0)
+                c.global_audio
+                    .iter_mut()
+                    .map(|(_, x)| x)
+                    .find(|x| x.name == n0)
             };
             if let Some(x) = src {
                 if name == "source_update" {
@@ -133,7 +152,10 @@ fn collection_call(c: &mut SceneCollection, name: &str, a: &[Value], studio: boo
         }
         "scene_items" => {
             let sc = s(a, 0);
-            json!(c.scene(&sc).map(|x| x.items.iter().map(item_json).collect::<Vec<_>>()).unwrap_or_default())
+            json!(c
+                .scene(&sc)
+                .map(|x| x.items.iter().map(item_json).collect::<Vec<_>>())
+                .unwrap_or_default())
         }
         "find_item" => {
             let rec = a.get(2).and_then(|v| v.as_bool()).unwrap_or(false);

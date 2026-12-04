@@ -140,14 +140,19 @@ unsafe impl Send for DataMap {}
 impl Drop for DataMap {
     fn drop(&mut self) {
         unsafe {
-            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as _ });
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view as _,
+            });
             let _ = CloseHandle(self.map);
         }
     }
 }
 
 fn open_data(pid: u32, serial: u32) -> Option<DataMap> {
-    let name: Vec<u16> = data_mapping_name(pid, serial).encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = data_mapping_name(pid, serial)
+        .encode_utf16()
+        .chain([0])
+        .collect();
     unsafe {
         let map = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())).ok()?;
         let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0).Value as *const u8;
@@ -288,12 +293,20 @@ impl GameCapture {
         info: HookInfo,
         now: std::time::Instant,
     ) -> Option<(ID3D11Texture2D, u32, u32)> {
-        if g.data.as_ref().map(|d| d.serial != info.serial).unwrap_or(true) {
+        if g.data
+            .as_ref()
+            .map(|d| d.serial != info.serial)
+            .unwrap_or(true)
+        {
             g.data = open_data(g.pid, info.serial);
             g.tex = None;
         }
         let key = info.serial as u64 | 1 << 63;
-        if g.tex.as_ref().map(|t| t.0 != key || t.2 != info.width || t.3 != info.height).unwrap_or(true) {
+        if g.tex
+            .as_ref()
+            .map(|t| t.0 != key || t.2 != info.width || t.3 != info.height)
+            .unwrap_or(true)
+        {
             g.tex = dev
                 .texture(
                     info.width,
@@ -308,7 +321,8 @@ impl GameCapture {
         if info.frame != g.last_frame {
             if let (Some(d), Some((_, t, _, _))) = (&g.data, &g.tex) {
                 unsafe {
-                    dev.context.UpdateSubresource(t, 0, None, d.view as _, info.pitch, 0);
+                    dev.context
+                        .UpdateSubresource(t, 0, None, d.view as _, info.pitch, 0);
                 }
             }
             g.last_frame = info.frame;
@@ -612,7 +626,12 @@ mod tests {
         let dll = find_hook_dll().expect("obsr_hook.dll not built");
         let exe = std::env::current_exe().unwrap();
         let mut child = std::process::Command::new(exe)
-            .args(["--ignored", "--exact", "game_capture::tests::present_gl_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "game_capture::tests::present_gl_child",
+                "--nocapture",
+            ])
             .spawn()
             .unwrap();
         let pid = child.id();

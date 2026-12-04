@@ -12,7 +12,9 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::Registry::{RegOpenKeyExW, RegCloseKey, HKEY, HKEY_CLASSES_ROOT, KEY_READ};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+};
 
 const STATE_STARTING: u32 = 1;
 const STATE_READY: u32 = 2;
@@ -104,7 +106,12 @@ impl VirtualCam {
             h.write_idx.store(0, Ordering::SeqCst);
             h.read_idx.store(0, Ordering::SeqCst);
             h.state.store(STATE_STARTING, Ordering::SeqCst);
-            Ok(Self { handle, view, cx, cy })
+            Ok(Self {
+                handle,
+                view,
+                cx,
+                cy,
+            })
         }
     }
 

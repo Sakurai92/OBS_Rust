@@ -12,21 +12,25 @@ fn need<'a>(d: &'a Value, k: &str) -> Result<&'a Value, (u16, String)> {
         .ok_or((status::MISSING_REQUEST_FIELD, format!("Missing field: {k}")))
 }
 fn need_str<'a>(d: &'a Value, k: &str) -> Result<&'a str, (u16, String)> {
-    need(d, k)?
-        .as_str()
-        .ok_or((status::INVALID_REQUEST_FIELD, format!("{k} must be a string")))
+    need(d, k)?.as_str().ok_or((
+        status::INVALID_REQUEST_FIELD,
+        format!("{k} must be a string"),
+    ))
 }
 fn need_obj(d: &Value, k: &str) -> Result<Map<String, Value>, (u16, String)> {
-    need(d, k)?
-        .as_object()
-        .cloned()
-        .ok_or((status::INVALID_REQUEST_FIELD, format!("{k} must be an object")))
+    need(d, k)?.as_object().cloned().ok_or((
+        status::INVALID_REQUEST_FIELD,
+        format!("{k} must be an object"),
+    ))
 }
 fn nf(what: &str) -> (u16, String) {
     (status::RESOURCE_NOT_FOUND, format!("{what} not found"))
 }
 fn exists() -> (u16, String) {
-    (status::RESOURCE_ALREADY_EXISTS, "Name already in use".into())
+    (
+        status::RESOURCE_ALREADY_EXISTS,
+        "Name already in use".into(),
+    )
 }
 
 /// sourceName / sourceUuid / inputName / inputUuid / sceneName / sceneUuid
@@ -43,14 +47,20 @@ fn resolve(c: &SceneCollection, d: &Value, prefix: &str) -> Result<String, (u16,
             .map(|s| s.name.clone())
             .ok_or_else(|| nf("Source"));
     }
-    Err((status::MISSING_REQUEST_FIELD, format!("Missing field: {prefix}Name")))
+    Err((
+        status::MISSING_REQUEST_FIELD,
+        format!("Missing field: {prefix}Name"),
+    ))
 }
 
 fn any_source<'a>(c: &'a mut SceneCollection, name: &str) -> Option<&'a mut Source> {
     if c.sources.iter().any(|s| s.name == name) {
         return c.sources.iter_mut().find(|s| s.name == name);
     }
-    c.global_audio.iter_mut().map(|(_, s)| s).find(|s| s.name == name)
+    c.global_audio
+        .iter_mut()
+        .map(|(_, s)| s)
+        .find(|s| s.name == name)
 }
 
 /// Input kinds this build can create (obs_enum_input_types subset).
@@ -97,7 +107,15 @@ pub const FILTER_KINDS: &[&str] = &[
 ];
 
 fn bounds_name(i: usize) -> String {
-    let n = ["NONE", "STRETCH", "SCALE_INNER", "SCALE_OUTER", "SCALE_TO_WIDTH", "SCALE_TO_HEIGHT", "MAX_ONLY"];
+    let n = [
+        "NONE",
+        "STRETCH",
+        "SCALE_INNER",
+        "SCALE_OUTER",
+        "SCALE_TO_WIDTH",
+        "SCALE_TO_HEIGHT",
+        "MAX_ONLY",
+    ];
     format!("OBS_BOUNDS_{}", n.get(i).unwrap_or(&"NONE"))
 }
 
@@ -139,10 +157,18 @@ fn apply_transform(it: &mut obsr_core::SceneItem, t: &Map<String, Value>) {
         it.align = obsr_core::Align(a);
     }
     if let Some(b) = t.get("boundsType").and_then(|v| v.as_str()) {
-        let n = ["NONE", "STRETCH", "SCALE_INNER", "SCALE_OUTER", "SCALE_TO_WIDTH", "SCALE_TO_HEIGHT", "MAX_ONLY"]
-            .iter()
-            .position(|x| b.ends_with(x))
-            .unwrap_or(0);
+        let n = [
+            "NONE",
+            "STRETCH",
+            "SCALE_INNER",
+            "SCALE_OUTER",
+            "SCALE_TO_WIDTH",
+            "SCALE_TO_HEIGHT",
+            "MAX_ONLY",
+        ]
+        .iter()
+        .position(|x| b.ends_with(x))
+        .unwrap_or(0);
         it.bounds_type = obsr_core::BoundsType::from_i64(n as i64);
     }
     if let Some(a) = u("boundsAlignment") {
@@ -211,7 +237,9 @@ impl EngineHandle {
                     p.output_width = w;
                     p.output_height = h;
                 }
-                self.shared.profile_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .profile_dirty
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(Value::Null)
             }
             "GetStreamServiceSettings" => {
@@ -235,13 +263,19 @@ impl EngineHandle {
                 if let Some(v) = s.get("service").and_then(|v| v.as_str()) {
                     p.stream_service_name = v.into();
                 }
-                self.shared.profile_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .profile_dirty
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(Value::Null)
             }
-            "GetRecordDirectory" => Ok(json!({"recordDirectory": self.shared.profile.lock().rec_path})),
+            "GetRecordDirectory" => {
+                Ok(json!({"recordDirectory": self.shared.profile.lock().rec_path}))
+            }
             "SetRecordDirectory" => {
                 self.shared.profile.lock().rec_path = need_str(d, "recordDirectory")?.into();
-                self.shared.profile_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .profile_dirty
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(Value::Null)
             }
             // ------------------------------------------------ sources
@@ -250,8 +284,14 @@ impl EngineHandle {
                 let n = resolve(&c, d, "source")?;
                 c.source(&n).ok_or_else(|| nf("Source"))?;
                 let prog = &c.current_program_scene;
-                let in_scene = |sc: &str| c.scene(sc).map(|s| s.items.iter().any(|i| i.source == n && i.visible)).unwrap_or(false);
-                Ok(json!({"videoActive": *prog == n || in_scene(prog), "videoShowing": in_scene(prog) || in_scene(&c.current_scene) || *prog == n}))
+                let in_scene = |sc: &str| {
+                    c.scene(sc)
+                        .map(|s| s.items.iter().any(|i| i.source == n && i.visible))
+                        .unwrap_or(false)
+                };
+                Ok(
+                    json!({"videoActive": *prog == n || in_scene(prog), "videoShowing": in_scene(prog) || in_scene(&c.current_scene) || *prog == n}),
+                )
             }
             // ------------------------------------------------ scenes
             "SetSceneName" => {
@@ -267,13 +307,20 @@ impl EngineHandle {
             }
             "GetGroupList" => {
                 let c = self.shared.collection.lock();
-                Ok(json!({"groups": c.sources.iter().filter(|s| s.kind == SourceKind::Group).map(|s| s.name.clone()).collect::<Vec<_>>()}))
+                Ok(
+                    json!({"groups": c.sources.iter().filter(|s| s.kind == SourceKind::Group).map(|s| s.name.clone()).collect::<Vec<_>>()}),
+                )
             }
             // ------------------------------------------------ inputs
             "GetInputKindList" => Ok(json!({"inputKinds": INPUT_KINDS})),
             "GetSpecialInputs" => {
                 let c = self.shared.collection.lock();
-                let g = |k: &str| c.global_audio.iter().find(|(key, _)| key == k).map(|(_, s)| s.name.clone());
+                let g = |k: &str| {
+                    c.global_audio
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map(|(_, s)| s.name.clone())
+                };
                 Ok(json!({
                     "desktop1": g("DesktopAudioDevice1"), "desktop2": g("DesktopAudioDevice2"),
                     "mic1": g("AuxAudioDevice1"), "mic2": g("AuxAudioDevice2"),
@@ -299,16 +346,28 @@ impl EngineHandle {
                 }
                 let uuid = s.uuid.clone();
                 c.sources.push(s);
-                let enabled = d.get("sceneItemEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let enabled = d
+                    .get("sceneItemEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let it = c.scene_mut(&scene).unwrap().add(name);
                 it.visible = enabled;
                 Ok(json!({"inputUuid": uuid, "sceneItemId": it.id}))
             }
             "RemoveInput" | "RemoveSource" => {
                 let mut c = self.shared.collection.lock();
-                let n = resolve(&c, d, if rt == "RemoveInput" { "input" } else { "source" })?;
+                let n = resolve(
+                    &c,
+                    d,
+                    if rt == "RemoveInput" {
+                        "input"
+                    } else {
+                        "source"
+                    },
+                )?;
                 let before = c.sources.len();
-                c.sources.retain(|s| !(s.name == n && s.kind != SourceKind::Scene));
+                c.sources
+                    .retain(|s| !(s.name == n && s.kind != SourceKind::Scene));
                 if c.sources.len() == before {
                     return Err(nf("Input"));
                 }
@@ -329,41 +388,71 @@ impl EngineHandle {
                 }
                 Ok(Value::Null)
             }
-            "GetInputAudioBalance" | "SetInputAudioBalance" | "GetInputAudioSyncOffset"
-            | "SetInputAudioSyncOffset" | "GetInputAudioMonitorType" | "SetInputAudioMonitorType"
-            | "GetInputAudioTracks" | "SetInputAudioTracks" => {
+            "GetInputAudioBalance"
+            | "SetInputAudioBalance"
+            | "GetInputAudioSyncOffset"
+            | "SetInputAudioSyncOffset"
+            | "GetInputAudioMonitorType"
+            | "SetInputAudioMonitorType"
+            | "GetInputAudioTracks"
+            | "SetInputAudioTracks" => {
                 let mut c = self.shared.collection.lock();
                 let n = resolve(&c, d, "input")?;
                 let s = any_source(&mut c, &n).ok_or_else(|| nf("Input"))?;
                 match rt {
                     "GetInputAudioBalance" => Ok(json!({"inputAudioBalance": s.balance})),
                     "SetInputAudioBalance" => {
-                        s.balance = need(d, "inputAudioBalance")?.as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+                        s.balance = need(d, "inputAudioBalance")?
+                            .as_f64()
+                            .unwrap_or(0.5)
+                            .clamp(0.0, 1.0) as f32;
                         Ok(Value::Null)
                     }
-                    "GetInputAudioSyncOffset" => Ok(json!({"inputAudioSyncOffset": s.sync / 1_000_000})),
+                    "GetInputAudioSyncOffset" => {
+                        Ok(json!({"inputAudioSyncOffset": s.sync / 1_000_000}))
+                    }
                     "SetInputAudioSyncOffset" => {
-                        s.sync = need(d, "inputAudioSyncOffset")?.as_i64().unwrap_or(0).clamp(-950, 20000) * 1_000_000;
+                        s.sync = need(d, "inputAudioSyncOffset")?
+                            .as_i64()
+                            .unwrap_or(0)
+                            .clamp(-950, 20000)
+                            * 1_000_000;
                         Ok(Value::Null)
                     }
                     "GetInputAudioMonitorType" => {
-                        let t = ["OBS_MONITORING_TYPE_NONE", "OBS_MONITORING_TYPE_MONITOR_ONLY", "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT"][s.monitoring_type.clamp(0, 2) as usize];
+                        let t = [
+                            "OBS_MONITORING_TYPE_NONE",
+                            "OBS_MONITORING_TYPE_MONITOR_ONLY",
+                            "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT",
+                        ][s.monitoring_type.clamp(0, 2) as usize];
                         Ok(json!({"monitorType": t}))
                     }
                     "SetInputAudioMonitorType" => {
                         let t = need_str(d, "monitorType")?;
-                        s.monitoring_type = if t.ends_with("MONITOR_ONLY") { 1 } else if t.ends_with("MONITOR_AND_OUTPUT") { 2 } else { 0 };
+                        s.monitoring_type = if t.ends_with("MONITOR_ONLY") {
+                            1
+                        } else if t.ends_with("MONITOR_AND_OUTPUT") {
+                            2
+                        } else {
+                            0
+                        };
                         Ok(Value::Null)
                     }
                     "GetInputAudioTracks" => {
-                        let m: Map<String, Value> = (1..=6).map(|i| (i.to_string(), json!(s.mixers & (1 << (i - 1)) != 0))).collect();
+                        let m: Map<String, Value> = (1..=6)
+                            .map(|i| (i.to_string(), json!(s.mixers & (1 << (i - 1)) != 0)))
+                            .collect();
                         Ok(json!({"inputAudioTracks": m}))
                     }
                     _ => {
                         for (k, v) in need_obj(d, "inputAudioTracks")? {
                             if let (Ok(i), Some(on)) = (k.parse::<u32>(), v.as_bool()) {
                                 if (1..=6).contains(&i) {
-                                    if on { s.mixers |= 1 << (i - 1) } else { s.mixers &= !(1 << (i - 1)) }
+                                    if on {
+                                        s.mixers |= 1 << (i - 1)
+                                    } else {
+                                        s.mixers &= !(1 << (i - 1))
+                                    }
                                 }
                             }
                         }
@@ -372,7 +461,9 @@ impl EngineHandle {
                 }
             }
             // ------------------------------------------------ transitions
-            "GetTransitionKindList" => Ok(json!({"transitionKinds": ["cut_transition","fade_transition","swipe_transition","slide_transition","fade_to_color_transition","wipe_transition","obs_stinger_transition"]})),
+            "GetTransitionKindList" => Ok(
+                json!({"transitionKinds": ["cut_transition","fade_transition","swipe_transition","slide_transition","fade_to_color_transition","wipe_transition","obs_stinger_transition"]}),
+            ),
             "GetSceneTransitionList" => {
                 let c = self.shared.collection.lock();
                 let mut list: Vec<Value> = vec![
@@ -396,16 +487,30 @@ impl EngineHandle {
                 let overlay = d.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
                 let mut c = self.shared.collection.lock();
                 let cur = c.current_transition.clone();
-                let t = c.transitions.iter_mut().find(|t| t.name == cur).ok_or((status::REQUEST_PROCESSING_FAILED, "Transition is not configurable".into()))?;
-                if overlay { t.settings.extend(s) } else { t.settings = s }
+                let t = c.transitions.iter_mut().find(|t| t.name == cur).ok_or((
+                    status::REQUEST_PROCESSING_FAILED,
+                    "Transition is not configurable".into(),
+                ))?;
+                if overlay {
+                    t.settings.extend(s)
+                } else {
+                    t.settings = s
+                }
                 Ok(Value::Null)
             }
             "GetCurrentSceneTransitionCursor" => {
                 Ok(json!({"transitionCursor": self.transition_progress().unwrap_or(1.0)}))
             }
             "SetTBarPosition" => {
-                if !self.shared.studio_mode.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err((status::STUDIO_MODE_NOT_ACTIVE, "Studio mode is not active".into()));
+                if !self
+                    .shared
+                    .studio_mode
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err((
+                        status::STUDIO_MODE_NOT_ACTIVE,
+                        "Studio mode is not active".into(),
+                    ));
                 }
                 let pos = need(d, "position")?.as_f64().unwrap_or(0.0) as f32;
                 self.set_tbar(pos);
@@ -420,8 +525,12 @@ impl EngineHandle {
                 need_str(d, "filterKind")?;
                 Ok(json!({"defaultFilterSettings": {}}))
             }
-            "GetSourceFilter" | "CreateSourceFilter" | "RemoveSourceFilter" | "SetSourceFilterName"
-            | "SetSourceFilterIndex" | "SetSourceFilterSettings" => {
+            "GetSourceFilter"
+            | "CreateSourceFilter"
+            | "RemoveSourceFilter"
+            | "SetSourceFilterName"
+            | "SetSourceFilterIndex"
+            | "SetSourceFilterSettings" => {
                 let mut c = self.shared.collection.lock();
                 let n = resolve(&c, d, "source")?;
                 let s = any_source(&mut c, &n).ok_or_else(|| nf("Source"))?;
@@ -436,7 +545,11 @@ impl EngineHandle {
                             id: need_str(d, "filterKind")?.into(),
                             name: fname.into(),
                             enabled: true,
-                            settings: d.get("filterSettings").and_then(|v| v.as_object()).cloned().unwrap_or_default(),
+                            settings: d
+                                .get("filterSettings")
+                                .and_then(|v| v.as_object())
+                                .cloned()
+                                .unwrap_or_default(),
                         });
                         return Ok(Value::Null);
                     }
@@ -446,7 +559,9 @@ impl EngineHandle {
                 match rt {
                     "GetSourceFilter" => {
                         let f = &s.filters[i];
-                        Ok(json!({"filterEnabled": f.enabled, "filterIndex": i, "filterKind": f.id, "filterSettings": f.settings}))
+                        Ok(
+                            json!({"filterEnabled": f.enabled, "filterIndex": i, "filterKind": f.id, "filterSettings": f.settings}),
+                        )
                     }
                     "RemoveSourceFilter" => {
                         s.filters.remove(i);
@@ -461,7 +576,8 @@ impl EngineHandle {
                         Ok(Value::Null)
                     }
                     "SetSourceFilterIndex" => {
-                        let to = (need(d, "filterIndex")?.as_u64().unwrap_or(0) as usize).min(s.filters.len() - 1);
+                        let to = (need(d, "filterIndex")?.as_u64().unwrap_or(0) as usize)
+                            .min(s.filters.len() - 1);
                         let f = s.filters.remove(i);
                         s.filters.insert(to, f);
                         Ok(Value::Null)
@@ -469,7 +585,11 @@ impl EngineHandle {
                     _ => {
                         let new = need_obj(d, "filterSettings")?;
                         let f = &mut s.filters[i];
-                        if d.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true) { f.settings.extend(new) } else { f.settings = new }
+                        if d.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true) {
+                            f.settings.extend(new)
+                        } else {
+                            f.settings = new
+                        }
                         Ok(Value::Null)
                     }
                 }
@@ -479,7 +599,9 @@ impl EngineHandle {
                 let c = self.shared.collection.lock();
                 let g = resolve(&c, d, "scene")?;
                 let sc = c.scene(&g).ok_or_else(|| nf("Group"))?;
-                Ok(json!({"sceneItems": sc.items.iter().enumerate().map(|(i, it)| json!({"sceneItemId": it.id, "sceneItemIndex": i, "sourceName": it.source, "sceneItemEnabled": it.visible, "sceneItemLocked": it.locked})).collect::<Vec<_>>()}))
+                Ok(
+                    json!({"sceneItems": sc.items.iter().enumerate().map(|(i, it)| json!({"sceneItemId": it.id, "sceneItemIndex": i, "sourceName": it.source, "sceneItemEnabled": it.visible, "sceneItemLocked": it.locked})).collect::<Vec<_>>()}),
+                )
             }
             "CreateSceneItem" => {
                 let mut c = self.shared.collection.lock();
@@ -487,26 +609,48 @@ impl EngineHandle {
                 let src = resolve(&c, d, "source")?;
                 c.source(&src).ok_or_else(|| nf("Source"))?;
                 if src == scene {
-                    return Err((status::INVALID_REQUEST_FIELD, "Cannot add a scene to itself".into()));
+                    return Err((
+                        status::INVALID_REQUEST_FIELD,
+                        "Cannot add a scene to itself".into(),
+                    ));
                 }
                 let sc = c.scene_mut(&scene).ok_or_else(|| nf("Scene"))?;
                 let it = sc.add(src);
-                it.visible = d.get("sceneItemEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                it.visible = d
+                    .get("sceneItemEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 Ok(json!({"sceneItemId": it.id}))
             }
-            "GetSceneItemSource" | "RemoveSceneItem" | "DuplicateSceneItem" | "GetSceneItemTransform"
-            | "SetSceneItemTransform" | "GetSceneItemLocked" | "SetSceneItemLocked" | "GetSceneItemIndex"
-            | "SetSceneItemIndex" | "GetSceneItemBlendMode" | "SetSceneItemBlendMode" => {
+            "GetSceneItemSource"
+            | "RemoveSceneItem"
+            | "DuplicateSceneItem"
+            | "GetSceneItemTransform"
+            | "SetSceneItemTransform"
+            | "GetSceneItemLocked"
+            | "SetSceneItemLocked"
+            | "GetSceneItemIndex"
+            | "SetSceneItemIndex"
+            | "GetSceneItemBlendMode"
+            | "SetSceneItemBlendMode" => {
                 let mut c = self.shared.collection.lock();
                 let scene = resolve(&c, d, "scene")?;
                 let id = need(d, "sceneItemId")?.as_i64().unwrap_or(-1);
-                let uuids: std::collections::HashMap<String, String> = c.sources.iter().map(|s| (s.name.clone(), s.uuid.clone())).collect();
+                let uuids: std::collections::HashMap<String, String> = c
+                    .sources
+                    .iter()
+                    .map(|s| (s.name.clone(), s.uuid.clone()))
+                    .collect();
                 let size = |src: &str| -> (f32, f32) {
                     let _ = src;
                     (0.0, 0.0)
                 };
                 let sc = c.scene_mut(&scene).ok_or_else(|| nf("Scene"))?;
-                let idx = sc.items.iter().position(|i| i.id == id).ok_or_else(|| nf("Scene item"))?;
+                let idx = sc
+                    .items
+                    .iter()
+                    .position(|i| i.id == id)
+                    .ok_or_else(|| nf("Scene item"))?;
                 match rt {
                     "GetSceneItemSource" => {
                         let s = &sc.items[idx].source;
@@ -518,7 +662,10 @@ impl EngineHandle {
                     }
                     "DuplicateSceneItem" => {
                         let mut it = sc.items[idx].clone();
-                        let dest = d.get("destinationSceneName").and_then(|v| v.as_str()).map(String::from);
+                        let dest = d
+                            .get("destinationSceneName")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
                         let target = match dest {
                             Some(t) => c.scene_mut(&t).ok_or_else(|| nf("Destination scene"))?,
                             None => sc,
@@ -530,7 +677,11 @@ impl EngineHandle {
                     }
                     "GetSceneItemTransform" => {
                         let it = &sc.items[idx];
-                        let (w, h) = if it.last_width != u32::MAX { (it.last_width as f32, it.last_height as f32) } else { size(&it.source) };
+                        let (w, h) = if it.last_width != u32::MAX {
+                            (it.last_width as f32, it.last_height as f32)
+                        } else {
+                            size(&it.source)
+                        };
                         Ok(json!({"sceneItemTransform": transform_json(it, w, h)}))
                     }
                     "SetSceneItemTransform" => {
@@ -539,20 +690,26 @@ impl EngineHandle {
                     }
                     "GetSceneItemLocked" => Ok(json!({"sceneItemLocked": sc.items[idx].locked})),
                     "SetSceneItemLocked" => {
-                        sc.items[idx].locked = need(d, "sceneItemLocked")?.as_bool().unwrap_or(false);
+                        sc.items[idx].locked =
+                            need(d, "sceneItemLocked")?.as_bool().unwrap_or(false);
                         Ok(Value::Null)
                     }
                     "GetSceneItemIndex" => Ok(json!({"sceneItemIndex": idx})),
                     "SetSceneItemIndex" => {
-                        let to = (need(d, "sceneItemIndex")?.as_u64().unwrap_or(0) as usize).min(sc.items.len() - 1);
+                        let to = (need(d, "sceneItemIndex")?.as_u64().unwrap_or(0) as usize)
+                            .min(sc.items.len() - 1);
                         let it = sc.items.remove(idx);
                         sc.items.insert(to, it);
                         Ok(Value::Null)
                     }
-                    "GetSceneItemBlendMode" => Ok(json!({"sceneItemBlendMode": format!("OBS_BLEND_{}", obsr_core::collection::blend_str(sc.items[idx].blend).to_uppercase())})),
+                    "GetSceneItemBlendMode" => Ok(
+                        json!({"sceneItemBlendMode": format!("OBS_BLEND_{}", obsr_core::collection::blend_str(sc.items[idx].blend).to_uppercase())}),
+                    ),
                     _ => {
                         let m = need_str(d, "sceneItemBlendMode")?;
-                        sc.items[idx].blend = obsr_core::collection::blend_from(&m.trim_start_matches("OBS_BLEND_").to_lowercase());
+                        sc.items[idx].blend = obsr_core::collection::blend_from(
+                            &m.trim_start_matches("OBS_BLEND_").to_lowercase(),
+                        );
                         Ok(Value::Null)
                     }
                 }
@@ -563,7 +720,9 @@ impl EngineHandle {
                 if self.virtualcam_active() {
                     return Err((status::OUTPUT_RUNNING, "Output already running".into()));
                 }
-                self.start_virtualcam().map(|_| Value::Null).map_err(|e| (status::REQUEST_PROCESSING_FAILED, e))
+                self.start_virtualcam()
+                    .map(|_| Value::Null)
+                    .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e))
             }
             "StopVirtualCam" => {
                 if !self.virtualcam_active() {
@@ -575,7 +734,8 @@ impl EngineHandle {
             "ToggleVirtualCam" => {
                 let on = !self.virtualcam_active();
                 if on {
-                    self.start_virtualcam().map_err(|e| (status::REQUEST_PROCESSING_FAILED, e))?;
+                    self.start_virtualcam()
+                        .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e))?;
                 } else {
                     self.stop_virtualcam();
                 }
@@ -610,22 +770,39 @@ impl EngineHandle {
                 match rt {
                     "GetOutputStatus" => {
                         let (bytes, _, frames) = self.output_stats(k).unwrap_or_default();
-                        Ok(json!({"outputActive": active, "outputReconnecting": false, "outputBytes": bytes, "outputTotalFrames": frames, "outputSkippedFrames": 0}))
+                        Ok(
+                            json!({"outputActive": active, "outputReconnecting": false, "outputBytes": bytes, "outputTotalFrames": frames, "outputSkippedFrames": 0}),
+                        )
                     }
-                    "StartOutput" if active => Err((status::OUTPUT_RUNNING, "Output already running".into())),
-                    "StopOutput" if !active => Err((status::OUTPUT_NOT_RUNNING, "Output not running".into())),
-                    "StartOutput" => self.start_output(k).map(|_| Value::Null).map_err(|e| (status::REQUEST_PROCESSING_FAILED, e)),
+                    "StartOutput" if active => {
+                        Err((status::OUTPUT_RUNNING, "Output already running".into()))
+                    }
+                    "StopOutput" if !active => {
+                        Err((status::OUTPUT_NOT_RUNNING, "Output not running".into()))
+                    }
+                    "StartOutput" => self
+                        .start_output(k)
+                        .map(|_| Value::Null)
+                        .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e)),
                     "StopOutput" => {
                         self.stop_output(k);
                         Ok(Value::Null)
                     }
                     _ => {
-                        if active { self.stop_output(k); } else { self.start_output(k).map_err(|e| (status::REQUEST_PROCESSING_FAILED, e))?; }
+                        if active {
+                            self.stop_output(k);
+                        } else {
+                            self.start_output(k)
+                                .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e))?;
+                        }
                         Ok(json!({"outputActive": !active}))
                     }
                 }
             }
-            _ => Err((status::UNKNOWN_REQUEST_TYPE, format!("Unknown request type: {rt}"))),
+            _ => Err((
+                status::UNKNOWN_REQUEST_TYPE,
+                format!("Unknown request type: {rt}"),
+            )),
         }
     }
 }

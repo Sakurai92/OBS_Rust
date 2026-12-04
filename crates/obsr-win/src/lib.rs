@@ -11,6 +11,8 @@ pub mod ffmpeg_out;
 #[cfg(windows)]
 pub mod browser;
 #[cfg(windows)]
+pub mod browser_api;
+#[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub mod capture_legacy;
@@ -29,9 +31,9 @@ pub mod image;
 #[cfg(windows)]
 pub mod text;
 #[cfg(windows)]
-pub mod vst;
-#[cfg(windows)]
 pub mod virtualcam;
+#[cfg(windows)]
+pub mod vst;
 #[cfg(windows)]
 pub mod wasapi;
 #[cfg(windows)]

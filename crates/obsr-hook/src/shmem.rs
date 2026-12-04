@@ -44,7 +44,11 @@ pub fn with_info<R>(f: impl FnOnce(&mut HookInfo) -> R) -> Option<R> {
                 let _ = CloseHandle(map);
                 return None;
             }
-            *view = HookInfo { magic: HOOK_MAGIC, version: HOOK_VERSION, ..Default::default() };
+            *view = HookInfo {
+                magic: HOOK_MAGIC,
+                version: HOOK_VERSION,
+                ..Default::default()
+            };
             *g = Some(Info { _map: map, view });
         }
     }
@@ -84,7 +88,16 @@ pub fn write_frame(api: u32, w: u32, h: u32, row: &dyn Fn(u32) -> *const u8) {
         let serial = serial.wrapping_add(1);
         unsafe {
             let name = wide(&data_mapping_name(GetCurrentProcessId(), serial));
-            let Ok(map) = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, size as u32, PCWSTR(name.as_ptr())) else { return };
+            let Ok(map) = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                PCWSTR(name.as_ptr()),
+            ) else {
+                return;
+            };
             let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as *mut u8;
             if view.is_null() {
                 let _ = CloseHandle(map);

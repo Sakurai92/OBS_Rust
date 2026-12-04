@@ -52,10 +52,10 @@ pub fn mapping_name(pid: u32) -> String {
 }
 
 #[cfg(windows)]
-mod hook;
-#[cfg(windows)]
-mod shmem;
+mod d3d9;
 #[cfg(windows)]
 mod gl;
 #[cfg(windows)]
-mod d3d9;
+mod hook;
+#[cfg(windows)]
+mod shmem;

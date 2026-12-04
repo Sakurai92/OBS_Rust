@@ -40,7 +40,10 @@ fn decls(b: &str) -> Vec<(String, String)> {
     b.split(';')
         .filter_map(|d| {
             let (k, v) = d.split_once(':')?;
-            Some((k.trim().to_string(), v.trim().trim_matches(['\'', '"']).to_string()))
+            Some((
+                k.trim().to_string(),
+                v.trim().trim_matches(['\'', '"']).to_string(),
+            ))
         })
         .filter(|(k, _)| !k.is_empty())
         .collect()
@@ -73,7 +76,9 @@ pub fn parse(text: &str) -> Option<Theme> {
 pub fn scan(dirs: &[std::path::PathBuf]) -> HashMap<String, Theme> {
     let mut out = HashMap::new();
     for d in dirs {
-        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "obt" || x == "ovt") {
@@ -97,7 +102,11 @@ pub fn resolved(themes: &HashMap<String, Theme>, id: &str) -> (HashMap<String, S
         chain.push(t);
         cur = t.extends.as_deref().and_then(|e| themes.get(e));
     }
-    let dark = chain.iter().find(|t| t.extends.is_none() || t.dark).map(|t| t.dark).unwrap_or(true)
+    let dark = chain
+        .iter()
+        .find(|t| t.extends.is_none() || t.dark)
+        .map(|t| t.dark)
+        .unwrap_or(true)
         || chain.iter().any(|t| t.dark);
     let mut vars = HashMap::new();
     for t in chain.iter().rev() {
@@ -140,9 +149,15 @@ pub fn color(vars: &HashMap<String, String>, name: &str) -> Option<[u8; 4]> {
         .or_else(|| v.strip_prefix("rgb("))
         .and_then(|x| x.strip_suffix(')'));
     if let Some(a) = args {
-        let n: Vec<f32> = a.split(',').filter_map(|x| x.trim().trim_end_matches('%').parse().ok()).collect();
+        let n: Vec<f32> = a
+            .split(',')
+            .filter_map(|x| x.trim().trim_end_matches('%').parse().ok())
+            .collect();
         if n.len() >= 3 {
-            let alpha = n.get(3).map(|a| if *a <= 1.0 { a * 255.0 } else { *a }).unwrap_or(255.0);
+            let alpha = n
+                .get(3)
+                .map(|a| if *a <= 1.0 { a * 255.0 } else { *a })
+                .unwrap_or(255.0);
             return Some([n[0] as u8, n[1] as u8, n[2] as u8, alpha as u8]);
         }
     }

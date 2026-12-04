@@ -101,6 +101,12 @@ pub struct Shared {
     /// (round-robin, one scene per preview tick) into `multiview`.
     pub multiview_on: AtomicBool,
     pub multiview: Mutex<HashMap<String, PreviewFrame>>,
+    /// Running browser sources' frames (for the interact window).
+    pub browser_frames: Mutex<HashMap<String, Arc<Mutex<crate::browser::BrowserFrame>>>>,
+    /// Input for browser sources from the interact window (source, command).
+    pub browser_input: Mutex<Vec<(String, crate::browser::Cmd)>>,
+    /// reroute_audio browser sources: source -> WebView2 browser process id.
+    pub browser_pids: Mutex<HashMap<String, u32>>,
 }
 
 pub struct Engine {
@@ -146,6 +152,9 @@ impl Engine {
             studio_preview: Mutex::new(PreviewFrame::default()),
             multiview_on: AtomicBool::new(false),
             multiview: Mutex::new(HashMap::new()),
+            browser_frames: Mutex::new(HashMap::new()),
+            browser_input: Mutex::new(Vec::new()),
+            browser_pids: Mutex::new(HashMap::new()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -317,12 +326,24 @@ impl EngineHandle {
         if self.shared.virtualcam.lock().is_some() {
             return Ok(());
         }
-        let video = self.shared.video.lock().clone().ok_or("video not running")?;
+        let video = self
+            .shared
+            .video
+            .lock()
+            .clone()
+            .ok_or("video not running")?;
         let info = video.info().clone();
         let interval = info.frame_time_ns() / 100;
-        let vc = Arc::new(crate::virtualcam::VirtualCam::start(info.width, info.height, interval)?);
+        let vc = Arc::new(crate::virtualcam::VirtualCam::start(
+            info.width,
+            info.height,
+            interval,
+        )?);
         let v2 = vc.clone();
-        let id = video.connect(1, Box::new(move |f| v2.write(&f.data, &f.linesize, f.timestamp)));
+        let id = video.connect(
+            1,
+            Box::new(move |f| v2.write(&f.data, &f.linesize, f.timestamp)),
+        );
         *self.shared.virtualcam.lock() = Some((id, vc));
         Ok(())
     }
@@ -405,7 +426,9 @@ impl EngineHandle {
     /// Release the T-bar (OBSBasic::TBarReleased): completes when at the end,
     /// otherwise cancels back to the old program scene.
     pub fn release_tbar(&self) {
-        let Some(pos) = self.shared.tbar.lock().take() else { return };
+        let Some(pos) = self.shared.tbar.lock().take() else {
+            return;
+        };
         let mut tr = self.shared.transition.lock();
         if pos >= 0.999 {
             *tr = None;
@@ -698,7 +721,10 @@ fn flatten(
                         .and_then(|v| v.as_i64())
                         .filter(|m| (1..=8).contains(m))
                         .map(|m| {
-                            let order = src.extra.get("deinterlace_field_order").and_then(|v| v.as_i64());
+                            let order = src
+                                .extra
+                                .get("deinterlace_field_order")
+                                .and_then(|v| v.as_i64());
                             (m as u8, order == Some(1))
                         }),
                 });
@@ -773,7 +799,10 @@ fn to_items<'a>(
                     .iter()
                     .map(|e| crate::compositor::Pass {
                         effect: e,
-                        mask: e.mask.as_ref().and_then(|(p, k, c)| get(p).map(|t| (t, *k, *c))),
+                        mask: e
+                            .mask
+                            .as_ref()
+                            .and_then(|(p, k, c)| get(p).map(|t| (t, *k, *c))),
                         clut: e.clut.as_ref().and_then(|(p, a)| get(p).map(|t| (t, *a))),
                     })
                     .collect(),
@@ -840,7 +869,10 @@ fn to_items<'a>(
         .collect()
 }
 
-fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
+fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
+    let engine_handle = EngineHandle {
+        shared: shared.clone(),
+    };
     crate::wasapi::com_init();
     let dev = Device::new()?;
     let p = shared.profile.lock().clone();
@@ -905,6 +937,10 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
         ),
     > = HashMap::new();
     let mut browser_check = 0u32;
+    // obs-browser events: last frontend state and per-source active flag
+    let mut browser_state = crate::browser_api::State::read(&engine_handle);
+    let mut browser_active: Vec<String> = Vec::new();
+    let mut browser_was_active: HashMap<String, bool> = HashMap::new();
     // rendered text by source name: (style, texture)
     let mut texts: HashMap<String, (crate::text::TextStyle, Option<(Tex, u32, u32)>)> =
         HashMap::new();
@@ -992,6 +1028,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
             browser_check += 1;
             if browser_check % 15 == 1 {
                 let active: Vec<String> = active_video_sources(&c);
+                browser_active = active.clone();
                 let wanted: Vec<(String, crate::browser::BrowserSettings)> = c
                     .sources
                     .iter()
@@ -1011,6 +1048,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                     })
                     .collect();
                 browsers.retain(|k, v| wanted.iter().any(|(n, st)| n == k && *st == v.0));
+                browser_was_active.retain(|k, _| browsers.contains_key(k));
                 for (n, st) in wanted {
                     browsers.entry(n).or_insert_with(|| {
                         (
@@ -1054,6 +1092,67 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                 }
             }
             drop(c);
+            // obs-browser: page API calls, interact input, events
+            {
+                let mut frames = shared.browser_frames.lock();
+                frames.retain(|k, _| browsers.contains_key(k));
+                let mut pids = shared.browser_pids.lock();
+                pids.clear();
+                for (name, b) in browsers.iter() {
+                    frames
+                        .entry(name.clone())
+                        .or_insert_with(|| b.1.frame.clone());
+                    let pid = b.1.pid.load(Ordering::Relaxed);
+                    if b.0.reroute_audio && pid != 0 {
+                        pids.insert(name.clone(), pid);
+                    }
+                }
+            }
+            for (name, cmd) in std::mem::take(&mut *shared.browser_input.lock()) {
+                if let Some(b) = browsers.get(&name) {
+                    b.1.cmds.lock().push(cmd);
+                }
+            }
+            for b in browsers.values() {
+                let reqs = std::mem::take(&mut *b.1.requests.lock());
+                if reqs.is_empty() {
+                    continue;
+                }
+                let (h, cmds, level) = (engine_handle.clone(), b.1.cmds.clone(), b.0.control_level);
+                // outputs may take a while to start: off the graphics thread
+                let _ = std::thread::Builder::new()
+                    .name("obs-browser api".into())
+                    .spawn(move || {
+                        for (id, m, a) in reqs {
+                            let v = crate::browser_api::handle(&h, level, &m, &a);
+                            cmds.lock().push(crate::browser::Cmd::reply(id, &v));
+                        }
+                    });
+            }
+            if browser_check % 15 == 1 && !browsers.is_empty() {
+                let now = crate::browser_api::State::read(&engine_handle);
+                let mut ev = crate::browser_api::events(&engine_handle, &browser_state, &now);
+                browser_state = now;
+                for (name, b) in browsers.iter() {
+                    let act = browser_active.contains(name);
+                    let mut mine: Vec<crate::browser::Cmd> = ev
+                        .iter()
+                        .map(|(n, d)| crate::browser::Cmd::event(n, d))
+                        .collect();
+                    if browser_was_active.insert(name.clone(), act) != Some(act) {
+                        mine.push(crate::browser::Cmd::event(
+                            "obsSourceVisibleChanged",
+                            &serde_json::json!({ "visible": act }),
+                        ));
+                        mine.push(crate::browser::Cmd::event(
+                            "obsSourceActiveChanged",
+                            &serde_json::json!({ "active": act }),
+                        ));
+                    }
+                    b.1.cmds.lock().extend(mine);
+                }
+                ev.clear();
+            }
             // ffmpeg-decoded inputs: only while shown (OBS "active")
             media_check += 1;
             if media_check % 15 == 1 {
@@ -1781,7 +1880,11 @@ fn audio_thread(shared: &Arc<Shared>) {
             m.sources
                 .retain(|s| wanted.iter().any(|w| w.name == s.name));
             for s in &wanted {
-                let process = s.id == "wasapi_process_output_capture";
+                let browser = s.id == "browser_source";
+                if browser && !s.setting_bool("reroute_audio").unwrap_or(false) {
+                    continue;
+                }
+                let process = s.id == "wasapi_process_output_capture" || browser;
                 let device = if process {
                     s.setting_str("window").unwrap_or("").to_string()
                 } else {
@@ -1789,7 +1892,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 };
                 let loopback = s.id != "wasapi_input_capture";
                 let key = format!("{}|{}", s.id, device);
-                if s.id.starts_with("wasapi_")
+                if (s.id.starts_with("wasapi_") || browser)
                     && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
                 {
                     let sh = shared.clone();
@@ -1810,7 +1913,13 @@ fn audio_thread(shared: &Arc<Shared>) {
                             }
                         }
                     });
-                    let cap = if process {
+                    let cap = if browser {
+                        let (sh2, n2) = (shared.clone(), s.name.clone());
+                        WasapiCapture::start_process(
+                            Box::new(move || sh2.browser_pids.lock().get(&n2).copied()),
+                            sink,
+                        )
+                    } else if process {
                         let win = device.clone();
                         WasapiCapture::start_process(
                             Box::new(move || {
@@ -1874,7 +1983,10 @@ fn audio_thread(shared: &Arc<Shared>) {
                         monitor = None;
                     }
                     let (_, mon) = monitor.get_or_insert_with(|| {
-                        (dev.clone(), crate::wasapi::WasapiMonitor::start(dev.clone()))
+                        (
+                            dev.clone(),
+                            crate::wasapi::WasapiMonitor::start(dev.clone()),
+                        )
                     });
                     let planes: Vec<&[f32]> =
                         mix.chunks(obsr_core::audio::AUDIO_OUTPUT_FRAMES).collect();
@@ -2004,7 +2116,12 @@ pub fn process_memory_bytes() -> u64 {
 pub fn process_cpu_time() -> u64 {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let (mut a, mut b, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
     unsafe {
         if GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).is_ok() {
             let f = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
@@ -2021,7 +2138,13 @@ pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let mut free = 0u64;
     unsafe {
-        GetDiskFreeSpaceExW(&HSTRING::from(path.as_os_str()), Some(&mut free), None, None).ok()?;
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(path.as_os_str()),
+            Some(&mut free),
+            None,
+            None,
+        )
+        .ok()?;
     }
     Some(free)
 }

@@ -65,7 +65,9 @@ static CALL_DEF: MethodDef = MethodDef {
 unsafe extern "C" fn native_call(_self: Obj, args: Obj) -> Obj {
     RT.with(|rt| {
         let rt = rt.borrow();
-        let Some(rt) = rt.as_ref() else { return std::ptr::null_mut() };
+        let Some(rt) = rt.as_ref() else {
+            return std::ptr::null_mut();
+        };
         let rt = rt.borrow();
         let a = &rt.api;
         let get = |i| {
@@ -78,7 +80,8 @@ unsafe extern "C" fn native_call(_self: Obj, args: Obj) -> Obj {
             if p.is_null() {
                 return String::new();
             }
-            String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, n as usize)).into_owned()
+            String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, n as usize))
+                .into_owned()
         };
         let name = get(0);
         let args: Vec<Value> = serde_json::from_str(&get(1)).unwrap_or_default();
@@ -95,7 +98,11 @@ unsafe extern "C" fn native_call(_self: Obj, args: Obj) -> Obj {
 /// "Python install path"); also accepts the library file itself.
 pub fn find_library(dir: &Path) -> Option<PathBuf> {
     if dir.is_file() {
-        let n = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        let n = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if n != "python3.dll" {
             return Some(dir.to_path_buf());
         }
@@ -106,7 +113,11 @@ pub fn find_library(dir: &Path) -> Option<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+            let n = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
             (n.starts_with("python3") && n.ends_with(".dll") && n != "python3.dll")
                 || (n.starts_with("libpython3") && n.contains(".so"))
         })
@@ -123,10 +134,12 @@ impl Runtime {
             }
         }
         // never unloaded: Python keeps thread-exit hooks inside the library
-        let lib: &'static Library = Box::leak(Box::new(Library::new(lib_path).map_err(|e| e.to_string())?));
+        let lib: &'static Library =
+            Box::leak(Box::new(Library::new(lib_path).map_err(|e| e.to_string())?));
         macro_rules! sym {
             ($n:literal) => {
-                *lib.get(concat!($n, "\0").as_bytes()).map_err(|e| format!("{}: {e}", $n))?
+                *lib.get(concat!($n, "\0").as_bytes())
+                    .map_err(|e| format!("{}: {e}", $n))?
             };
         }
         let init: unsafe extern "C" fn(c_int) = sym!("Py_InitializeEx");
@@ -150,7 +163,11 @@ impl Runtime {
             init(0);
         }
         let main = (api.module_dict)((api.add_module)(c"__main__".as_ptr()));
-        let rt = Runtime { api, main, next_id: 1 };
+        let rt = Runtime {
+            api,
+            main,
+            next_id: 1,
+        };
         rt.exec(
             "import types as _t, sys as _s\nobspython = _t.ModuleType('obspython')\n_s.modules['obspython'] = obspython\n",
             rt.main,
@@ -180,7 +197,13 @@ impl Runtime {
         let cmd = json!({"f": f, "a": a}).to_string();
         let expr = format!("obspython.rpc({})", serde_json::to_string(&cmd).unwrap());
         let c = CString::new(expr).map_err(|e| e.to_string())?;
-        let r = (self.api.run)(c.as_ptr(), PY_EVAL_INPUT, self.main, self.main, std::ptr::null_mut());
+        let r = (self.api.run)(
+            c.as_ptr(),
+            PY_EVAL_INPUT,
+            self.main,
+            self.main,
+            std::ptr::null_mut(),
+        );
         if r.is_null() {
             (self.api.err_print)();
             return Err(format!("obspython.{f} failed"));
@@ -190,7 +213,8 @@ impl Runtime {
         let out = if p.is_null() {
             Value::Null
         } else {
-            serde_json::from_slice(std::slice::from_raw_parts(p as *const u8, n as usize)).unwrap_or(Value::Null)
+            serde_json::from_slice(std::slice::from_raw_parts(p as *const u8, n as usize))
+                .unwrap_or(Value::Null)
         };
         (self.api.decref)(r);
         let _ = self.api.err_fetch_text;
@@ -251,7 +275,12 @@ impl PyScript {
     }
 
     /// `python_lib`: python3XX library (needed for the first script).
-    pub fn load(path: &str, settings: Map<String, Value>, host: Rc<dyn FrontendHost>, python_lib: Option<&Path>) -> PyScript {
+    pub fn load(
+        path: &str,
+        settings: Map<String, Value>,
+        host: Rc<dyn FrontendHost>,
+        python_lib: Option<&Path>,
+    ) -> PyScript {
         let mut s = PyScript {
             path: path.to_string(),
             id: 0,
@@ -273,7 +302,11 @@ impl PyScript {
             r.next_id
         };
         let r = s.call("load", json!([s.id, path, settings]));
-        s.description = r.get("description").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        s.description = r
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
         if let Some(e) = r.get("error").and_then(|v| v.as_str()) {
             s.error = Some(e.to_string());
         }
@@ -317,7 +350,10 @@ impl PyScript {
     }
 
     pub fn save(&mut self) -> Map<String, Value> {
-        self.call("save", json!([self.id])).as_object().cloned().unwrap_or_default()
+        self.call("save", json!([self.id]))
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn unload(&mut self) {
@@ -327,7 +363,11 @@ impl PyScript {
     pub fn take_log(&mut self) -> Vec<String> {
         self.call("take_log", json!([self.id]))
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -337,20 +377,43 @@ fn prop_from_json(v: &Value) -> Option<Prop> {
     let f = |k: &str, d: f64| g(k).and_then(|x| x.as_f64()).unwrap_or(d);
     let b = |k: &str| g(k).and_then(|x| x.as_bool()).unwrap_or(false);
     let kind = match g("kind")?.as_str()? {
-        "text" => PropKind::Text { multiline: b("multiline"), password: b("password") },
-        "int" => PropKind::Int { min: f("min", 0.0) as i64, max: f("max", 100.0) as i64, step: f("step", 1.0) as i64, slider: b("slider") },
-        "float" => PropKind::Float { min: f("min", 0.0), max: f("max", 100.0), step: f("step", 0.1), slider: b("slider") },
+        "text" => PropKind::Text {
+            multiline: b("multiline"),
+            password: b("password"),
+        },
+        "int" => PropKind::Int {
+            min: f("min", 0.0) as i64,
+            max: f("max", 100.0) as i64,
+            step: f("step", 1.0) as i64,
+            slider: b("slider"),
+        },
+        "float" => PropKind::Float {
+            min: f("min", 0.0),
+            max: f("max", 100.0),
+            step: f("step", 0.1),
+            slider: b("slider"),
+        },
         "bool" => PropKind::Bool,
         "color" => PropKind::Color,
         "button" => PropKind::Button,
-        "path" => PropKind::Path { filter: g("filter").and_then(|x| x.as_str()).unwrap_or_default().to_string() },
+        "path" => PropKind::Path {
+            filter: g("filter")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
         "list" => PropKind::List {
             editable: b("editable"),
             items: g("items")
                 .and_then(|x| x.as_array())
                 .map(|a| {
                     a.iter()
-                        .filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string())))
+                        .filter_map(|p| {
+                            Some((
+                                p.get(0)?.as_str()?.to_string(),
+                                p.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -359,7 +422,10 @@ fn prop_from_json(v: &Value) -> Option<Prop> {
     };
     Some(Prop {
         name: g("name")?.as_str()?.to_string(),
-        desc: g("desc").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        desc: g("desc")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
         kind,
     })
 }
@@ -424,10 +490,14 @@ def script_load(s):
         if let Some(p) = std::env::var_os("OBSR_PYTHON_LIB") {
             return find_library(std::path::Path::new(&p));
         }
-        ["/usr/lib/x86_64-linux-gnu/libpython3.13.so.1.0", "/usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0", "/usr/lib/x86_64-linux-gnu/libpython3.11.so.1.0"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
+        [
+            "/usr/lib/x86_64-linux-gnu/libpython3.13.so.1.0",
+            "/usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0",
+            "/usr/lib/x86_64-linux-gnu/libpython3.11.so.1.0",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
     }
 
     #[test]
@@ -439,13 +509,17 @@ def script_load(s):
         std::fs::write(&path, SCRIPT).unwrap();
         let mut c = crate::SceneCollection::new_default("t");
         c.add_scene("Scene 2");
-        c.sources.push(crate::Source::new("text_gdiplus_v3", "Text"));
+        c.sources
+            .push(crate::Source::new("text_gdiplus_v3", "Text"));
         let c = Arc::new(Mutex::new(c));
         let host = Rc::new(Host(c.clone(), RefCell::new(Vec::new())));
         let mut s = PyScript::load(path.to_str().unwrap(), Map::new(), host.clone(), Some(&lib));
         assert_eq!(s.error, None);
         assert_eq!(s.description, "py test");
-        assert_eq!(c.lock().source("Text").unwrap().setting_str("text"), Some("hello"));
+        assert_eq!(
+            c.lock().source("Text").unwrap().setting_str("text"),
+            Some("hello")
+        );
         let props = s.properties();
         assert_eq!(props.len(), 3);
         match &props[1].kind {
@@ -455,7 +529,10 @@ def script_load(s):
         let mut m = Map::new();
         m.insert("text".into(), "world".into());
         s.update(m);
-        assert_eq!(c.lock().source("Text").unwrap().setting_str("text"), Some("world"));
+        assert_eq!(
+            c.lock().source("Text").unwrap().setting_str("text"),
+            Some("world")
+        );
         s.press_button("go");
         assert_eq!(c.lock().current_program_scene, "Scene 2");
         s.tick(0.1);

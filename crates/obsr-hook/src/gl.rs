@@ -75,7 +75,15 @@ unsafe fn capture(hdc: HDC) {
     (gl.pixel_storei)(GL_PACK_ROW_LENGTH, 0);
     let Ok(mut buf) = BUF.lock() else { return };
     buf.resize((w * h * 4) as usize, 0);
-    (gl.read_pixels)(0, 0, w as i32, h as i32, GL_BGRA, GL_UNSIGNED_BYTE, buf.as_mut_ptr() as _);
+    (gl.read_pixels)(
+        0,
+        0,
+        w as i32,
+        h as i32,
+        GL_BGRA,
+        GL_UNSIGNED_BYTE,
+        buf.as_mut_ptr() as _,
+    );
     (gl.read_buffer)(old_read as u32);
     (gl.pixel_storei)(GL_PACK_ALIGNMENT, old_align);
     (gl.pixel_storei)(GL_PACK_ROW_LENGTH, old_row);
@@ -104,8 +112,12 @@ pub unsafe fn install() -> bool {
     if HOOK.get().is_some() {
         return true;
     }
-    let Ok(gl) = GetModuleHandleW(w!("opengl32.dll")) else { return false };
-    let Ok(gdi) = GetModuleHandleW(w!("gdi32.dll")) else { return false };
+    let Ok(gl) = GetModuleHandleW(w!("opengl32.dll")) else {
+        return false;
+    };
+    let Ok(gdi) = GetModuleHandleW(w!("gdi32.dll")) else {
+        return false;
+    };
     let f = |m, n| GetProcAddress(m, n).map(|p| p as *const c_void);
     let (Some(rp), Some(rb), Some(gi), Some(ps), Some(cc), Some(gp), Some(swap)) = (
         f(gl, s!("glReadPixels")),

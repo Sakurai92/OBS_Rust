@@ -25,7 +25,6 @@ unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-
 /// Typeless-compatible format for a back buffer: shared textures can't be
 /// sRGB-only in every driver, so keep the exact format (CopyResource needs it).
 fn shared_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
@@ -103,7 +102,9 @@ unsafe fn capture(swap: *mut c_void) {
         ctx.CopyResource(tex, &bb);
     }
     ctx.Flush();
-    crate::shmem::with_info(|info| std::ptr::write_volatile(&mut info.frame, info.frame.wrapping_add(1)));
+    crate::shmem::with_info(|info| {
+        std::ptr::write_volatile(&mut info.frame, info.frame.wrapping_add(1))
+    });
 }
 
 unsafe extern "system" fn present_hook(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {

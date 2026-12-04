@@ -39,20 +39,36 @@ pub struct GeneralSettings {
 
 /// 0x00BBGGRR -> Color32
 pub fn bgr(v: u32) -> eframe::egui::Color32 {
-    eframe::egui::Color32::from_rgb((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8)
+    eframe::egui::Color32::from_rgb(
+        (v & 0xff) as u8,
+        (v >> 8 & 0xff) as u8,
+        (v >> 16 & 0xff) as u8,
+    )
 }
 
 impl GeneralSettings {
     pub fn selection_color(&self) -> eframe::egui::Color32 {
-        if self.override_colors { bgr(self.select_red) } else { eframe::egui::Color32::from_rgb(255, 64, 64) }
+        if self.override_colors {
+            bgr(self.select_red)
+        } else {
+            eframe::egui::Color32::from_rgb(255, 64, 64)
+        }
     }
     /// (green, yellow, red) meter colors
     pub fn mixer_colors(&self) -> [eframe::egui::Color32; 3] {
         if self.override_colors {
-            [bgr(self.mixer_green), bgr(self.mixer_yellow), bgr(self.mixer_red)]
+            [
+                bgr(self.mixer_green),
+                bgr(self.mixer_yellow),
+                bgr(self.mixer_red),
+            ]
         } else {
             use eframe::egui::Color32;
-            [Color32::from_rgb(70, 200, 90), Color32::from_rgb(220, 200, 60), Color32::from_rgb(220, 60, 60)]
+            [
+                Color32::from_rgb(70, 200, 90),
+                Color32::from_rgb(220, 200, 60),
+                Color32::from_rgb(220, 60, 60),
+            ]
         }
     }
 }
@@ -143,10 +159,18 @@ impl GeneralSettings {
                 .unwrap_or(&d.theme)
                 .to_string(),
             override_colors: b("Accessibility", "OverrideColors", false),
-            select_red: ini.get_u32("Accessibility", "SelectRed").unwrap_or(d.select_red),
-            mixer_green: ini.get_u32("Accessibility", "MixerGreen").unwrap_or(d.mixer_green),
-            mixer_yellow: ini.get_u32("Accessibility", "MixerYellow").unwrap_or(d.mixer_yellow),
-            mixer_red: ini.get_u32("Accessibility", "MixerRed").unwrap_or(d.mixer_red),
+            select_red: ini
+                .get_u32("Accessibility", "SelectRed")
+                .unwrap_or(d.select_red),
+            mixer_green: ini
+                .get_u32("Accessibility", "MixerGreen")
+                .unwrap_or(d.mixer_green),
+            mixer_yellow: ini
+                .get_u32("Accessibility", "MixerYellow")
+                .unwrap_or(d.mixer_yellow),
+            mixer_red: ini
+                .get_u32("Accessibility", "MixerRed")
+                .unwrap_or(d.mixer_red),
         }
     }
 
@@ -217,12 +241,24 @@ pub const THEMES: [(&str, &str); 3] = [
 
 /// Built-in themes plus every .obt/.ovt found on disk: (id, label).
 pub fn theme_list() -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = THEMES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let mut v: Vec<(String, String)> = THEMES
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
     let found = obsr_core::theme::scan(&crate::paths::theme_dirs());
     let mut extra: Vec<_> = found
         .values()
         .filter(|t| !v.iter().any(|(id, _)| *id == t.id))
-        .map(|t| (t.id.clone(), if t.name.is_empty() { t.id.clone() } else { t.name.clone() }))
+        .map(|t| {
+            (
+                t.id.clone(),
+                if t.name.is_empty() {
+                    t.id.clone()
+                } else {
+                    t.name.clone()
+                },
+            )
+        })
         .collect();
     extra.sort();
     v.extend(extra);
@@ -239,8 +275,15 @@ pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
         return;
     }
     let (vars, dark) = obsr_core::theme::resolved(&themes, &g.theme);
-    let col = |n: &str| obsr_core::theme::color(&vars, n).map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
-    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let col = |n: &str| {
+        obsr_core::theme::color(&vars, n)
+            .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+    };
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     if let Some(c) = col("bg_window") {
         v.panel_fill = c;
         v.window_fill = c;
@@ -268,8 +311,19 @@ pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
     if let Some(c) = col("border_color") {
         v.window_stroke.color = c;
     }
-    ctx.set_theme(if dark { eframe::egui::Theme::Dark } else { eframe::egui::Theme::Light });
-    ctx.set_visuals_of(if dark { eframe::egui::Theme::Dark } else { eframe::egui::Theme::Light }, v);
+    ctx.set_theme(if dark {
+        eframe::egui::Theme::Dark
+    } else {
+        eframe::egui::Theme::Light
+    });
+    ctx.set_visuals_of(
+        if dark {
+            eframe::egui::Theme::Dark
+        } else {
+            eframe::egui::Theme::Light
+        },
+        v,
+    );
 }
 
 impl GeneralSettings {

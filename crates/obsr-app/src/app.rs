@@ -2,6 +2,7 @@ use crate::paths::Paths;
 
 mod filters_ui;
 mod general;
+mod interact;
 mod multiview;
 mod scripts;
 mod stats;
@@ -180,6 +181,7 @@ struct App {
     vst_plugins: Option<Vec<String>>,
     scripts: scripts::Scripts,
     stats: stats::Stats,
+    interact: interact::Interact,
     generic_new_key: String,
 }
 
@@ -228,6 +230,7 @@ impl App {
             vst_plugins: None,
             scripts: Default::default(),
             stats: Default::default(),
+            interact: Default::default(),
             generic_new_key: String::new(),
         };
         app.scripts_load();
@@ -1506,10 +1509,7 @@ impl App {
                     .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
                     .collect();
                 for i in 0..4 {
-                    painter.line_segment(
-                        [pts[i], pts[(i + 1) % 4]],
-                        Stroke::new(1.5, selc),
-                    );
+                    painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, selc));
                     painter.rect_filled(
                         Rect::from_center_size(pts[i], EVec2::splat(6.0)),
                         0.0,
@@ -1519,8 +1519,7 @@ impl App {
                 if !it.locked {
                     let h = rot_handle(it, &to_screen);
                     let top = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.0)));
-                    painter
-                        .line_segment([top, h], Stroke::new(1.5, selc));
+                    painter.line_segment([top, h], Stroke::new(1.5, selc));
                     painter.circle_filled(h, 5.0, selc);
                 }
             }
@@ -1839,6 +1838,30 @@ impl App {
             ui.close();
         }
         if let Some(n) = self.selected_source_name() {
+            let is_browser = self
+                .engine
+                .shared
+                .collection
+                .lock()
+                .source(&n)
+                .map(|s| s.id == "browser_source")
+                .unwrap_or(false);
+            if is_browser {
+                if ui.button("対話").clicked() {
+                    self.open_interact(&n);
+                    ui.close();
+                }
+                if ui.button("ページのキャッシュを更新").clicked() {
+                    self.engine
+                        .shared
+                        .browser_input
+                        .lock()
+                        .push((n.clone(), obsr_win::browser::Cmd::refresh_nocache()));
+                    ui.close();
+                }
+            }
+        }
+        if let Some(n) = self.selected_source_name() {
             let (is_async, mode) = {
                 let c = self.engine.shared.collection.lock();
                 c.source(&n)
@@ -1883,9 +1906,14 @@ impl App {
                         .collection
                         .lock()
                         .source(&n)
-                        .and_then(|s| s.extra.get("deinterlace_field_order").and_then(|v| v.as_i64()))
+                        .and_then(|s| {
+                            s.extra
+                                .get("deinterlace_field_order")
+                                .and_then(|v| v.as_i64())
+                        })
                         .unwrap_or(0);
-                    for (v, l) in [(0, "上のフィールドが先"), (1, "下のフィールドが先")] {
+                    for (v, l) in [(0, "上のフィールドが先"), (1, "下のフィールドが先")]
+                    {
                         if ui.radio(order == v, l).clicked() {
                             let n2 = n.clone();
                             self.with_coll(|c| {
@@ -2301,7 +2329,12 @@ impl App {
         if ui
             .add_sized(
                 [ui.available_width(), 0.0],
-                egui::Button::new(if vc { "仮想カメラ停止" } else { "仮想カメラ開始" }).selected(vc),
+                egui::Button::new(if vc {
+                    "仮想カメラ停止"
+                } else {
+                    "仮想カメラ開始"
+                })
+                .selected(vc),
             )
             .clicked()
         {
@@ -2341,7 +2374,11 @@ impl App {
         if studio {
             // T-bar (OBSBasic::tBar)
             let mut v = self.engine.tbar().unwrap_or(0.0);
-            let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false).text("Tバー"));
+            let r = ui.add(
+                egui::Slider::new(&mut v, 0.0..=1.0)
+                    .show_value(false)
+                    .text("Tバー"),
+            );
             if r.changed() {
                 self.engine.set_tbar(v);
             }
@@ -2562,6 +2599,7 @@ impl App {
         self.tools_windows(ctx);
         self.scripts_window(ctx);
         self.stats_window(ctx);
+        self.interact_window(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }
@@ -2890,7 +2928,29 @@ impl App {
                     if ui.checkbox(&mut sd, "表示されていないときにソースをシャットダウン").changed() {
                         s.insert("shutdown".into(), sd.into());
                     }
-                    ui.label("※ Microsoft Edge WebView2 で描画します（CEF の代替）。音声の取り込みには未対応です。");
+                    let mut ra = s.get("reroute_audio").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if ui.checkbox(&mut ra, "OBSで音声を制御").changed() {
+                        s.insert("reroute_audio".into(), ra.into());
+                    }
+                    let mut lv = s.get("webpage_control_level").and_then(|v| v.as_i64()).unwrap_or(1);
+                    const LEVELS: [&str; 6] = [
+                        "OBSへのアクセス権限なし",
+                        "OBSの状態の読み取りアクセス",
+                        "ユーザー情報の読み取りアクセス（現在のシーンコレクション、トランジション）",
+                        "基本的なアクセス（リプレイバッファを保存など）",
+                        "高度なアクセス（シーンの変更、リプレイバッファの開始/停止など）",
+                        "全てのアクセス（配信/録画の開始/停止など）",
+                    ];
+                    egui::ComboBox::from_label("ページの権限")
+                        .selected_text(LEVELS[lv.clamp(0, 5) as usize])
+                        .show_ui(ui, |ui| {
+                            for (i, t) in LEVELS.iter().enumerate() {
+                                if ui.selectable_value(&mut lv, i as i64, *t).changed() {
+                                    s.insert("webpage_control_level".into(), lv.into());
+                                }
+                            }
+                        });
+                    ui.label("※ Microsoft Edge WebView2 で描画します。window.obsstudio API・対話・音声（専用ブラウザプロセスのアプリ音声キャプチャ）に対応。");
                 }
                 other => {
                     ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' の専用画面はありません。設定値を直接編集できます。"));
@@ -3924,53 +3984,60 @@ fn generic_settings_editor(
 ) {
     use serde_json::Value;
     let mut remove = None;
-    egui::Grid::new("generic_props").num_columns(3).striped(true).show(ui, |ui| {
-        let keys: Vec<String> = s.keys().cloned().collect();
-        for k in keys {
-            ui.label(&k);
-            let v = s.get_mut(&k).unwrap();
-            match v {
-                Value::Bool(b) => {
-                    ui.checkbox(b, "");
-                }
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        let mut x = i;
-                        if ui.add(egui::DragValue::new(&mut x)).changed() {
-                            *v = x.into();
+    egui::Grid::new("generic_props")
+        .num_columns(3)
+        .striped(true)
+        .show(ui, |ui| {
+            let keys: Vec<String> = s.keys().cloned().collect();
+            for k in keys {
+                ui.label(&k);
+                let v = s.get_mut(&k).unwrap();
+                match v {
+                    Value::Bool(b) => {
+                        ui.checkbox(b, "");
+                    }
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            let mut x = i;
+                            if ui.add(egui::DragValue::new(&mut x)).changed() {
+                                *v = x.into();
+                            }
+                        } else {
+                            let mut x = n.as_f64().unwrap_or(0.0);
+                            if ui.add(egui::DragValue::new(&mut x).speed(0.01)).changed() {
+                                *v = x.into();
+                            }
                         }
-                    } else {
-                        let mut x = n.as_f64().unwrap_or(0.0);
-                        if ui.add(egui::DragValue::new(&mut x).speed(0.01)).changed() {
-                            *v = x.into();
+                    }
+                    Value::String(t) => {
+                        ui.text_edit_singleline(t);
+                    }
+                    other => {
+                        let mut t = serde_json::to_string(other).unwrap_or_default();
+                        if ui.text_edit_singleline(&mut t).changed() {
+                            if let Ok(nv) = serde_json::from_str::<Value>(&t) {
+                                *other = nv;
+                            }
                         }
                     }
                 }
-                Value::String(t) => {
-                    ui.text_edit_singleline(t);
+                if ui.small_button("🗑").clicked() {
+                    remove = Some(k.clone());
                 }
-                other => {
-                    let mut t = serde_json::to_string(other).unwrap_or_default();
-                    if ui.text_edit_singleline(&mut t).changed() {
-                        if let Ok(nv) = serde_json::from_str::<Value>(&t) {
-                            *other = nv;
-                        }
-                    }
-                }
+                ui.end_row();
             }
-            if ui.small_button("🗑").clicked() {
-                remove = Some(k.clone());
-            }
-            ui.end_row();
-        }
-    });
+        });
     if let Some(k) = remove {
         s.remove(&k);
     }
     ui.horizontal(|ui| {
         ui.label("キーを追加");
         ui.text_edit_singleline(new_key);
-        for (l, v) in [("文字列", Value::String(String::new())), ("数値", Value::from(0)), ("真偽", Value::Bool(false))] {
+        for (l, v) in [
+            ("文字列", Value::String(String::new())),
+            ("数値", Value::from(0)),
+            ("真偽", Value::Bool(false)),
+        ] {
             if ui.small_button(l).clicked() && !new_key.is_empty() {
                 s.insert(std::mem::take(new_key), v);
             }

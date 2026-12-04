@@ -39,14 +39,43 @@ fn bandwidth_test(url: String, key: String, service: String, kbps: u32) -> Resul
     let br = format!("{kbps}k");
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.args([
-        "-hide_banner", "-loglevel", "error", "-re",
-        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
-        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-        "-t", "10", "-c:v", "libx264", "-preset", "ultrafast",
-        "-b:v", &br, "-minrate", &br, "-maxrate", &br, "-bufsize", &br,
-        "-x264-params", "nal-hrd=cbr:force-cfr=1",
-        "-c:a", "aac", "-b:a", "128k",
-        "-progress", "pipe:1", "-f", "flv", &target,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-re",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+        "-t",
+        "10",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-b:v",
+        &br,
+        "-minrate",
+        &br,
+        "-maxrate",
+        &br,
+        "-bufsize",
+        &br,
+        "-x264-params",
+        "nal-hrd=cbr:force-cfr=1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-progress",
+        "pipe:1",
+        "-f",
+        "flv",
+        &target,
     ])
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
@@ -65,7 +94,11 @@ fn bandwidth_test(url: String, key: String, service: String, kbps: u32) -> Resul
         .unwrap_or(0);
     let secs = start.elapsed().as_secs_f64().max(1.0);
     if !out.status.success() && bytes == 0 {
-        return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("接続に失敗しました").to_string());
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("接続に失敗しました")
+            .to_string());
     }
     Ok((bytes as f64 * 8.0 / secs / 1000.0) as u32)
 }
@@ -174,7 +207,10 @@ impl App {
                                 .suffix(" Mbps"),
                         );
                     });
-                    let running = w.bw.as_ref().map(|b| b.lock().unwrap().is_none()).unwrap_or(false);
+                    let running =
+                        w.bw.as_ref()
+                            .map(|b| b.lock().unwrap().is_none())
+                            .unwrap_or(false);
                     if running {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -187,7 +223,12 @@ impl App {
                         let s2 = slot.clone();
                         let cap = service_max.unwrap_or(10000).max(2500);
                         std::thread::spawn(move || {
-                            let r = bandwidth_test(p.stream_server, p.stream_key, p.stream_service_name, cap);
+                            let r = bandwidth_test(
+                                p.stream_server,
+                                p.stream_key,
+                                p.stream_service_name,
+                                cap,
+                            );
                             *s2.lock().unwrap() = Some(r);
                         });
                         w.bw = Some(slot);
@@ -199,7 +240,10 @@ impl App {
                                 w.upload_mbps = (*k as f32 / 1000.0).max(0.5);
                             }
                             Some(Err(e)) => {
-                                ui.colored_label(egui::Color32::RED, format!("帯域テスト失敗: {e}"));
+                                ui.colored_label(
+                                    egui::Color32::RED,
+                                    format!("帯域テスト失敗: {e}"),
+                                );
                             }
                             None => {}
                         }

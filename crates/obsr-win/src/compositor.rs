@@ -461,11 +461,20 @@ impl Compositor {
         self.begin_items(&rtv, self.canvas);
         for it in items {
             if !it.passes.is_empty() {
-                if let DrawSource::Texture { texture, width, height } = &it.source {
+                if let DrawSource::Texture {
+                    texture,
+                    width,
+                    height,
+                } = &it.source
+                {
                     let out = self.run_passes(it, texture, *width, *height)?;
                     self.begin_items(&rtv, self.canvas);
                     let item = DrawItem {
-                        source: DrawSource::Texture { texture: &out, width: *width, height: *height },
+                        source: DrawSource::Texture {
+                            texture: &out,
+                            width: *width,
+                            height: *height,
+                        },
                         passes: Vec::new(),
                         mask: None,
                         clut: None,
@@ -496,13 +505,23 @@ impl Compositor {
 
     /// Render the filter chain: source -> pass 0 -> pass 1 ... at the
     /// source size; returns the last pass' texture.
-    fn run_passes(&mut self, it: &DrawItem, src: &ID3D11Texture2D, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    fn run_passes(
+        &mut self,
+        it: &DrawItem,
+        src: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+    ) -> Result<ID3D11Texture2D> {
         let (tw, th, _) = crate::d3d::texture_size(src);
         let mut cur = src.clone();
         let mut cur_size = (tw, th);
         for (i, p) in it.passes.iter().enumerate() {
             let key = (it.key.to_string(), i);
-            let ok = self.pass_rts.get(&key).map(|(t, _)| t.w == w && t.h == h).unwrap_or(false);
+            let ok = self
+                .pass_rts
+                .get(&key)
+                .map(|(t, _)| t.w == w && t.h == h)
+                .unwrap_or(false);
             if !ok {
                 let t = Target::new(&self.dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)?;
                 self.pass_rts.insert(key.clone(), (t, true));
@@ -512,13 +531,25 @@ impl Compositor {
                 e.1 = true;
                 (e.0.rtv.clone(), e.0.tex.clone())
             };
-            unsafe { self.dev.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]) };
+            unsafe {
+                self.dev
+                    .context
+                    .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0])
+            };
             self.begin_items(&rtv, (w, h));
             // the first pass samples the (possibly larger) source texture
-            let sx = if i == 0 { w as f32 / cur_size.0.max(1) as f32 } else { 1.0 };
+            let sx = if i == 0 {
+                w as f32 / cur_size.0.max(1) as f32
+            } else {
+                1.0
+            };
             let _ = sx;
             let item = DrawItem {
-                source: DrawSource::Texture { texture: &cur, width: w, height: h },
+                source: DrawSource::Texture {
+                    texture: &cur,
+                    width: w,
+                    height: h,
+                },
                 transform: obsr_core::Affine2::IDENTITY,
                 crop: Crop::default(),
                 filter: it.filter,
@@ -535,120 +566,129 @@ impl Compositor {
             };
             let nb = self.no_blend.clone();
             self.draw_item(&item, (w, h), Some(nb))?;
-            unsafe { self.dev.context.PSSetShaderResources(0, Some(&[None, None, None, None])) };
+            unsafe {
+                self.dev
+                    .context
+                    .PSSetShaderResources(0, Some(&[None, None, None, None]))
+            };
             cur = out;
             cur_size = (w, h);
         }
         Ok(cur)
     }
 
-    fn draw_item(&mut self, it: &DrawItem, canvas: (u32, u32), blend_override: Option<ID3D11BlendState>) -> Result<()> {
+    fn draw_item(
+        &mut self,
+        it: &DrawItem,
+        canvas: (u32, u32),
+        blend_override: Option<ID3D11BlendState>,
+    ) -> Result<()> {
         let ctx = self.dev.context.clone();
-            let (w, h, srv, mode, color) = match &it.source {
-                DrawSource::Texture {
-                    texture,
-                    width,
-                    height,
-                } => (*width, *height, Some(self.srv_for(texture)?), 0.0, [0.0; 4]),
-                DrawSource::Color {
-                    rgba,
-                    width,
-                    height,
-                } => (*width, *height, None, 1.0, *rgba),
-            };
-            if w == 0 || h == 0 {
-                return Ok(());
+        let (w, h, srv, mode, color) = match &it.source {
+            DrawSource::Texture {
+                texture,
+                width,
+                height,
+            } => (*width, *height, Some(self.srv_for(texture)?), 0.0, [0.0; 4]),
+            DrawSource::Color {
+                rgba,
+                width,
+                height,
+            } => (*width, *height, None, 1.0, *rgba),
+        };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        // texture-space crop -> uv rect; quad size is the cropped size
+        let c = it.crop;
+        let qw = w.saturating_sub(c.left + c.right).max(1);
+        let qh = h.saturating_sub(c.top + c.bottom).max(1);
+        let (tw, th) = match &it.source {
+            DrawSource::Texture { texture, .. } => {
+                let (a, b, _) = crate::d3d::texture_size(texture);
+                (a as f32, b as f32)
             }
-            // texture-space crop -> uv rect; quad size is the cropped size
-            let c = it.crop;
-            let qw = w.saturating_sub(c.left + c.right).max(1);
-            let qh = h.saturating_sub(c.top + c.bottom).max(1);
-            let (tw, th) = match &it.source {
-                DrawSource::Texture { texture, .. } => {
-                    let (a, b, _) = crate::d3d::texture_size(texture);
-                    (a as f32, b as f32)
-                }
-                _ => (w as f32, h as f32),
+            _ => (w as f32, h as f32),
+        };
+        let t = it.transform;
+        let cbd = ItemCb {
+            xform0: [t.a, t.b, t.c, t.d],
+            xform1: [t.tx, t.ty, qw as f32, qh as f32],
+            uvrect: [
+                c.left as f32 / tw,
+                c.top as f32 / th,
+                (c.left + qw) as f32 / tw,
+                (c.top + qh) as f32 / th,
+            ],
+            canvas: [canvas.0 as f32, canvas.1 as f32, mode, it.opacity],
+            color,
+            ..Default::default()
+        };
+        let mut cbd = cbd;
+        if let Some((m, bottom)) = it.deinterlace {
+            // 2x modes alternate the field every frame
+            let second = m % 2 == 0 && m > 2 && (it.time * 60.0) as i64 % 2 == 1;
+            cbd.misc[1] = m as f32;
+            cbd.misc[2] = (bottom ^ second) as i32 as f32;
+        }
+        if let Some(e) = it.effect {
+            use obsr_core::video_filters::KeyMode;
+            cbd.m = e.matrix;
+            let km = match e.key {
+                KeyMode::None => 0.0,
+                KeyMode::Chroma => 1.0,
+                KeyMode::Color => 2.0,
+                KeyMode::Luma => 3.0,
             };
-            let t = it.transform;
-            let cbd = ItemCb {
-                xform0: [t.a, t.b, t.c, t.d],
-                xform1: [t.tx, t.ty, qw as f32, qh as f32],
-                uvrect: [
-                    c.left as f32 / tw,
-                    c.top as f32 / th,
-                    (c.left + qw) as f32 / tw,
-                    (c.top + qh) as f32 / th,
-                ],
-                canvas: [canvas.0 as f32, canvas.1 as f32, mode, it.opacity],
-                color,
-                ..Default::default()
-            };
-            let mut cbd = cbd;
-            if let Some((m, bottom)) = it.deinterlace {
-                // 2x modes alternate the field every frame
-                let second = m % 2 == 0 && m > 2 && (it.time * 60.0) as i64 % 2 == 1;
-                cbd.misc[1] = m as f32;
-                cbd.misc[2] = (bottom ^ second) as i32 as f32;
+            cbd.fx0 = [e.gamma, km, e.similarity, e.smoothness];
+            cbd.fx1 = [e.spill, e.key_opacity, e.sharpness, 1.0];
+            cbd.keyc = e.key_color;
+            cbd.misc[0] = e.opaque as i32 as f32;
+            cbd.luma = e.luma;
+            let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
+            cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
+        }
+        let luma_srv = match it.luma {
+            Some((lt, time, soft, inv)) => {
+                cbd.lumap = [1.0, time, soft, inv as i32 as f32];
+                Some(self.srv_for(lt)?)
             }
-            if let Some(e) = it.effect {
-                use obsr_core::video_filters::KeyMode;
-                cbd.m = e.matrix;
-                let km = match e.key {
-                    KeyMode::None => 0.0,
-                    KeyMode::Chroma => 1.0,
-                    KeyMode::Color => 2.0,
-                    KeyMode::Luma => 3.0,
-                };
-                cbd.fx0 = [e.gamma, km, e.similarity, e.smoothness];
-                cbd.fx1 = [e.spill, e.key_opacity, e.sharpness, 1.0];
-                cbd.keyc = e.key_color;
-                cbd.misc[0] = e.opaque as i32 as f32;
-                cbd.luma = e.luma;
-                let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
-                cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
+            None => None,
+        };
+        let mask_srv = match it.mask {
+            Some((mt, kind, col)) => {
+                cbd.maskp[0] = 1.0;
+                cbd.maskp[1] = kind as f32;
+                cbd.maskc = col;
+                Some(self.srv_for(mt)?)
             }
-            let luma_srv = match it.luma {
-                Some((lt, time, soft, inv)) => {
-                    cbd.lumap = [1.0, time, soft, inv as i32 as f32];
-                    Some(self.srv_for(lt)?)
-                }
-                None => None,
-            };
-            let mask_srv = match it.mask {
-                Some((mt, kind, col)) => {
-                    cbd.maskp[0] = 1.0;
-                    cbd.maskp[1] = kind as f32;
-                    cbd.maskc = col;
-                    Some(self.srv_for(mt)?)
-                }
-                None => None,
-            };
-            let clut_srv = match it.clut {
-                Some((ct, amount)) => {
-                    cbd.maskp[2] = 1.0;
-                    cbd.maskp[3] = amount;
-                    Some(self.srv_for(ct)?)
-                }
-                None => None,
-            };
-            let blend = match blend_override {
-                Some(b) => b,
-                None => self.blend_state(it.blend)?,
-            };
-            let samp = if it.filter == ScaleFilter::Point {
-                &self.point
-            } else {
-                &self.linear
-            };
-            unsafe {
-                ctx.UpdateSubresource(&self.cb, 0, None, &cbd as *const _ as _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[srv, luma_srv, mask_srv, clut_srv]));
-                ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
-                ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
-                ctx.Draw(4, 0);
+            None => None,
+        };
+        let clut_srv = match it.clut {
+            Some((ct, amount)) => {
+                cbd.maskp[2] = 1.0;
+                cbd.maskp[3] = amount;
+                Some(self.srv_for(ct)?)
             }
-                Ok(())
+            None => None,
+        };
+        let blend = match blend_override {
+            Some(b) => b,
+            None => self.blend_state(it.blend)?,
+        };
+        let samp = if it.filter == ScaleFilter::Point {
+            &self.point
+        } else {
+            &self.linear
+        };
+        unsafe {
+            ctx.UpdateSubresource(&self.cb, 0, None, &cbd as *const _ as _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[srv, luma_srv, mask_srv, clut_srv]));
+            ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
+            ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
+            ctx.Draw(4, 0);
+        }
+        Ok(())
     }
 
     fn full_pass(
@@ -910,14 +950,32 @@ mod tests {
             return;
         };
         let mut comp = Compositor::new(&dev, (16, 16), (16, 16)).unwrap();
-        let px: Vec<u8> = std::iter::repeat([255u8, 255, 255, 255]).take(16 * 16).flatten().collect();
+        let px: Vec<u8> = std::iter::repeat([255u8, 255, 255, 255])
+            .take(16 * 16)
+            .flatten()
+            .collect();
         let tex = crate::text::upload(&dev, 16, 16, &px).unwrap();
         let mut e = obsr_core::video_filters::VideoEffect::default();
         e.matrix[3] = [0.0, 0.0, 0.0, 0.5];
         let item = DrawItem {
-            source: DrawSource::Texture { texture: &tex, width: 16, height: 16 },
+            source: DrawSource::Texture {
+                texture: &tex,
+                width: 16,
+                height: 16,
+            },
             deinterlace: None,
-            passes: vec![Pass { effect: &e, mask: None, clut: None }, Pass { effect: &e, mask: None, clut: None }],
+            passes: vec![
+                Pass {
+                    effect: &e,
+                    mask: None,
+                    clut: None,
+                },
+                Pass {
+                    effect: &e,
+                    mask: None,
+                    clut: None,
+                },
+            ],
             key: "white",
             transform: Affine2::IDENTITY,
             crop: Crop::default(),
