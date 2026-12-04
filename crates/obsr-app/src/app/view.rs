@@ -134,28 +134,6 @@ impl App {
         ui.label(egui::RichText::new("F11").weak().small());
         ui.separator();
         let mut changed = false;
-        ui.menu_button("ドック", |ui| {
-            changed |= ui
-                .checkbox(&mut self.view.docks_locked, "UIをロック")
-                .changed();
-            if ui.button("ドックをリセット").clicked() {
-                let v = ViewPrefs::default();
-                self.view.docks = v.docks;
-                self.view.dock_height = v.dock_height;
-                self.view.docks_locked = false;
-                self.dock_reset = true;
-                changed = true;
-                ui.close();
-            }
-            ui.separator();
-            for (i, n) in DOCKS.iter().enumerate() {
-                changed |= ui.checkbox(&mut self.view.docks[i], *n).changed();
-            }
-            ui.separator();
-            // the other docks (stats, browser docks, tools) share this menu like OBS
-            changed |= ui.checkbox(&mut self.stats.open, "統計").changed();
-            self.docks_menu_items(ui);
-        });
         ui.menu_button("ツールバー", |ui| {
             changed |= ui
                 .checkbox(&mut self.view.listbox_toolbars, "リストボックス")

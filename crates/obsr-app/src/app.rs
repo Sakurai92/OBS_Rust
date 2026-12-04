@@ -6,6 +6,8 @@ mod filters_ui;
 mod frontend;
 mod general;
 mod interact;
+mod menus;
+mod missing;
 mod multiview;
 mod scripts;
 mod stats;
@@ -154,6 +156,10 @@ struct App {
     /// viewport key -> fullscreen monitor ("projector:N", "srcprojector:N", "multiview")
     fullscreen: std::collections::HashMap<String, view::MonRect>,
     dock_reset: bool,
+    remux: menus::RemuxState,
+    missing: missing::MissingState,
+    menu_confirm: Option<menus::Confirm>,
+    always_on_top: bool,
     dock_gen: u32,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
@@ -221,6 +227,13 @@ impl App {
             view: view::ViewPrefs::load(),
             fullscreen: Default::default(),
             dock_reset: false,
+            remux: Default::default(),
+            missing: missing::MissingState {
+                scan: true,
+                ..Default::default()
+            },
+            menu_confirm: None,
+            always_on_top: false,
             dock_gen: 0,
             drag: None,
             settings: None,
@@ -340,6 +353,7 @@ impl App {
         self.selected_item = None;
         self.reset_undo();
         self.load_preview_state();
+        self.missing.scan = true;
         self.dirty = true;
         self.msg(format!("シーンコレクション「{name}」に切り替えました"));
     }
@@ -1008,154 +1022,41 @@ impl App {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("ファイル(F)", |ui| {
-                if ui.button("録画を表示").clicked() {
-                    let dir = self
-                        .last_rec_path
-                        .as_ref()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                        .unwrap_or_else(|| {
-                            let p = self.engine.shared.profile.lock().rec_path.clone();
-                            if p.is_empty() {
-                                std::path::PathBuf::from(
-                                    std::env::var("USERPROFILE").unwrap_or_default(),
-                                )
-                                .join("Videos")
-                            } else {
-                                p.into()
-                            }
-                        });
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                    ui.close();
-                }
-                if ui.button("シーンコレクションを保存").clicked() {
-                    self.save_now();
-                    self.msg("保存しました");
-                    ui.close();
-                }
-                if ui.button("OBS のシーンコレクションを読み込む…").clicked() {
-                    ui.close();
-                    if let Some(f) = rfd::FileDialog::new()
-                        .set_directory(crate::paths::obs_root().join("basic").join("scenes"))
-                        .add_filter("JSON", &["json"])
-                        .pick_file()
-                    {
-                        match SceneCollection::load(&f) {
-                            Ok(c) => {
-                                *self.engine.shared.collection.lock() = c;
-                                self.selected_item = None;
-                                self.save_now();
-                                self.msg(format!("読み込みました: {}", f.display()));
-                            }
-                            Err(e) => self.msg(format!("読み込み失敗: {e}")),
-                        }
-                    }
-                }
-                ui.separator();
-                if ui.button("設定").clicked() {
-                    self.open_settings();
-                    ui.close();
-                }
-                if ui.button("終了").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
+            ui.menu_button("ファイル(F)", |ui| self.file_menu(ui));
+            ui.menu_button("編集(E)", |ui| self.edit_menu(ui));
+            ui.menu_button("表示(V)", |ui| self.view_menu(ui));
+            ui.menu_button("ドック(D)", |ui| self.docks_top_menu(ui));
+            ui.menu_button("プロファイル(P)", |ui| self.profile_menu(ui));
             ui.menu_button("シーンコレクション(S)", |ui| {
-                let cur = self.paths.collection_name();
-                for n in Paths::list_collections() {
-                    if ui.radio(n == cur, &n).clicked() && n != cur {
-                        self.switch_collection(&n);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                for (label, act) in [
-                    ("新規", NameAction::NewCollection),
-                    ("複製", NameAction::DupCollection),
-                    ("名前を変更", NameAction::RenameCollection),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.name_prompt = Some((act, String::new()));
-                        ui.close();
-                    }
-                }
-                if ui.button("削除").clicked() {
-                    let others: Vec<String> = Paths::list_collections()
-                        .into_iter()
-                        .filter(|n| *n != cur)
-                        .collect();
-                    if let Some(next) = others.first() {
-                        self.switch_collection(next);
-                        Paths::remove_collection(&cur);
-                    } else {
-                        self.msg("最後のシーンコレクションは削除できません");
-                    }
-                    ui.close();
-                }
+                self.collection_menu(ui)
             });
-            ui.menu_button("プロファイル(P)", |ui| {
-                let cur = self.paths.profile_name();
-                for n in Paths::list_profiles() {
-                    if ui.radio(n == cur, &n).clicked() && n != cur {
-                        self.switch_profile(&n);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                for (label, act) in [
-                    ("新規", NameAction::NewProfile),
-                    ("複製", NameAction::DupProfile),
-                    ("名前を変更", NameAction::RenameProfile),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.name_prompt = Some((act, String::new()));
-                        ui.close();
-                    }
-                }
-                if ui.button("削除").clicked() {
-                    let others: Vec<String> = Paths::list_profiles()
-                        .into_iter()
-                        .filter(|n| *n != cur)
-                        .collect();
-                    if let Some(next) = others.first() {
-                        self.switch_profile(next);
-                        Paths::remove_profile(&cur);
-                    } else {
-                        self.msg("最後のプロファイルは削除できません");
-                    }
-                    ui.close();
-                }
-            });
+            // OBS order: wizard, then frontend-tools / plugin entries
             ui.menu_button("ツール(T)", |ui| {
-                if ui.button("出力タイマー").clicked() {
-                    self.tools.timer_open = true;
-                    ui.close();
-                }
-                if ui.button("自動シーン切替").clicked() {
-                    self.tools.switcher_open = true;
-                    ui.close();
-                }
-                if ui.button("スクリプト").clicked() {
-                    self.scripts.open = true;
-                    ui.close();
-                }
-                if ui.button("ログビューア").clicked() {
-                    self.tools.log_open = true;
-                    ui.close();
-                }
                 if ui.button("自動構成ウィザード").clicked() {
                     let p = self.engine.shared.profile.lock();
                     self.wizard = Some(wizard::Wizard::new((p.base_width, p.base_height)));
                     drop(p);
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("自動シーン切替").clicked() {
+                    self.tools.switcher_open = true;
+                    ui.close();
+                }
+                if ui.button("出力タイマー").clicked() {
+                    self.tools.timer_open = true;
+                    ui.close();
+                }
+                if ui.button("スクリプト").clicked() {
+                    self.scripts.open = true;
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("WebSocket サーバー設定").clicked() {
                     self.ws_dialog = true;
                     ui.close();
                 }
             });
-            ui.menu_button("編集(E)", |ui| self.edit_menu(ui));
-            ui.menu_button("表示(V)", |ui| self.view_menu(ui));
             ui.menu_button("ヘルプ(H)", |ui| {
                 ui.label("OBS_Rust — OBS Studio の Rust 移植版 (GPL-2.0-or-later)");
                 ui.hyperlink_to("OBS Studio", "https://obsproject.com");
@@ -4110,6 +4011,9 @@ impl eframe::App for App {
         self.view_tick(&ctx);
         self.audio_advanced_window(&ctx);
         self.confirm_remove_window(&ctx);
+        self.menu_confirm_window(&ctx);
+        self.remux_window(&ctx);
+        self.missing_files_window(&ctx);
         if self
             .engine
             .shared
