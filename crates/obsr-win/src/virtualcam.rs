@@ -3,7 +3,9 @@
 //! `OBSVirtualCamVideo` shared-memory queue that OBS' DirectShow / Media
 //! Foundation "OBS Virtual Camera" module reads, so the camera shows up in
 //! other apps whenever that module is registered (it ships with OBS
-//! Studio; obs-rust does not register COM servers itself).
+//! Studio) or obs-rust's own `obsr_vcam.dll` (crates/obsr-vcam), which
+//! `install_module` registers with an elevated regsvr32 like OBS'
+//! virtualcam-install.bat.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::w;
@@ -76,6 +78,97 @@ pub fn module_installed() -> bool {
         }
         ok
     }
+}
+
+/// The virtual camera module DLLs shipped next to the executable:
+/// (64-bit, 32-bit).
+pub fn module_paths() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    let f = |n: &str| Some(dir.join(n)).filter(|p| p.exists());
+    (f("obsr_vcam.dll"), f("obsr_vcam32.dll"))
+}
+
+fn run_elevated(exe: &str, args: &str) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let (verb, file, params) = (
+        HSTRING::from("runas"),
+        HSTRING::from(exe),
+        HSTRING::from(args),
+    );
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: windows::core::PCWSTR(verb.as_ptr()),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        lpParameters: windows::core::PCWSTR(params.as_ptr()),
+        nShow: 0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|e| format!("{e}"))?;
+        if !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
+}
+
+/// Register the bundled module(s) (UAC prompt), like OBS' first virtual
+/// camera start: `regsvr32 /s` for the 64-bit DLL and, through SysWOW64,
+/// the 32-bit one.
+pub fn install_module() -> Result<(), String> {
+    let (m64, m32) = module_paths();
+    let m64 = m64.ok_or("obsr_vcam.dll が見つかりません")?;
+    let win = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut cmd = format!(
+        "/c \"\"{win}\\System32\\regsvr32.exe\" /s \"{}\"",
+        m64.display()
+    );
+    if let Some(m32) = m32 {
+        cmd += &format!(
+            " & \"{win}\\SysWOW64\\regsvr32.exe\" /s \"{}\"",
+            m32.display()
+        );
+    }
+    cmd += "\"";
+    run_elevated(&format!("{win}\\System32\\cmd.exe"), &cmd)?;
+    if module_installed() {
+        Ok(())
+    } else {
+        Err("仮想カメラの登録が完了しませんでした".into())
+    }
+}
+
+/// `regsvr32 /u` (Tools > virtual camera uninstall).
+pub fn uninstall_module() -> Result<(), String> {
+    let (m64, m32) = module_paths();
+    let win = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut parts = Vec::new();
+    if let Some(m) = m64 {
+        parts.push(format!(
+            "\"{win}\\System32\\regsvr32.exe\" /u /s \"{}\"",
+            m.display()
+        ));
+    }
+    if let Some(m) = m32 {
+        parts.push(format!(
+            "\"{win}\\SysWOW64\\regsvr32.exe\" /u /s \"{}\"",
+            m.display()
+        ));
+    }
+    if parts.is_empty() {
+        return Err("obsr_vcam.dll が見つかりません".into());
+    }
+    run_elevated(
+        &format!("{win}\\System32\\cmd.exe"),
+        &format!("/c \"{}\"", parts.join(" & ")),
+    )
 }
 
 impl VirtualCam {

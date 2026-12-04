@@ -1653,6 +1653,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-vcam"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "obsr-win"
 version = "0.1.0"
 dependencies = [

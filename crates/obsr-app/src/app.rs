@@ -2645,8 +2645,11 @@ impl App {
             if vc {
                 self.engine.stop_virtualcam();
             } else {
+                // first start: register the module (UAC), like OBS
                 if !obsr_win::virtualcam::module_installed() {
-                    self.msg("OBS Virtual Camera モジュールが未登録です（OBS Studio をインストールすると利用できます）");
+                    if let Err(e) = obsr_win::virtualcam::install_module() {
+                        self.msg(format!("仮想カメラをインストールできません: {e}"));
+                    }
                 }
                 if let Err(e) = self.engine.start_virtualcam() {
                     self.msg(format!("仮想カメラを開始できません: {e}"));
