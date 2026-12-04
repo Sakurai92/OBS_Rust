@@ -404,8 +404,9 @@ impl EngineHandle {
                 }
                 _ => p.stream_tuning.clone(),
             })
-        } else if p.simple_use_advanced {
-            // simple output "Enable Advanced Encoder Settings"
+        } else {
+            // SimpleOutput::Update: the preset always applies; x264opts only
+            // with "Enable Advanced Encoder Settings" (UseAdvanced)
             let enc = VideoEncoder::from_obs_id(&p.stream_encoder);
             let preset = match enc {
                 VideoEncoder::X264 => p.simple_preset_x264.clone(),
@@ -418,14 +419,24 @@ impl EngineHandle {
                 VideoEncoder::AmfH264 => p.simple_preset_amd.clone(),
                 _ => p.simple_preset_nvenc.clone(),
             };
-            Some(obsr_core::profile::EncoderTuning {
+            let opts = if enc == VideoEncoder::X264 && p.simple_use_advanced {
+                p.simple_x264_opts.trim().to_string()
+            } else {
+                String::new()
+            };
+            let default = match enc {
+                VideoEncoder::X264 => "veryfast",
+                VideoEncoder::QsvH264 => "medium",
+                VideoEncoder::AmfH264 => "balanced",
+                _ => "p5",
+            };
+            // the defaults are what the encoders use anyway: keep the native path
+            (preset != default || !opts.is_empty()).then(|| obsr_core::profile::EncoderTuning {
                 bitrate: p.video_bitrate_kbps,
                 preset,
-                opts: if enc == VideoEncoder::X264 { p.simple_x264_opts.clone() } else { String::new() },
+                opts,
                 ..Default::default()
             })
-        } else {
-            None
         };
         let cfg = OutputConfig {
             ffmpeg: find_ffmpeg(),
@@ -909,11 +920,14 @@ fn output_path(
         (p.base_width, p.base_height),
         (p.output_width, p.output_height),
     );
+    // GetFormatString: one space between prefix / suffix and the name
     if !prefix.is_empty() {
-        base = format!("{prefix} {base}");
+        let sep = if prefix.ends_with(' ') { "" } else { " " };
+        base = format!("{prefix}{sep}{base}");
     }
     if !suffix.is_empty() {
-        base = format!("{base} {suffix}");
+        let sep = if suffix.starts_with(' ') { "" } else { " " };
+        base = format!("{base}{sep}{suffix}");
     }
     if p.no_space_filename {
         base = base.replace(' ', "_");
@@ -922,7 +936,12 @@ fn output_path(
     if !p.overwrite_if_exists {
         let mut n = 2;
         while path.exists() {
-            path = dir.join(format!("{base} ({n}).{ext}"));
+            // FindBestFilename: "_N" without spaces, " (N)" otherwise
+            path = if p.no_space_filename {
+                dir.join(format!("{base}_{n}.{ext}"))
+            } else {
+                dir.join(format!("{base} ({n}).{ext}"))
+            };
             n += 1;
         }
     }

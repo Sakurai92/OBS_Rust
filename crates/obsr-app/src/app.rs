@@ -1430,8 +1430,8 @@ impl App {
             // OBSBasic::CreateProgramOptions configTransitions menu
             ui.menu_button("⚙", |ui| {
                 if ui
-                    .checkbox(&mut self.general.swap_scenes_mode, "シーンを入れ替える")
-                    .on_hover_text("トランジション後に、直前の番組シーンをプレビューに入れ替えます")
+                    .checkbox(&mut self.general.swap_scenes_mode, "トランジション後に プレビュー/プログラム シーンを入れ替え")
+                    .on_hover_text("トランジション後にプレビューとプログラムシーンを入れ替えます。(プログラムのオリジナルシーンがまだ存在する場合)\nこれはプログラムのオリジナルシーンに加えられた可能性があるすべての変更を元に戻しません。")
                     .changed()
                 {
                     self.general.save();
@@ -4500,13 +4500,13 @@ impl App {
                             ui.label("プロジェクター");
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.projector_always_on_top, "常に手前に表示");
-                                ui.checkbox(&mut g.projector_hide_cursor, "プロジェクター上でカーソルを隠す");
-                                ui.checkbox(&mut g.save_projectors, "終了時にプロジェクターを保存");
+                                ui.checkbox(&mut g.projector_hide_cursor, "プロジェクター上のカーソルを非表示にする");
+                                ui.checkbox(&mut g.save_projectors, "終了時にプロジェクターを保存する");
                             });
                             ui.end_row();
                             ui.label("マルチビュー");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut g.multiview_mouse_switch, "クリックでシーンを切り替える");
+                                ui.checkbox(&mut g.multiview_mouse_switch, "クリックするとシーンを切り替える");
                                 ui.checkbox(&mut g.multiview_draw_names, "シーン名を表示");
                                 ui.checkbox(&mut g.multiview_draw_areas, "セーフエリアを表示");
                                 egui::ComboBox::from_id_salt("mvl")
@@ -4555,9 +4555,6 @@ impl App {
                                     }
                                 });
                             }
-                            ui.end_row();
-                            ui.label("");
-                            ui.checkbox(&mut g.disable_audio_ducking, "Windows のオーディオダッキングを無効にする");
                             ui.end_row();
                             // global audio devices (OBSBasicSettings audio tab)
                             {
@@ -4789,6 +4786,9 @@ impl App {
                                 ui.add_enabled(p.reconnect, egui::DragValue::new(&mut p.max_retries).range(1..=10000).prefix("最大再試行回数 "));
                             });
                             ui.end_row();
+                            ui.label("音声");
+                            ui.checkbox(&mut g.disable_audio_ducking, "Windowsの音量を自動で下げる機能を無効にする");
+                            ui.end_row();
                             ui.label("ネットワーク");
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -4799,15 +4799,15 @@ impl App {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("IP ファミリー");
+                                    ui.label("IPファミリー");
                                     egui::ComboBox::from_id_salt("ipfam")
                                         .selected_text(match p.ip_family.as_str() {
-                                            "IPv4 Only" => "IPv4 のみ",
-                                            "IPv6 Only" => "IPv6 のみ",
-                                            _ => "IPv4 と IPv6（既定）",
+                                            "IPv4 Only" => "IPv4のみ",
+                                            "IPv6 Only" => "IPv6のみ",
+                                            _ => "IPv4 および IPv6 (既定値)",
                                         })
                                         .show_ui(ui, |ui| {
-                                            for (v, l) in [("IPv4+IPv6", "IPv4 と IPv6（既定）"), ("IPv4 Only", "IPv4 のみ"), ("IPv6 Only", "IPv6 のみ")] {
+                                            for (v, l) in [("IPv4+IPv6", "IPv4 および IPv6 (既定値)"), ("IPv4 Only", "IPv4のみ"), ("IPv6 Only", "IPv6のみ")] {
                                                 if ui.selectable_label(p.ip_family == v, l).clicked() {
                                                     p.ip_family = v.into();
                                                 }
@@ -4950,7 +4950,7 @@ impl App {
                                 );
                                 ui.add_enabled(
                                     p.delay_enable,
-                                    egui::Checkbox::new(&mut p.delay_preserve, "再接続時にカットオフポイントを保持する（遅延を増加）"),
+                                    egui::Checkbox::new(&mut p.delay_preserve, "再接続時にカットオフポイントを保持する (増加遅延)"),
                                 );
                             });
                             ui.end_row();
@@ -5002,24 +5002,31 @@ impl App {
                                         .speed(50),
                                 );
                                 ui.end_row();
-                                ui.label("");
-                                ui.checkbox(&mut p.simple_use_advanced, "エンコーダの詳細設定を有効にする");
-                                ui.end_row();
-                                if p.simple_use_advanced {
+                                // OBSBasicSettings::SimpleStreamingEncoderChanged: the preset
+                                // row is always shown, the checkbox only reveals the custom line
+                                {
                                     let enc = VideoEncoder::from_obs_id(&p.stream_encoder);
                                     let (cur, opts): (&mut String, Vec<(&str, &str)>) = match enc {
                                         VideoEncoder::X264 => (
                                             &mut p.simple_preset_x264,
-                                            ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"]
-                                                .iter().map(|x| (*x, *x)).collect(),
+                                            vec![
+                                                ("ultrafast", "ultrafast (低CPU使用率、最低品質)"),
+                                                ("superfast", "superfast"),
+                                                ("veryfast", "veryfast (既定値) (中程度のCPU使用率、標準品質)"),
+                                                ("faster", "faster"),
+                                                ("fast", "fast (高いCPU使用率、高品質)"),
+                                            ],
                                         ),
-                                        VideoEncoder::QsvH264 => (&mut p.simple_preset_qsv, vec![("speed", "速度"), ("balanced", "バランス"), ("quality", "品質")]),
-                                        VideoEncoder::AmfH264 => (&mut p.simple_preset_amd, vec![("speed", "速度"), ("balanced", "バランス"), ("quality", "品質")]),
+                                        VideoEncoder::QsvH264 => (&mut p.simple_preset_qsv, vec![("speed", "speed"), ("balanced", "balanced"), ("quality", "quality")]),
+                                        VideoEncoder::AmfH264 => (&mut p.simple_preset_amd, vec![("speed", "Speed"), ("balanced", "Balanced"), ("quality", "Quality")]),
                                         _ => (
                                             &mut p.simple_preset_nvenc,
-                                            vec![("p1", "P1: 最速"), ("p2", "P2"), ("p3", "P3"), ("p4", "P4: 中"), ("p5", "P5: 遅い (高品質)"), ("p6", "P6"), ("p7", "P7: 最も遅い (最高品質)")],
+                                            vec![("p1", "P1: 最速 (最低品質)"), ("p2", "P2: より速い (低品質)"), ("p3", "P3: 速い (低品質)"), ("p4", "P4: 中 (中品質)"), ("p5", "P5: 遅い (高品質)"), ("p6", "P6: より遅い (より高品質)"), ("p7", "P7: 最も遅い (最高品質)")],
                                         ),
                                     };
+                                    ui.label("");
+                                    ui.checkbox(&mut p.simple_use_advanced, "カスタムエンコーダ設定を有効にする (高度)");
+                                    ui.end_row();
                                     ui.label("エンコーダプリセット");
                                     egui::ComboBox::from_id_salt("simplepre")
                                         .selected_text(opts.iter().find(|o| o.0 == cur.as_str()).map(|o| o.1).unwrap_or(cur.as_str()).to_string())
@@ -5029,7 +5036,7 @@ impl App {
                                             }
                                         });
                                     ui.end_row();
-                                    if enc == VideoEncoder::X264 {
+                                    if p.simple_use_advanced {
                                         ui.label("カスタムエンコーダ設定");
                                         ui.add(egui::TextEdit::singleline(&mut p.simple_x264_opts).desired_width(280.0).hint_text("key=value ..."));
                                         ui.end_row();
@@ -5251,9 +5258,9 @@ impl App {
                                 });
                             ui.end_row();
                             ui.label("");
-                            ui.checkbox(&mut p.no_space_filename, "空白文字なしでファイル名を生成");
+                            ui.checkbox(&mut p.no_space_filename, "スペースなしのファイル名を生成する");
                             ui.end_row();
-                            ui.label("カスタムマルチプレクサーの設定");
+                            ui.label("カスタムマルチプレクサ設定");
                             ui.add(egui::TextEdit::singleline(&mut p.mux_custom).desired_width(280.0).hint_text("key=value ..."));
                             ui.end_row();
                         }
