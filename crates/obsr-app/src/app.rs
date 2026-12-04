@@ -2379,6 +2379,77 @@ impl App {
         }
     }
 
+    fn mixer_set_priv(&mut self, name: &str, k: &str, v: bool) {
+        let (name, k) = (name.to_string(), k.to_string());
+        self.with_coll(|c| {
+            let src = if let Some(g) = c.global_audio.iter_mut().find(|(_, g)| g.name == name) {
+                Some(&mut g.1)
+            } else {
+                c.source_mut(&name)
+            };
+            if let Some(src) = src {
+                let p = src
+                    .extra
+                    .entry("private_settings".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(o) = p.as_object_mut() {
+                    o.insert(k, v.into());
+                }
+            }
+        });
+    }
+
+    fn mixer_set_volume(&mut self, name: &str, vol: Option<f32>, muted: Option<bool>) {
+        let name = name.to_string();
+        self.with_coll(|c| {
+            let src = if let Some(g) = c.global_audio.iter_mut().find(|(_, g)| g.name == name) {
+                Some(&mut g.1)
+            } else {
+                c.source_mut(&name)
+            };
+            if let Some(src) = src {
+                if let Some(v) = vol {
+                    src.volume = v;
+                }
+                if let Some(m) = muted {
+                    src.muted = m;
+                }
+            }
+        });
+    }
+
+    /// The ⋮ menu of one volume control (VolControl context menu).
+    fn mixer_item_menu(&mut self, ui: &mut egui::Ui, name: &str, locked: bool, all: &[String]) {
+        let mut l = locked;
+        if ui.checkbox(&mut l, "音量をロック").changed() {
+            self.mixer_set_priv(name, "volume_locked", l);
+            ui.close();
+        }
+        if ui.button("非表示").clicked() {
+            self.mixer_set_priv(name, "mixer_hidden", true);
+            ui.close();
+        }
+        if ui.button("すべて表示").clicked() {
+            for x in all {
+                self.mixer_set_priv(x, "mixer_hidden", false);
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("フィルタ").clicked() {
+            self.filters_for = Some((name.to_string(), 0));
+            ui.close();
+        }
+        if ui.button("プロパティ").clicked() {
+            self.open_props(name);
+            ui.close();
+        }
+        if ui.button("高度な音声プロパティ").clicked() {
+            self.edit.audio_open = true;
+            ui.close();
+        }
+    }
+
     fn mixer_dock(&mut self, ui: &mut egui::Ui) {
         ui.strong("音声ミキサー");
         let priv_bool = |s: &Source, k: &str| {
@@ -2402,126 +2473,118 @@ impl App {
             }
             v
         };
+        let all: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
         let levels = self.engine.shared.levels.lock().clone();
-        let set_priv = |app: &mut App, name: &str, k: &str, v: bool| {
-            let (name, k) = (name.to_string(), k.to_string());
-            app.with_coll(|c| {
-                let src = if let Some(g) = c.global_audio.iter_mut().find(|(_, g)| g.name == name) {
-                    Some(&mut g.1)
-                } else {
-                    c.source_mut(&name)
-                };
-                if let Some(src) = src {
-                    let p = src
-                        .extra
-                        .entry("private_settings".to_string())
-                        .or_insert_with(|| serde_json::json!({}));
-                    if let Some(o) = p.as_object_mut() {
-                        o.insert(k, v.into());
-                    }
-                }
-            });
-        };
+        let [cg, cy, cr] = self.general.mixer_colors();
+        let vertical = self.view.mixer_vertical;
         let toolbar_h = 26.0;
-        egui::ScrollArea::vertical()
-            .id_salt("mixer")
-            .max_height((ui.available_height() - toolbar_h).max(40.0))
-            .show(ui, |ui| {
-                for s in list.iter().filter(|s| !priv_bool(s, "mixer_hidden")) {
+        let avail_h = (ui.available_height() - toolbar_h).max(60.0);
+        let shown: Vec<&Source> = list.iter().filter(|s| !priv_bool(s, "mixer_hidden")).collect();
+        // draw one meter bar (horizontal or vertical)
+        let meter = |ui: &mut egui::Ui, size: EVec2, peak: f32, vert: bool| {
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(r, 0.0, Color32::from_gray(40));
+            let f = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+            let fill = f(peak);
+            for (lo, hi, col) in [(-60.0, -20.0, cg), (-20.0, -9.0, cy), (-9.0, 0.0, cr)] {
+                let (a, b) = (f(lo), f(hi).min(fill));
+                if b > a {
+                    let rr = if vert {
+                        Rect::from_min_max(
+                            egui::pos2(r.min.x, r.max.y - r.height() * b),
+                            egui::pos2(r.max.x, r.max.y - r.height() * a),
+                        )
+                    } else {
+                        Rect::from_min_max(
+                            egui::pos2(r.min.x + r.width() * a, r.min.y),
+                            egui::pos2(r.min.x + r.width() * b, r.max.y),
+                        )
+                    };
+                    p.rect_filled(rr, 0.0, col);
+                }
+            }
+        };
+        let mut actions: Vec<(String, Option<f32>, Option<bool>)> = Vec::new();
+        let mut menu_for: Vec<(String, bool)> = Vec::new();
+        let _ = &mut menu_for;
+        if vertical {
+            egui::ScrollArea::horizontal().id_salt("mixer").max_height(avail_h).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for s in &shown {
+                        let locked = priv_bool(s, "volume_locked");
+                        ui.allocate_ui(EVec2::new(84.0, avail_h), |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&s.name).small()).truncate());
+                                let db = obsr_core::audio::mul_to_db(s.volume);
+                                ui.small(if db.is_finite() { format!("{db:.1} dB") } else { "-inf dB".into() });
+                                let h = (avail_h - 90.0).max(60.0);
+                                ui.horizontal(|ui| {
+                                    let chans: Vec<f32> = levels.get(&s.name).cloned().unwrap_or_else(|| vec![f32::NEG_INFINITY; 2]);
+                                    for peak in chans.iter().take(8) {
+                                        meter(ui, EVec2::new(4.0, h), *peak, true);
+                                    }
+                                    let mut def = self.fader.db_to_def(db);
+                                    ui.spacing_mut().slider_width = h;
+                                    if ui
+                                        .add_enabled(!locked, egui::Slider::new(&mut def, 0.0..=1.0).vertical().show_value(false))
+                                        .changed()
+                                    {
+                                        actions.push((s.name.clone(), Some(obsr_core::audio::db_to_mul(self.fader.def_to_db(def))), None));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    let mut muted = s.muted;
+                                    if ui.toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" }).changed() {
+                                        actions.push((s.name.clone(), None, Some(muted)));
+                                    }
+                                    ui.menu_button("⋮", |ui| self.mixer_item_menu(ui, &s.name, locked, &all));
+                                });
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            });
+        } else {
+            egui::ScrollArea::vertical().id_salt("mixer").max_height(avail_h).show(ui, |ui| {
+                for s in &shown {
                     let locked = priv_bool(s, "volume_locked");
+                    let db = obsr_core::audio::mul_to_db(s.volume);
                     ui.horizontal(|ui| {
                         ui.label(&s.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let db = obsr_core::audio::mul_to_db(s.volume);
-                            ui.label(if db.is_finite() {
-                                format!("{db:.1} dB")
-                            } else {
-                                "-inf dB".into()
-                            });
+                            ui.label(if db.is_finite() { format!("{db:.1} dB") } else { "-inf dB".into() });
                         });
                     });
-                    // one meter bar per channel, -60..0 dB, green/yellow/red zones like OBS
                     let chans: Vec<f32> = levels.get(&s.name).cloned().unwrap_or_else(|| vec![f32::NEG_INFINITY; 2]);
-                    let [cg, cy, cr] = self.general.mixer_colors();
                     for peak in chans.iter().take(8) {
-                        let (r, _) = ui.allocate_exact_size(EVec2::new(ui.available_width(), 4.0), Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(r, 0.0, Color32::from_gray(40));
-                        let x = |db: f32| r.min.x + r.width() * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                        let fill = x(*peak);
-                        for (lo, hi, col) in [(-60.0, -20.0, cg), (-20.0, -9.0, cy), (-9.0, 0.0, cr)] {
-                            let (a, b) = (x(lo), x(hi).min(fill));
-                            if b > a {
-                                p.rect_filled(Rect::from_min_max(egui::pos2(a, r.min.y), egui::pos2(b, r.max.y)), 0.0, col);
-                            }
-                        }
+                        let w = ui.available_width();
+                        meter(ui, EVec2::new(w, 4.0), *peak, false);
                         ui.add_space(1.0);
                     }
                     ui.horizontal(|ui| {
-                        let mut def = self.fader.db_to_def(obsr_core::audio::mul_to_db(s.volume));
+                        let mut def = self.fader.db_to_def(db);
                         ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(60.0);
-                        let changed = ui
+                        if ui
                             .add_enabled(!locked, egui::Slider::new(&mut def, 0.0..=1.0).show_value(false))
-                            .changed();
-                        let mut muted = s.muted;
-                        let mute = ui
-                            .toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" })
-                            .changed();
-                        ui.menu_button("⋮", |ui| {
-                            let mut l = locked;
-                            if ui.checkbox(&mut l, "音量をロック").changed() {
-                                set_priv(self, &s.name, "volume_locked", l);
-                                ui.close();
-                            }
-                            if ui.button("非表示").clicked() {
-                                set_priv(self, &s.name, "mixer_hidden", true);
-                                ui.close();
-                            }
-                            if ui.button("すべて表示").clicked() {
-                                for x in &list {
-                                    set_priv(self, &x.name, "mixer_hidden", false);
-                                }
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("フィルタ").clicked() {
-                                self.filters_for = Some((s.name.clone(), 0));
-                                ui.close();
-                            }
-                            if ui.button("プロパティ").clicked() {
-                                self.open_props(&s.name);
-                                ui.close();
-                            }
-                            if ui.button("高度な音声プロパティ").clicked() {
-                                self.edit.audio_open = true;
-                                ui.close();
-                            }
-                        });
-                        if changed || mute {
-                            let vol = obsr_core::audio::db_to_mul(self.fader.def_to_db(def));
-                            let name = s.name.clone();
-                            self.with_coll(|c| {
-                                let src = if let Some(g) =
-                                    c.global_audio.iter_mut().find(|(_, g)| g.name == name)
-                                {
-                                    Some(&mut g.1)
-                                } else {
-                                    c.source_mut(&name)
-                                };
-                                if let Some(src) = src {
-                                    if changed {
-                                        src.volume = vol;
-                                    }
-                                    if mute {
-                                        src.muted = muted;
-                                    }
-                                }
-                            });
+                            .changed()
+                        {
+                            actions.push((s.name.clone(), Some(obsr_core::audio::db_to_mul(self.fader.def_to_db(def))), None));
                         }
+                        let mut muted = s.muted;
+                        if ui.toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" }).changed() {
+                            actions.push((s.name.clone(), None, Some(muted)));
+                        }
+                        ui.menu_button("⋮", |ui| self.mixer_item_menu(ui, &s.name, locked, &all));
                     });
                     ui.separator();
                 }
             });
+        }
+        for (n, v, m) in actions {
+            self.mixer_set_volume(&n, v, m);
+        }
         // dock toolbar (OBS: advanced audio properties + menu)
         ui.horizontal(|ui| {
             if ui.small_button("⚙").on_hover_text("高度な音声プロパティ").clicked() {
@@ -2529,9 +2592,15 @@ impl App {
             }
             ui.menu_button("⋮", |ui| {
                 if ui.button("すべて表示").clicked() {
-                    for x in &list {
-                        set_priv(self, &x.name, "mixer_hidden", false);
+                    for x in &all {
+                        self.mixer_set_priv(x, "mixer_hidden", false);
                     }
+                    ui.close();
+                }
+                let mut v = self.view.mixer_vertical;
+                if ui.checkbox(&mut v, "縦レイアウト").changed() {
+                    self.view.mixer_vertical = v;
+                    self.view.save();
                     ui.close();
                 }
             });

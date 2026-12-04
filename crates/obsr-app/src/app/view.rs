@@ -27,6 +27,8 @@ pub struct ViewPrefs {
     /// リストボックスのツールバー (+ / − / ⚙ … under the lists)
     pub listbox_toolbars: bool,
     pub source_icons: bool,
+    /// audio mixer vertical layout (BasicWindow VerticalVolControl)
+    pub mixer_vertical: bool,
 }
 
 impl Default for ViewPrefs {
@@ -39,6 +41,7 @@ impl Default for ViewPrefs {
             source_toolbar: true,
             listbox_toolbars: true,
             source_icons: true,
+            mixer_vertical: false,
         }
     }
 }
