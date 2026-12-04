@@ -343,6 +343,7 @@ impl EngineHandle {
                         OutputConfig::file_extension(&p.rec_format).to_string()
                     };
                     let path = output_path(&p, &dir, "", "", &ext);
+                    *crate::ffmpeg_out::MUXER_CUSTOM.lock() = p.mux_custom.clone();
                     (
                         Target::File {
                             path: path.clone(),
@@ -889,6 +890,9 @@ fn output_path(
     }
     if !suffix.is_empty() {
         base = format!("{base} {suffix}");
+    }
+    if p.no_space_filename {
+        base = base.replace(' ', "_");
     }
     let mut path = dir.join(format!("{base}.{ext}"));
     if !p.overwrite_if_exists {

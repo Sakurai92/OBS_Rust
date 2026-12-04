@@ -1337,6 +1337,9 @@ pub fn custom_ff_args(f: &obsr_core::profile::FfOutput, target: &Target) -> Vec<
     a
 }
 
+/// Recording muxer options (MuxerCustom / RecMuxerCustom), `key=value ...`.
+pub static MUXER_CUSTOM: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
 pub fn file_mux_args(path: &std::path::Path, format: &str) -> Vec<String> {
     let (fmt, extra): (&str, &[&str]) = match format {
         "mp4" => ("mp4", &["-movflags", "+faststart"]),
@@ -1350,6 +1353,7 @@ pub fn file_mux_args(path: &std::path::Path, format: &str) -> Vec<String> {
         _ => ("matroska", &[]),
     };
     let mut a: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+    a.extend(kv_args(&MUXER_CUSTOM.lock()));
     a.extend([
         "-f".to_string(),
         fmt.to_string(),

@@ -357,6 +357,12 @@ impl App {
 
     fn save_now(&mut self) {
         self.scripts_store();
+        // PreviewProgramMode: studio mode survives restarts
+        let studio = self.studio();
+        if self.src_proj.applied && studio != self.general.preview_program_mode {
+            self.general.preview_program_mode = studio;
+            self.general.save();
+        }
         self.store_projectors();
         self.tools
             .store_switcher(&mut self.engine.shared.collection.lock());
@@ -4524,6 +4530,9 @@ impl App {
                                 });
                             }
                             ui.end_row();
+                            ui.label("");
+                            ui.checkbox(&mut g.disable_audio_ducking, "Windows のオーディオダッキングを無効にする");
+                            ui.end_row();
                             // global audio devices (OBSBasicSettings audio tab)
                             {
                                 let outs = obsr_win::wasapi::devices(true);
@@ -5179,6 +5188,12 @@ impl App {
                                     }
                                 });
                             ui.end_row();
+                            ui.label("");
+                            ui.checkbox(&mut p.no_space_filename, "空白文字なしでファイル名を生成");
+                            ui.end_row();
+                            ui.label("カスタムマルチプレクサーの設定");
+                            ui.add(egui::TextEdit::singleline(&mut p.mux_custom).desired_width(280.0).hint_text("key=value ..."));
+                            ui.end_row();
                         }
                         _ => {
                             const RES: [(u32, u32); 10] = [
@@ -5349,6 +5364,7 @@ impl App {
             obsr_win::process::set_priority(&self.general.process_priority);
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             self.general.apply_hotkey_focus();
+            self.general.apply_audio_ducking();
             general::apply_theme(ctx, &self.general);
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));

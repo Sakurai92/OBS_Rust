@@ -500,3 +500,17 @@ fn render(
     queue.lock().0 = 0;
     result
 }
+
+/// Settings → Audio → "Disable Windows audio ducking" (DisableAudioDucking):
+/// opt this process's default-device session out of communications ducking
+/// (OBSBasic::DisableAudioDucking).
+pub fn set_audio_ducking_disabled(disable: bool) -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let dev = enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
+        let ctl = mgr.GetAudioSessionControl(None, 0)?;
+        let ctl2: IAudioSessionControl2 = ctl.cast()?;
+        ctl2.SetDuckingPreference(disable)
+    }
+}

@@ -61,6 +61,8 @@ pub struct GeneralSettings {
     pub multiview_mouse_switch: bool,
     pub swap_scenes_mode: bool,
     pub media_countdown: bool,
+    pub preview_program_mode: bool,
+    pub disable_audio_ducking: bool,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -147,6 +149,8 @@ impl Default for GeneralSettings {
             multiview_mouse_switch: true,
             swap_scenes_mode: true,
             media_countdown: false,
+            preview_program_mode: false,
+            disable_audio_ducking: true,
         }
     }
 }
@@ -241,6 +245,8 @@ impl GeneralSettings {
             multiview_mouse_switch: b(w, "MultiviewMouseSwitch", true),
             swap_scenes_mode: b(w, "SwapScenesMode", true),
             media_countdown: b(w, "MediaControlsCountdownTimer", false),
+            preview_program_mode: b(w, "PreviewProgramMode", false),
+            disable_audio_ducking: b("Audio", "DisableAudioDucking", true),
         }
     }
 
@@ -303,6 +309,14 @@ impl GeneralSettings {
         ini.set(w, "MultiviewMouseSwitch", self.multiview_mouse_switch);
         ini.set(w, "SwapScenesMode", self.swap_scenes_mode);
         ini.set(w, "MediaControlsCountdownTimer", self.media_countdown);
+        ini.set(w, "PreviewProgramMode", self.preview_program_mode);
+        ini.set("Audio", "DisableAudioDucking", self.disable_audio_ducking);
+    }
+
+    pub fn apply_audio_ducking(&self) {
+        if let Err(e) = obsr_win::wasapi::set_audio_ducking_disabled(self.disable_audio_ducking) {
+            log::warn!("audio ducking: {e}");
+        }
     }
 
     pub fn apply_hotkey_focus(&self) {

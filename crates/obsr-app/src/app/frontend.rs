@@ -13,7 +13,7 @@ pub struct SourceProjectors {
     open: Vec<(u64, String)>,
     tex: HashMap<String, (u64, egui::TextureHandle)>,
     tick: u32,
-    applied: bool,
+    pub(super) applied: bool,
 }
 
 impl App {
@@ -131,6 +131,10 @@ impl App {
             obsr_win::process::set_priority(&self.general.process_priority);
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             self.general.apply_hotkey_focus();
+            self.general.apply_audio_ducking();
+            if self.general.preview_program_mode {
+                self.set_studio(true);
+            }
             if self.general.open_stats_on_startup {
                 self.stats.open = true;
             }

@@ -75,6 +75,10 @@ pub struct Profile {
     pub output_mode: String,
     pub rec_path: String,
     pub rec_format: String,
+    /// MuxerCustom / RecMuxerCustom (ffmpeg muxer options, key=value)
+    pub mux_custom: String,
+    /// FileNameWithoutSpace / RecFileNameWithoutSpace
+    pub no_space_filename: bool,
     pub rec_encoder: String,
     pub stream_encoder: String,
     pub video_bitrate_kbps: u32,
@@ -287,6 +291,8 @@ impl Default for Profile {
             output_mode: "Simple".into(),
             rec_path: String::new(),
             rec_format: "mkv".into(),
+            mux_custom: String::new(),
+            no_space_filename: false,
             rec_encoder: "nvenc".into(),
             stream_encoder: "nvenc".into(),
             video_bitrate_kbps: 6000,
@@ -640,6 +646,8 @@ impl Profile {
                 .to_string();
             p.replay_buffer_seconds = ini.get_u32("SimpleOutput", "RecRBTime").unwrap_or(20);
             p.replay_buffer_mb = ini.get_u32("SimpleOutput", "RecRBSize").unwrap_or(512);
+            p.mux_custom = ini.get("SimpleOutput", "MuxerCustom").unwrap_or("").to_string();
+            p.no_space_filename = b("SimpleOutput", "FileNameWithoutSpace", false);
         } else {
             p.rec_path = ini.get("AdvOut", "RecFilePath").unwrap_or("").to_string();
             p.rec_format = ini
@@ -657,6 +665,8 @@ impl Profile {
                 .to_string();
             p.replay_buffer_seconds = ini.get_u32("AdvOut", "RecRBTime").unwrap_or(20);
             p.replay_buffer_mb = ini.get_u32("AdvOut", "RecRBSize").unwrap_or(512);
+            p.mux_custom = ini.get("AdvOut", "RecMuxerCustom").unwrap_or("").to_string();
+            p.no_space_filename = b("AdvOut", "RecFileNameWithoutSpace", false);
         }
         if let Some(svc) = service {
             p.stream_server = svc
@@ -716,6 +726,10 @@ impl Profile {
         ini.set("AdvOut", "RecFormat2", &self.rec_format);
         ini.set("AdvOut", "RecRBTime", self.replay_buffer_seconds);
         ini.set("AdvOut", "RecRBSize", self.replay_buffer_mb);
+        ini.set("SimpleOutput", "MuxerCustom", &self.mux_custom);
+        ini.set("AdvOut", "RecMuxerCustom", &self.mux_custom);
+        ini.set("SimpleOutput", "FileNameWithoutSpace", self.no_space_filename);
+        ini.set("AdvOut", "RecFileNameWithoutSpace", self.no_space_filename);
         ini.set("Output", "DelayEnable", self.delay_enable);
         ini.set("Output", "FilenameFormatting", &self.filename_format);
         ini.set("Output", "OverwriteIfExists", self.overwrite_if_exists);
