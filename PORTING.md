@@ -44,7 +44,7 @@
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
 | 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
-| win-dshow: 映像キャプチャデバイス | 🟡 | ffmpeg の dshow 入力経由（映像・音声） |
+| win-dshow: 映像キャプチャデバイス | 🟡 | 映像はプロセス内（Media Foundation ソースリーダー、解像度・FPS 指定対応）。デバイスの音声は ffmpeg の dshow 入力経由 |
 | win-asio | ⬜ | |
 | image-source: 画像 / スライドショー / 色ソース | ✅ | WIC。GIFアニメ・スライドショー切替効果あり |
 | obs-text（GDI+テキスト） | 🟡 | GDIで描画。主要プロパティ（フォント/色/外枠/背景/ファイル読込） |

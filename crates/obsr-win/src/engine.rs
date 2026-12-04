@@ -926,7 +926,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         String,
         (
             String,
-            crate::ffmpeg_in::FfmpegVideoIn,
+            crate::mf_capture::VideoIn,
             Option<(Tex, u32, u32)>,
             u64,
         ),
@@ -1218,6 +1218,23 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         .into_iter()
                         .filter(|s| s.id == "ffmpeg_source" || s.id == "dshow_input")
                         .filter_map(|s| {
+                            if s.id == "dshow_input" {
+                                // capture devices are read in-process (win-dshow)
+                                let dev =
+                                    s.setting_str("video_device_id").unwrap_or("").to_string();
+                                if dev.is_empty() {
+                                    return None;
+                                }
+                                let m = crate::mf_capture::Mode::from_settings(&s.settings);
+                                return Some((
+                                    s.name,
+                                    vec![
+                                        crate::mf_capture::MF_MARK.to_string(),
+                                        dev,
+                                        format!("{:?}", m),
+                                    ],
+                                ));
+                            }
                             let mut a = crate::ffmpeg_in::input_args(&s.id, &s.settings)?;
                             let mode = s
                                 .extra
@@ -1243,6 +1260,27 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         .any(|(n, a)| n == k && &a.join("\u{1}") == key)
                 });
                 for (name, args) in &wanted {
+                    if !media.contains_key(name)
+                        && args.first().map(|a| a.as_str()) == Some(crate::mf_capture::MF_MARK)
+                    {
+                        let mode = {
+                            let c = shared.collection.lock();
+                            c.source(name)
+                                .map(|s| crate::mf_capture::Mode::from_settings(&s.settings))
+                                .unwrap_or_default()
+                        };
+                        let v = crate::mf_capture::MfVideoIn::start(&args[1], mode);
+                        media.insert(
+                            name.clone(),
+                            (
+                                args.join("\u{1}"),
+                                crate::mf_capture::VideoIn::Mf(v),
+                                None,
+                                0,
+                            ),
+                        );
+                        continue;
+                    }
                     if !media.contains_key(name) {
                         let (vf, input): (Vec<&String>, Vec<&String>) =
                             args.iter().partition(|a| a.starts_with('\u{2}'));
@@ -1256,7 +1294,15 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                             vf.as_deref(),
                         ) {
                             Ok(v) => {
-                                media.insert(name.clone(), (args.join("\u{1}"), v, None, 0));
+                                media.insert(
+                                    name.clone(),
+                                    (
+                                        args.join("\u{1}"),
+                                        crate::mf_capture::VideoIn::Ff(v),
+                                        None,
+                                        0,
+                                    ),
+                                );
                             }
                             Err(e) => log::warn!("media {name}: {e}"),
                         }

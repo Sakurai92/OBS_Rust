@@ -41,6 +41,7 @@ features = [
   "Win32_Media_Audio",
   "Win32_Media_KernelStreaming",
   "Win32_Media_Multimedia",
+  "Win32_Media_MediaFoundation",
   "Win32_Devices_FunctionDiscovery",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",

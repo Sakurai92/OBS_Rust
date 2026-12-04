@@ -267,6 +267,15 @@ impl App {
         self.in_devices = wasapi::devices(false);
         self.out_devices = wasapi::devices(true);
         self.dshow = obsr_win::ffmpeg_in::dshow_devices(&obsr_win::ffmpeg_in::ffmpeg_path());
+        // video devices are opened in-process: list them with their path
+        // ("Friendly Name:path", OBS' video_device_id format)
+        let mf: Vec<String> = obsr_win::mf_capture::devices()
+            .into_iter()
+            .map(|d| format!("{}:{}", d.name, d.path))
+            .collect();
+        if !mf.is_empty() {
+            self.dshow.0 = mf;
+        }
     }
 
     /// OBSBasic::ChangeSceneCollection
@@ -2740,9 +2749,11 @@ impl App {
                                 s.insert(key.into(), "".into());
                             }
                             for d in list {
-                                if ui.selectable_label(*d == shown, d).clicked() {
-                                    // OBS format "name:path"; path is not needed by ffmpeg
-                                    s.insert(key.into(), format!("{d}:").into());
+                                let name = d.split(':').next().unwrap_or(d);
+                                if ui.selectable_label(name == shown, name).clicked() {
+                                    // OBS format "name:path"
+                                    let id = if d.contains(':') { d.clone() } else { format!("{d}:") };
+                                    s.insert(key.into(), id.into());
                                 }
                             }
                         });
