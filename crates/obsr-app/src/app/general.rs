@@ -37,6 +37,10 @@ pub struct GeneralSettings {
     pub mixer_green: u32,
     pub mixer_yellow: u32,
     pub mixer_red: u32,
+    /// [General] ProcessPriority: High, AboveNormal, Normal, BelowNormal, Idle
+    pub process_priority: String,
+    /// [BasicWindow] HideOBSWindowsFromCapture
+    pub hide_from_capture: bool,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -105,6 +109,8 @@ impl Default for GeneralSettings {
             mixer_green: 0x267f26,
             mixer_yellow: 0x267f7f,
             mixer_red: 0x26267f,
+            process_priority: "Normal".into(),
+            hide_from_capture: false,
         }
     }
 }
@@ -175,6 +181,11 @@ impl GeneralSettings {
             mixer_red: ini
                 .get_u32("Accessibility", "MixerRed")
                 .unwrap_or(d.mixer_red),
+            process_priority: ini
+                .get("General", "ProcessPriority")
+                .unwrap_or("Normal")
+                .to_string(),
+            hide_from_capture: b(w, "HideOBSWindowsFromCapture", false),
         }
     }
 
@@ -219,6 +230,8 @@ impl GeneralSettings {
         ini.set(w, "MultiviewDrawNames", self.multiview_draw_names);
         ini.set(w, "MultiviewDrawAreas", self.multiview_draw_areas);
         ini.set("Appearance", "Theme", &self.theme);
+        ini.set("General", "ProcessPriority", &self.process_priority);
+        ini.set(w, "HideOBSWindowsFromCapture", self.hide_from_capture);
     }
 
     pub fn load() -> Self {

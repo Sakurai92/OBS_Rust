@@ -7,6 +7,8 @@
 pub mod clock;
 pub mod ffmpeg_in;
 pub mod ffmpeg_out;
+#[cfg(windows)]
+pub mod process;
 pub mod shot;
 
 #[cfg(windows)]

@@ -13,6 +13,7 @@ pub struct SourceProjectors {
     open: Vec<(u64, String)>,
     tex: HashMap<String, (u64, egui::TextureHandle)>,
     tick: u32,
+    applied: bool,
 }
 
 impl App {
@@ -63,6 +64,51 @@ impl App {
                     }
                 },
                 FrontendCmd::OpenSourceProjector(n) => self.open_source_projector(&n),
+            }
+        }
+    }
+
+    /// Automatic recording split (AdvOut RecSplitFile, by time or size).
+    pub(super) fn auto_split_tick(&mut self) {
+        // window affinity / priority once the windows exist
+        if self.src_proj.tick == 2 && !self.src_proj.applied {
+            self.src_proj.applied = true;
+            obsr_win::process::set_priority(&self.general.process_priority);
+            obsr_win::process::hide_from_capture(self.general.hide_from_capture);
+        }
+        let (split, ty, mins, mb) = {
+            let p = self.engine.shared.profile.lock();
+            (
+                p.output_mode == "Advanced" && p.rec_split,
+                p.rec_split_type.clone(),
+                p.rec_split_time_min,
+                p.rec_split_size_mb,
+            )
+        };
+        if !split || !self.engine.is_active(obsr_win::OutputKind::Recording) {
+            return;
+        }
+        let due = match ty.as_str() {
+            "Time" => self
+                .engine
+                .shared
+                .stats
+                .lock()
+                .recording_since
+                .is_some_and(|t| {
+                    obsr_win::clock::now_ns().saturating_sub(t) >= mins as u64 * 60_000_000_000
+                }),
+            "Size" => self
+                .engine
+                .output_stats(obsr_win::OutputKind::Recording)
+                .is_some_and(|(bytes, _, _)| bytes >= mb as u64 * 1024 * 1024),
+            _ => false,
+        };
+        if due {
+            match self.engine.split_recording() {
+                Ok(Some(p)) => self.msg(format!("録画を分割しました: {}", p.display())),
+                Ok(None) => {}
+                Err(e) => self.msg(e),
             }
         }
     }

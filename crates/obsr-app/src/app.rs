@@ -3545,6 +3545,31 @@ impl App {
                                     }
                                 });
                             ui.end_row();
+                            ui.label("自動的に MP4 へリマックス");
+                            ui.checkbox(&mut p.auto_remux, "");
+                            ui.end_row();
+                            ui.label("プロセスの優先度");
+                            let pr = [
+                                ("High", "高"),
+                                ("AboveNormal", "通常以上"),
+                                ("Normal", "通常"),
+                                ("BelowNormal", "通常以下"),
+                                ("Idle", "アイドル"),
+                            ];
+                            egui::ComboBox::from_id_salt("prio")
+                                .selected_text(pr.iter().find(|x| x.0 == g.process_priority).map(|x| x.1).unwrap_or("通常"))
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in pr {
+                                        ui.selectable_value(&mut g.process_priority, v.to_string(), l);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("レンダラー");
+                            ui.label("Direct3D 11");
+                            ui.end_row();
+                            ui.label("OBS をキャプチャから隠す");
+                            ui.checkbox(&mut g.hide_from_capture, "");
+                            ui.end_row();
                             ui.label("録画ファイル名の書式");
                             ui.add(egui::TextEdit::singleline(&mut p.filename_format).desired_width(280.0));
                             ui.end_row();
@@ -3712,6 +3737,67 @@ impl App {
                                     .suffix(" 秒"),
                             );
                             ui.end_row();
+                            ui.label("リプレイバッファの最大メモリ");
+                            ui.add(
+                                egui::DragValue::new(&mut p.replay_buffer_mb)
+                                    .range(1..=65536)
+                                    .suffix(" MB"),
+                            );
+                            ui.end_row();
+                            ui.label("出力モード");
+                            egui::ComboBox::from_id_salt("outmode")
+                                .selected_text(if p.output_mode == "Advanced" { "詳細" } else { "基本" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut p.output_mode, "Simple".to_string(), "基本");
+                                    ui.selectable_value(&mut p.output_mode, "Advanced".to_string(), "詳細");
+                                });
+                            ui.end_row();
+                            if p.output_mode != "Advanced" {
+                                ui.label("録画品質");
+                                let qs = [
+                                    ("Stream", "配信と同じ"),
+                                    ("Small", "高画質、ファイルサイズ中"),
+                                    ("HQ", "区別がつかない品質、ファイルサイズ大"),
+                                    ("Lossless", "ロスレス品質、ファイルサイズ特大"),
+                                ];
+                                egui::ComboBox::from_id_salt("recq")
+                                    .selected_text(qs.iter().find(|q| q.0 == p.rec_quality).map(|q| q.1).unwrap_or("配信と同じ"))
+                                    .show_ui(ui, |ui| {
+                                        for (v, l) in qs {
+                                            ui.selectable_value(&mut p.rec_quality, v.to_string(), l);
+                                        }
+                                    });
+                                ui.end_row();
+                            } else {
+                                ui.label("録画ファイルの自動分割");
+                                ui.checkbox(&mut p.rec_split, "");
+                                ui.end_row();
+                                if p.rec_split {
+                                    let ts = [("Time", "時間で分割"), ("Size", "サイズで分割"), ("Manual", "手動で分割")];
+                                    ui.label("");
+                                    egui::ComboBox::from_id_salt("split")
+                                        .selected_text(ts.iter().find(|t| t.0 == p.rec_split_type).map(|t| t.1).unwrap_or("時間で分割"))
+                                        .show_ui(ui, |ui| {
+                                            for (v, l) in ts {
+                                                ui.selectable_value(&mut p.rec_split_type, v.to_string(), l);
+                                            }
+                                        });
+                                    ui.end_row();
+                                    match p.rec_split_type.as_str() {
+                                        "Time" => {
+                                            ui.label("分割時間");
+                                            ui.add(egui::DragValue::new(&mut p.rec_split_time_min).range(1..=1_000_000).suffix(" 分"));
+                                            ui.end_row();
+                                        }
+                                        "Size" => {
+                                            ui.label("分割サイズ");
+                                            ui.add(egui::DragValue::new(&mut p.rec_split_size_mb).range(20..=8_388_608).suffix(" MB"));
+                                            ui.end_row();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             ui.label("録画ファイルのパス");
                             ui.horizontal(|ui| {
                                 ui.add(
@@ -3826,6 +3912,8 @@ impl App {
             *self.engine.shared.profile.lock() = live;
             self.general = d.general.clone();
             self.general.save();
+            obsr_win::process::set_priority(&self.general.process_priority);
+            obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             general::apply_theme(ctx, &self.general);
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));
@@ -3869,6 +3957,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_hotkeys();
         self.sync_frontend();
+        self.auto_split_tick();
         self.tools_tick();
         self.scripts_tick();
         if self

@@ -113,6 +113,16 @@ pub struct Profile {
     pub hdr_nominal_peak: u32,
     /// [Video] ScaleType (bicubic, bilinear, lanczos, area)
     pub scale_type: String,
+    /// [Video] AutoRemux: remux finished recordings to mp4
+    pub auto_remux: bool,
+    /// [AdvOut] RecSplitFile / RecSplitFileType ("Time", "Size", "Manual")
+    /// / RecSplitFileTime (minutes) / RecSplitFileSize (MB)
+    pub rec_split: bool,
+    pub rec_split_type: String,
+    pub rec_split_time_min: u32,
+    pub rec_split_size_mb: u32,
+    /// [SimpleOutput] RecQuality: Stream, Small, HQ, Lossless
+    pub rec_quality: String,
 }
 
 impl Default for Profile {
@@ -151,6 +161,12 @@ impl Default for Profile {
             sdr_white_level: 300,
             hdr_nominal_peak: 1000,
             scale_type: "bicubic".into(),
+            auto_remux: true,
+            rec_split: false,
+            rec_split_type: "Time".into(),
+            rec_split_time_min: 15,
+            rec_split_size_mb: 2048,
+            rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
             stream_service_name: String::new(),
             hotkeys: BTreeMap::new(),
@@ -313,6 +329,30 @@ impl Profile {
             .get("Video", "ScaleType")
             .unwrap_or("bicubic")
             .to_string();
+        p.auto_remux = ini
+            .get("Video", "AutoRemux")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(true);
+        p.rec_split = ini
+            .get("AdvOut", "RecSplitFile")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        p.rec_split_type = ini
+            .get("AdvOut", "RecSplitFileType")
+            .unwrap_or("Time")
+            .to_string();
+        p.rec_split_time_min = ini
+            .get_u32("AdvOut", "RecSplitFileTime")
+            .unwrap_or(15)
+            .max(1);
+        p.rec_split_size_mb = ini
+            .get_u32("AdvOut", "RecSplitFileSize")
+            .unwrap_or(2048)
+            .max(1);
+        p.rec_quality = ini
+            .get("SimpleOutput", "RecQuality")
+            .unwrap_or("Stream")
+            .to_string();
         if let Some(h) = ini.sections.get("Hotkeys") {
             p.hotkeys = h.clone();
         }
@@ -454,6 +494,11 @@ impl Profile {
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
         ini.set("SimpleOutput", "RecRBSize", self.replay_buffer_mb);
+        // the advanced-mode keys too, so switching modes keeps the values
+        ini.set("AdvOut", "RecFilePath", &self.rec_path);
+        ini.set("AdvOut", "RecFormat2", &self.rec_format);
+        ini.set("AdvOut", "RecRBTime", self.replay_buffer_seconds);
+        ini.set("AdvOut", "RecRBSize", self.replay_buffer_mb);
         ini.set("Output", "DelayEnable", self.delay_enable);
         ini.set("Output", "FilenameFormatting", &self.filename_format);
         ini.set("Output", "OverwriteIfExists", self.overwrite_if_exists);
@@ -472,6 +517,12 @@ impl Profile {
             &self.hdr_nominal_peak.to_string(),
         );
         ini.set("Video", "ScaleType", &self.scale_type);
+        ini.set("Video", "AutoRemux", self.auto_remux);
+        ini.set("AdvOut", "RecSplitFile", self.rec_split);
+        ini.set("AdvOut", "RecSplitFileType", &self.rec_split_type);
+        ini.set("AdvOut", "RecSplitFileTime", self.rec_split_time_min);
+        ini.set("AdvOut", "RecSplitFileSize", self.rec_split_size_mb);
+        ini.set("SimpleOutput", "RecQuality", &self.rec_quality);
         ini.set(
             "Audio",
             "ChannelSetup",

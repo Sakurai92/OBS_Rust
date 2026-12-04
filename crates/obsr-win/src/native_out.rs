@@ -235,7 +235,8 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
     let Some((codec, _)) = codec_of(cfg) else {
         return false;
     };
-    let hw = true;
+    // constant-quality recordings use the ffmpeg encoders
+    let hw = cfg.quality.is_none();
     let target = match &cfg.target {
         Target::Stream { url } | Target::DelayedStream { url, .. } => {
             crate::ffmpeg_out::is_rtmp(url)

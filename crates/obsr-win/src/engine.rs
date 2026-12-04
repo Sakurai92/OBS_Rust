@@ -368,6 +368,13 @@ impl EngineHandle {
             video_bitrate_kbps: p.video_bitrate_kbps,
             audio_bitrate_kbps: p.audio_bitrate_kbps,
             color: obsr_core::color::VideoColor::from_profile(&p),
+            // Simple output recording quality (SimpleOutput::UpdateRecordingSettings)
+            quality: match (kind, p.output_mode.as_str(), p.rec_quality.as_str()) {
+                (OutputKind::Recording, "Simple", "Small") => Some(23),
+                (OutputKind::Recording, "Simple", "HQ") => Some(16),
+                (OutputKind::Recording, "Simple", "Lossless") => Some(0),
+                _ => None,
+            },
         };
         cfg.validate()?;
         let gpu = self.shared.gpu_device.lock().as_ref().map(|d| d.0.clone());
@@ -727,11 +734,17 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
         Vec::new()
     };
     let path = o.path.clone();
+    let remux = kind == OutputKind::Recording && shared.profile.lock().auto_remux;
     std::thread::spawn(move || {
         out.stop();
-        if let (Some(p), false) = (path, chapters.is_empty()) {
-            if let Err(e) = crate::ffmpeg_out::add_chapters(&find_ffmpeg(), &p, &chapters) {
+        if let (Some(p), false) = (&path, chapters.is_empty()) {
+            if let Err(e) = crate::ffmpeg_out::add_chapters(&find_ffmpeg(), p, &chapters) {
                 log::warn!("chapters: {e}");
+            }
+        }
+        if let (Some(p), true) = (&path, remux) {
+            if let Err(e) = crate::ffmpeg_out::remux_to_mp4(&find_ffmpeg(), p) {
+                log::warn!("auto remux: {e}");
             }
         }
     });

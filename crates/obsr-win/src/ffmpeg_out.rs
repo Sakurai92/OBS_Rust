@@ -151,6 +151,9 @@ pub struct OutputConfig {
     pub audio_bitrate_kbps: u32,
     /// Raw frame format and color description (obs_video_info).
     pub color: obsr_core::color::VideoColor,
+    /// Constant quality instead of CBR (simple mode recording quality):
+    /// CRF / CQP value, 0 = lossless.
+    pub quality: Option<u32>,
 }
 
 impl OutputConfig {
@@ -304,20 +307,42 @@ impl OutputConfig {
                 .map(|s| s.to_string()),
             );
         }
-        a.extend(
-            [
-                "-b:v",
-                &vb,
-                "-maxrate",
-                &vb,
-                "-bufsize",
-                &format!("{}k", self.video_bitrate_kbps * 2),
-                "-g",
-                &gop,
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
+        if let Some(q) = self.quality {
+            // obs-ffmpeg / obs-x264 constant quality (CRF / CQP); drop CBR
+            if let Some(i) = a.iter().position(|v| v == "-rc") {
+                a.drain(i..i + 2);
+            }
+            let q = q.to_string();
+            let rc: Vec<&str> = match self.encoder {
+                VideoEncoder::X264 => vec!["-crf", &q],
+                VideoEncoder::QsvH264 => vec!["-global_quality", &q],
+                VideoEncoder::AmfH264 => vec!["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-qp_b", &q],
+                _ if q == "0" => vec!["-tune", "lossless"],
+                _ => vec!["-rc", "constqp", "-qp", &q],
+            };
+            if q == "0" {
+                if let Some(i) = a.iter().position(|v| v == "-tune") {
+                    a.drain(i..i + 2);
+                }
+            }
+            a.extend(rc.iter().map(|s| s.to_string()));
+            a.extend(["-g".to_string(), gop.clone()]);
+        } else {
+            a.extend(
+                [
+                    "-b:v",
+                    &vb,
+                    "-maxrate",
+                    &vb,
+                    "-bufsize",
+                    &format!("{}k", self.video_bitrate_kbps * 2),
+                    "-g",
+                    &gop,
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        }
         a.extend(
             [
                 "-c:a",
@@ -1005,6 +1030,38 @@ pub fn chapter_metadata(chapters: &[(u64, String)]) -> String {
     m
 }
 
+/// AutoRemux (OBSBasic::AutoRemux): copy a finished recording into an
+/// .mp4 next to it; the original file is kept. Returns the new path.
+pub fn remux_to_mp4(
+    ffmpeg: &std::path::Path,
+    file: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let ext = file
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+        return Ok(file.to_path_buf());
+    }
+    let out = file.with_extension("mp4");
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(file)
+        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+        .arg(&out);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let o = cmd.output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        let _ = std::fs::remove_file(&out);
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    }
+    Ok(out)
+}
+
 /// Write chapter markers into a finished recording (stream copy remux).
 pub fn add_chapters(
     ffmpeg: &std::path::Path,
@@ -1208,6 +1265,7 @@ mod tests {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             color: Default::default(),
+            quality: None,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1245,6 +1303,7 @@ mod tests {
             video_bitrate_kbps: 500,
             audio_bitrate_kbps: 128,
             color: Default::default(),
+            quality: None,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -1309,6 +1368,7 @@ mod delay_tests {
                 video_bitrate_kbps: 300,
                 audio_bitrate_kbps: 96,
                 color: Default::default(),
+                quality: None,
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];
@@ -1404,6 +1464,38 @@ mod delay_tests {
             let t = String::from_utf8_lossy(&o.stdout);
             assert!(t.contains("\"Start\"") && t.contains("A=b"), "{t}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remux_mkv_to_mp4() {
+        let ff = find_ffmpeg();
+        if Command::new(&ff).arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("obsr-remux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.mkv");
+        let ok = Command::new(&ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=1:s=64x64:r=10",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&f)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let out = remux_to_mp4(&ff, &f).unwrap();
+        assert_eq!(out, dir.join("a.mp4"));
+        assert!(out.exists() && f.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
