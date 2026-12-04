@@ -219,6 +219,8 @@ pub struct Native {
     hevc: bool,
     /// pts (100 ns) at which the shown caption is erased
     caption_clear_at: Option<i64>,
+    /// current video bitrate (dynamic bitrate)
+    kbps: u32,
 }
 
 /// Captions waiting for the next video packet of the stream output.
@@ -364,7 +366,11 @@ impl Native {
             ),
             hevc: matches!(codec, VideoCodec::Hevc),
             caption_clear_at: None,
+            kbps: cfg.video_bitrate_kbps,
         };
+        if me.captions {
+            obsr_core::rtmp::dbr::start(cfg.video_bitrate_kbps);
+        }
         if me.captions {
             CAPTIONS.lock().clear();
         }
@@ -421,7 +427,19 @@ impl Native {
     }
 
     /// NV12 / P010 planes (Y, UV), tightly packed.
+    fn dbr_tick(&mut self) {
+        if self.captions {
+            let t = obsr_core::rtmp::dbr::target();
+            if t != 0 && t != self.kbps {
+                log::info!("dynamic bitrate: {} -> {t} kbps", self.kbps);
+                self.venc.set_bitrate(t);
+                self.kbps = t;
+            }
+        }
+    }
+
     pub fn video(&mut self, planes: &[Vec<u8>]) -> Result<(), String> {
+        self.dbr_tick();
         self.buf.clear();
         for p in planes {
             self.buf.extend_from_slice(p);
@@ -437,6 +455,7 @@ impl Native {
 
     /// One frame as an NV12 / P010 texture (gpu_encode_thread).
     pub fn video_texture(&mut self, tex: &ID3D11Texture2D) -> Result<(), String> {
+        self.dbr_tick();
         let pts = (self.frame as f64 * self.frame_ms * 10_000.0) as i64;
         self.frame += 1;
         let pk = self
@@ -467,6 +486,9 @@ impl Native {
 
     /// Drain the encoder and close the sink (ends the RTMP stream / mux input).
     pub fn finish(&mut self) {
+        if self.captions {
+            obsr_core::rtmp::dbr::stop();
+        }
         if let Ok(p) = self.venc.flush() {
             let _ = self.video_packets(p);
         }

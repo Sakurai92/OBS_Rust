@@ -923,6 +923,8 @@ impl App {
         {
             let p = self.engine.shared.profile.lock();
             *obsr_core::rtmp::NETWORK.lock() = (p.bind_ip.parse().ok(), p.low_latency);
+            obsr_core::rtmp::dbr::ENABLED
+                .store(p.dynamic_bitrate, std::sync::atomic::Ordering::Relaxed);
         }
         let due = self.engine.shared.stats.lock().reconnect;
         if let Some((_, at)) = due {
@@ -4301,6 +4303,7 @@ impl App {
                                         p.bind_ip = if ip.trim().is_empty() { "default".into() } else { ip.trim().to_string() };
                                     }
                                 });
+                                ui.checkbox(&mut p.dynamic_bitrate, "輻輳を管理するためにビットレートを動的に変更する");
                                 ui.checkbox(&mut p.low_latency, "低遅延モードを有効にする");
                             });
                             ui.end_row();

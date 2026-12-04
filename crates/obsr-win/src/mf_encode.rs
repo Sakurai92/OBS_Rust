@@ -573,6 +573,16 @@ impl H264Encoder {
     }
 
     /// Encodes one NV12 / P010 frame (`pts` in 100 ns).
+    /// Change the CBR bitrate while encoding (dynamic bitrate).
+    pub fn set_bitrate(&mut self, kbps: u32) {
+        if let Ok(api) = self.mft.t.cast::<ICodecAPI>() {
+            let var = windows::core::VARIANT::from(kbps * 1000);
+            unsafe {
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
+            }
+        }
+    }
+
     pub fn encode(&mut self, nv12: &[u8], pts: i64, force_key: bool) -> Result<Vec<Packet>> {
         let s = sample_from(nv12, pts, self.frame_dur)?;
         if force_key {

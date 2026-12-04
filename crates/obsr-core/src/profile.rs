@@ -107,6 +107,8 @@ pub struct Profile {
     /// [Output] BindIP ("default" or an address) / LowLatencyEnable
     pub bind_ip: String,
     pub low_latency: bool,
+    /// [Output] DynamicBitrate
+    pub dynamic_bitrate: bool,
     /// [Video] ColorFormat / ColorSpace / ColorRange
     pub color_format: String,
     pub color_space: String,
@@ -160,6 +162,7 @@ impl Default for Profile {
             max_retries: 25,
             bind_ip: "default".into(),
             low_latency: false,
+            dynamic_bitrate: false,
             color_format: "NV12".into(),
             color_space: "709".into(),
             color_range: "Partial".into(),
@@ -307,6 +310,7 @@ impl Profile {
         p.max_retries = ini.get_u32(o, "MaxRetries").unwrap_or(25);
         p.bind_ip = ini.get(o, "BindIP").unwrap_or("default").to_string();
         p.low_latency = b(o, "LowLatencyEnable", false);
+        p.dynamic_bitrate = b(o, "DynamicBitrate", false);
         p.replay_prefix = ini
             .get("SimpleOutput", "RecRBPrefix")
             .unwrap_or("Replay")
@@ -514,6 +518,7 @@ impl Profile {
         ini.set("Output", "MaxRetries", self.max_retries);
         ini.set("Output", "BindIP", &self.bind_ip);
         ini.set("Output", "LowLatencyEnable", self.low_latency);
+        ini.set("Output", "DynamicBitrate", self.dynamic_bitrate);
         ini.set("SimpleOutput", "RecRBPrefix", &self.replay_prefix);
         ini.set("SimpleOutput", "RecRBSuffix", &self.replay_suffix);
         ini.set("Video", "ColorFormat", &self.color_format);

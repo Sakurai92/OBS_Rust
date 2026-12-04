@@ -444,6 +444,11 @@ impl SendQueue {
             } else if span > DROP_THRESHOLD_MS {
                 self.drop_below(true); // disposable (B) frames first
             }
+            if span > DROP_THRESHOLD_MS / 2 {
+                dbr::congestion();
+            } else {
+                dbr::stable();
+            }
         }
         self.q.push_back(t);
     }
@@ -572,6 +577,55 @@ fn send(c: &Conn, data: &[u8]) -> io::Result<()> {
     let mut g = c.lock();
     g.write_all(data)?;
     g.flush()
+}
+
+/// Dynamic bitrate (rtmp-stream.c dbr_*): lower the encoder bitrate on
+/// congestion, restore it gradually once the connection is stable.
+pub mod dbr {
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    pub static ENABLED: AtomicBool = AtomicBool::new(false);
+    static ORIG: AtomicU32 = AtomicU32::new(0);
+    static CUR: AtomicU32 = AtomicU32::new(0);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    pub fn start(kbps: u32) {
+        ORIG.store(kbps, Ordering::Relaxed);
+        CUR.store(kbps, Ordering::Relaxed);
+        *LAST.lock() = Some(Instant::now());
+    }
+    pub fn stop() {
+        ORIG.store(0, Ordering::Relaxed);
+    }
+    /// Current target in kbps (0 = not active).
+    pub fn target() -> u32 {
+        if ENABLED.load(Ordering::Relaxed) { CUR.load(Ordering::Relaxed) } else { ORIG.load(Ordering::Relaxed) }
+    }
+    pub(super) fn congestion() {
+        let orig = ORIG.load(Ordering::Relaxed);
+        if orig == 0 || !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut l = LAST.lock();
+        if l.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let cur = CUR.load(Ordering::Relaxed);
+        CUR.store((cur * 85 / 100).max(orig / 5).max(50), Ordering::Relaxed);
+        *l = Some(Instant::now());
+    }
+    pub(super) fn stable() {
+        let orig = ORIG.load(Ordering::Relaxed);
+        let cur = CUR.load(Ordering::Relaxed);
+        if orig == 0 || cur >= orig {
+            return;
+        }
+        let mut l = LAST.lock();
+        if l.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+            CUR.store((cur + orig / 20).min(orig), Ordering::Relaxed);
+            *l = Some(Instant::now());
+        }
+    }
 }
 
 /// Advanced > Network (OBS: BindIP, LowLatencyEnable). None = default.
