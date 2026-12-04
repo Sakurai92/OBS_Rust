@@ -26,6 +26,7 @@ pub mod services;
 pub mod source;
 pub mod theme;
 pub mod transition;
+pub mod updater;
 pub mod video_filters;
 pub mod video_io;
 

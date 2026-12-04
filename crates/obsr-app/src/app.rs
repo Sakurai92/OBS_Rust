@@ -174,6 +174,11 @@ struct App {
     fader: FaderType,
     last_rec_path: Option<std::path::PathBuf>,
     general: general::GeneralSettings,
+    /// update check result (UI/update)
+    update: std::sync::Arc<parking_lot::Mutex<UpdateState>>,
+    update_window: bool,
+    update_started: bool,
+    update_shown: bool,
     /// Pending "are you sure" (OBS' WarnBefore* / ConfirmOnExit): output to toggle, or None = exit.
     confirm: Option<Option<OutputKind>>,
     exit_confirmed: bool,
@@ -225,6 +230,10 @@ impl App {
             fader: FaderType::Cubic,
             last_rec_path: None,
             general: general::GeneralSettings::load(),
+            update: Default::default(),
+            update_window: false,
+            update_started: false,
+            update_shown: false,
             confirm: None,
             exit_confirmed: false,
             mv: Default::default(),
@@ -1122,6 +1131,10 @@ impl App {
                 ui.label("OBS_Rust — OBS Studio の Rust 移植版 (GPL-2.0-or-later)");
                 ui.hyperlink_to("OBS Studio", "https://obsproject.com");
                 ui.separator();
+                if ui.button("更新を確認").clicked() {
+                    self.check_updates(true);
+                    ui.close();
+                }
                 let open = |sub: &str| {
                     let d = crate::paths::rust_root().join(sub);
                     let _ = std::fs::create_dir_all(&d);
@@ -1145,6 +1158,83 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Startup / manual update check on a background thread.
+    fn check_updates(&mut self, manual: bool) {
+        if matches!(*self.update.lock(), UpdateState::Checking) {
+            return;
+        }
+        *self.update.lock() = UpdateState::Checking;
+        self.update_window = manual;
+        let st = self.update.clone();
+        std::thread::spawn(move || {
+            let r = obsr_core::updater::check(env!("CARGO_PKG_VERSION"));
+            *st.lock() = match r {
+                Ok(Some(rel)) => UpdateState::Available(rel),
+                Ok(None) => UpdateState::Latest,
+                Err(e) => {
+                    log::info!("update check: {e}");
+                    UpdateState::Error(e.to_string())
+                }
+            };
+        });
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let st = self.update.lock().clone();
+        if matches!(st, UpdateState::Available(_)) && !self.update_window {
+            // startup check found something: show once
+            if !self.update_shown {
+                self.update_window = true;
+                self.update_shown = true;
+            }
+        }
+        if !self.update_window {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("更新")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| match &st {
+                UpdateState::Idle | UpdateState::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("更新を確認しています…");
+                    });
+                }
+                UpdateState::Latest => {
+                    ui.label(format!(
+                        "最新バージョンです（{}）。",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
+                UpdateState::Error(e) => {
+                    ui.label(format!("更新を確認できませんでした: {e}"));
+                }
+                UpdateState::Available(r) => {
+                    ui.label(format!(
+                        "新しいバージョン {} が利用可能です（現在 {}）。",
+                        r.version,
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    if !r.notes.is_empty() {
+                        egui::ScrollArea::vertical()
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                ui.label(&r.notes);
+                            });
+                    }
+                    if ui.button("ダウンロードページを開く").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&r.url));
+                    }
+                }
+            });
+        if !open {
+            self.update_window = false;
+        }
     }
 
     fn open_settings(&mut self) {
@@ -3088,6 +3178,7 @@ impl App {
                             ui.end_row();
                             ui.label("出力");
                             ui.vertical(|ui| {
+                                ui.checkbox(&mut g.enable_auto_updates, "起動時に更新を確認");
                                 ui.checkbox(&mut g.warn_before_start_stream, "配信開始時に確認ダイアログを表示");
                                 ui.checkbox(&mut g.warn_before_stop_stream, "配信停止時に確認ダイアログを表示");
                                 ui.checkbox(&mut g.warn_before_stop_record, "録画停止時に確認ダイアログを表示");
@@ -3661,6 +3752,13 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
         self.dialogs(&ctx);
+        if !self.update_started {
+            self.update_started = true;
+            if self.general.enable_auto_updates {
+                self.check_updates(false);
+            }
+        }
+        self.update_dialog(&ctx);
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) {
             self.save_now();
         }
@@ -4169,4 +4267,14 @@ fn media_controls(ui: &mut egui::Ui, m: &obsr_win::mf_media::MediaCtl) {
     });
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(250));
+}
+
+#[derive(Clone, Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Latest,
+    Available(obsr_core::updater::Release),
+    Error(String),
 }

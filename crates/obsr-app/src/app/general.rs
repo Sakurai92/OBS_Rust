@@ -18,6 +18,8 @@ pub struct GeneralSettings {
     pub source_snapping: bool,
     pub snap_distance: f32,
     pub confirm_on_exit: bool,
+    /// [General] EnableAutoUpdates
+    pub enable_auto_updates: bool,
     pub studio_portrait_layout: bool,
     pub transition_on_double_click: bool,
     pub projector_always_on_top: bool,
@@ -89,6 +91,7 @@ impl Default for GeneralSettings {
             source_snapping: true,
             snap_distance: 10.0,
             confirm_on_exit: true,
+            enable_auto_updates: true,
             studio_portrait_layout: false,
             transition_on_double_click: false,
             projector_always_on_top: false,
@@ -143,6 +146,7 @@ impl GeneralSettings {
             source_snapping: b(w, "SourceSnapping", d.source_snapping),
             snap_distance: f(w, "SnapDistance", d.snap_distance),
             confirm_on_exit: b("General", "ConfirmOnExit", d.confirm_on_exit),
+            enable_auto_updates: b("General", "EnableAutoUpdates", d.enable_auto_updates),
             studio_portrait_layout: b(w, "StudioPortraitLayout", d.studio_portrait_layout),
             transition_on_double_click: b(
                 w,
@@ -197,6 +201,7 @@ impl GeneralSettings {
         ini.set(w, "SourceSnapping", self.source_snapping);
         ini.set(w, "SnapDistance", self.snap_distance);
         ini.set("General", "ConfirmOnExit", self.confirm_on_exit);
+        ini.set("General", "EnableAutoUpdates", self.enable_auto_updates);
         ini.set(w, "StudioPortraitLayout", self.studio_portrait_layout);
         ini.set("Accessibility", "OverrideColors", self.override_colors);
         ini.set("Accessibility", "SelectRed", self.select_red);
