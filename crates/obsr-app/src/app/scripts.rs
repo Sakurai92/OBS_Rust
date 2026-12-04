@@ -9,6 +9,7 @@ use obsr_core::SceneCollection;
 use obsr_win::engine::OutputKind;
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -294,6 +295,40 @@ impl AnyScript {
     fn take_log(&mut self) -> Vec<String> {
         each!(self, s => s.take_log())
     }
+    fn source_types(&mut self) -> Vec<(String, String, i64)> {
+        each!(self, s => s.source_types())
+    }
+    fn source_defaults(&mut self, id: &str) -> Map<String, Value> {
+        each!(self, s => s.source_defaults(id))
+    }
+    fn source_create(&mut self, id: &str, n: &str, m: &Map<String, Value>) {
+        each!(self, s => s.source_create(id, n, m))
+    }
+    fn source_update(&mut self, n: &str, m: &Map<String, Value>) {
+        each!(self, s => s.source_update(n, m))
+    }
+    fn source_destroy(&mut self, n: &str) {
+        each!(self, s => s.source_destroy(n))
+    }
+    fn source_tick(&mut self, n: &str, dt: f64) {
+        each!(self, s => s.source_tick(n, dt))
+    }
+    fn source_properties(&mut self, n: &str) -> Vec<Prop> {
+        each!(self, s => s.source_properties(n))
+    }
+    fn source_render(&mut self, n: &str) -> Option<(u32, u32, Vec<Value>)> {
+        each!(self, s => s.source_render(n))
+    }
+}
+
+/// Image decoder for gs_image_file (WIC, BGRA -> RGBA).
+fn decode_image(path: &str) -> Option<obsr_core::script_gfx::Image> {
+    let bytes = std::fs::read(path).ok()?;
+    let (mut px, w, h) = obsr_win::image::decode_bytes(&bytes).ok()?;
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    Some(obsr_core::script_gfx::Image { w, h, rgba: px })
 }
 
 fn python_ini() -> std::path::PathBuf {
@@ -337,6 +372,11 @@ pub struct Scripts {
     prev_scene: String,
     prev_studio: bool,
     log: Vec<String>,
+    /// script-defined source types: id -> (display name, script path)
+    pub src_types: Vec<(String, String, String)>,
+    /// running instances: name -> (script path, type id, settings)
+    src_inst: HashMap<String, (String, String, Map<String, Value>)>,
+    src_serial: u64,
 }
 
 impl App {
@@ -365,6 +405,14 @@ impl App {
 
     /// Load the scripts stored in the current collection.
     pub(super) fn scripts_load(&mut self) {
+        for (n, (p, _, _)) in std::mem::take(&mut self.scripts.src_inst) {
+            if let Some(s) = self.scripts.list.iter_mut().find(|s| s.path() == p) {
+                s.source_destroy(&n);
+            }
+        }
+        self.engine.shared.script_frames.lock().clear();
+        self.scripts.src_types.clear();
+        obsr_core::script_gfx::set_loader(decode_image);
         for s in &mut self.scripts.list {
             s.unload();
         }
@@ -468,6 +516,7 @@ impl App {
                 self.scripts.log.push(l);
             }
         }
+        self.script_sources_tick(dt);
         if self.scripts.log.len() > 500 {
             self.scripts.log.drain(..250);
         }
@@ -489,6 +538,99 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Run script-defined sources (obs_register_source): create / update /
+    /// destroy instances to match the collection, tick and render them.
+    fn script_sources_tick(&mut self, dt: f64) {
+        // registered types (scripts may register at any time)
+        let mut types = Vec::new();
+        for s in &mut self.scripts.list {
+            let p = s.path().to_string();
+            for (id, name, _) in s.source_types() {
+                types.push((id, name, p.clone()));
+            }
+        }
+        self.scripts.src_types = types;
+        let wanted: Vec<(String, String, Map<String, Value>)> = {
+            let c = self.engine.shared.collection.lock();
+            c.sources
+                .iter()
+                .filter(|s| self.scripts.src_types.iter().any(|t| t.0 == s.id))
+                .map(|s| (s.name.clone(), s.id.clone(), s.settings.clone()))
+                .collect()
+        };
+        // destroy vanished / retyped
+        let gone: Vec<String> = self
+            .scripts
+            .src_inst
+            .iter()
+            .filter(|(n, (_, id, _))| !wanted.iter().any(|w| &w.0 == *n && &w.1 == id))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in gone {
+            if let Some((p, _, _)) = self.scripts.src_inst.remove(&n) {
+                if let Some(s) = self.scripts.list.iter_mut().find(|s| s.path() == p) {
+                    s.source_destroy(&n);
+                }
+            }
+            self.engine.shared.script_frames.lock().remove(&n);
+        }
+        for (name, id, settings) in wanted {
+            let Some(path) = self.scripts.src_types.iter().find(|t| t.0 == id).map(|t| t.2.clone()) else {
+                continue;
+            };
+            let Some(s) = self.scripts.list.iter_mut().find(|s| s.path() == path) else { continue };
+            match self.scripts.src_inst.get_mut(&name) {
+                None => {
+                    s.source_create(&id, &name, &settings);
+                    self.scripts.src_inst.insert(name.clone(), (path.clone(), id.clone(), settings));
+                }
+                Some(e) if e.2 != settings => {
+                    s.source_update(&name, &settings);
+                    e.2 = settings;
+                }
+                _ => {}
+            }
+            s.source_tick(&name, dt);
+            if let Some((w, h, ops)) = s.source_render(&name) {
+                let (w, h) = (w.clamp(1, 8192), h.clamp(1, 8192));
+                let px = {
+                    let imgs = obsr_core::script_gfx::IMAGES.lock();
+                    let empty = HashMap::new();
+                    obsr_core::script_gfx::rasterize(w, h, &ops, imgs.as_ref().unwrap_or(&empty))
+                };
+                self.scripts.src_serial += 1;
+                self.engine.shared.script_frames.lock().insert(
+                    name.clone(),
+                    obsr_win::engine::ScriptFrame { width: w, height: h, bgra: px, serial: self.scripts.src_serial },
+                );
+            }
+        }
+    }
+
+    /// Defaults for a new script-defined source.
+    pub(super) fn script_source_defaults(&mut self, id: &str) -> Option<Map<String, Value>> {
+        let path = self.scripts.src_types.iter().find(|t| t.0 == id)?.2.clone();
+        let s = self.scripts.list.iter_mut().find(|s| s.path() == path)?;
+        Some(s.source_defaults(id))
+    }
+
+    /// Properties UI for a script-defined source; returns new settings when changed.
+    pub(super) fn script_source_props_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        name: &str,
+        settings: &mut Map<String, Value>,
+    ) -> bool {
+        let Some((path, _, _)) = self.scripts.src_inst.get(name).cloned() else {
+            ui.label("スクリプトが読み込まれていません");
+            return false;
+        };
+        let Some(s) = self.scripts.list.iter_mut().find(|s| s.path() == path) else { return false };
+        let props = s.source_properties(name);
+        let (changed, _press) = props_ui(ui, props, settings);
+        changed
     }
 
     pub(super) fn scripts_window(&mut self, ctx: &egui::Context) {
@@ -602,144 +744,7 @@ impl App {
                         ui.separator();
                     }
                     let mut settings = s.settings().clone();
-                    let mut changed = false;
-                    let mut press = None;
-                    let def = |m: &Map<String, Value>, k: &str| {
-                        m.get(k)
-                            .cloned()
-                            .or_else(|| obsr_core::scripting::default_of(m, k))
-                    };
-                    for p in s.properties() {
-                        let cur = def(&settings, &p.name);
-                        ui.horizontal(|ui| match &p.kind {
-                            PropKind::Bool => {
-                                let mut b = cur.and_then(|v| v.as_bool()).unwrap_or(false);
-                                if ui.checkbox(&mut b, &p.desc).changed() {
-                                    settings.insert(p.name.clone(), b.into());
-                                    changed = true;
-                                }
-                            }
-                            PropKind::Button => {
-                                if ui.button(&p.desc).clicked() {
-                                    press = Some(p.name.clone());
-                                }
-                            }
-                            PropKind::Int { min, max, .. } => {
-                                ui.label(&p.desc);
-                                let mut v = cur.and_then(|v| v.as_i64()).unwrap_or(0);
-                                if ui
-                                    .add(egui::DragValue::new(&mut v).range(*min..=*max))
-                                    .changed()
-                                {
-                                    settings.insert(p.name.clone(), v.into());
-                                    changed = true;
-                                }
-                            }
-                            PropKind::Float { min, max, step, .. } => {
-                                ui.label(&p.desc);
-                                let mut v = cur.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut v)
-                                            .range(*min..=*max)
-                                            .speed(*step),
-                                    )
-                                    .changed()
-                                {
-                                    settings.insert(p.name.clone(), v.into());
-                                    changed = true;
-                                }
-                            }
-                            PropKind::List { items, .. } => {
-                                ui.label(&p.desc);
-                                let v = cur
-                                    .map(|v| match v {
-                                        Value::String(s) => s,
-                                        o => o.to_string(),
-                                    })
-                                    .unwrap_or_default();
-                                let shown = items
-                                    .iter()
-                                    .find(|(_, x)| *x == v)
-                                    .map(|(l, _)| l.clone())
-                                    .unwrap_or(v.clone());
-                                egui::ComboBox::from_id_salt(&p.name)
-                                    .selected_text(shown)
-                                    .show_ui(ui, |ui| {
-                                        for (l, x) in items {
-                                            if ui.selectable_label(*x == v, l).clicked() {
-                                                let val = x
-                                                    .parse::<i64>()
-                                                    .map(Value::from)
-                                                    .ok()
-                                                    .filter(|_| {
-                                                        !matches!(
-                                                            def(&settings, &p.name),
-                                                            Some(Value::String(_))
-                                                        )
-                                                    })
-                                                    .unwrap_or_else(|| Value::String(x.clone()));
-                                                settings.insert(p.name.clone(), val);
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            }
-                            PropKind::Color => {
-                                ui.label(&p.desc);
-                                let c = cur.and_then(|v| v.as_i64()).unwrap_or(0xffffffff) as u32;
-                                let mut rgb = [
-                                    (c & 0xff) as u8,
-                                    (c >> 8 & 0xff) as u8,
-                                    (c >> 16 & 0xff) as u8,
-                                ];
-                                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                    let v = 0xff000000u32
-                                        | rgb[0] as u32
-                                        | (rgb[1] as u32) << 8
-                                        | (rgb[2] as u32) << 16;
-                                    settings.insert(p.name.clone(), (v as i64).into());
-                                    changed = true;
-                                }
-                            }
-                            PropKind::Text {
-                                multiline,
-                                password,
-                            } => {
-                                ui.label(&p.desc);
-                                let mut t = cur
-                                    .and_then(|v| v.as_str().map(String::from))
-                                    .unwrap_or_default();
-                                let r = if *multiline {
-                                    ui.text_edit_multiline(&mut t)
-                                } else {
-                                    ui.add(egui::TextEdit::singleline(&mut t).password(*password))
-                                };
-                                if r.changed() {
-                                    settings.insert(p.name.clone(), t.into());
-                                    changed = true;
-                                }
-                            }
-                            PropKind::Path { filter } => {
-                                ui.label(&p.desc);
-                                let mut t = cur
-                                    .and_then(|v| v.as_str().map(String::from))
-                                    .unwrap_or_default();
-                                let mut ch = ui.text_edit_singleline(&mut t).changed();
-                                if ui.button("参照").clicked() {
-                                    let _ = filter;
-                                    if let Some(f) = rfd::FileDialog::new().pick_file() {
-                                        t = f.display().to_string();
-                                        ch = true;
-                                    }
-                                }
-                                if ch {
-                                    settings.insert(p.name.clone(), t.into());
-                                    changed = true;
-                                }
-                            }
-                        });
-                    }
+                    let (changed, press) = props_ui(ui, s.properties(), &mut settings);
                     if changed {
                         s.update(settings);
                     }
@@ -762,4 +767,152 @@ impl App {
             self.dirty = true;
         }
     }
+}
+
+/// Draw a script property list (obs_properties_t) over `settings`;
+/// returns (changed, pressed button).
+pub(super) fn props_ui(
+    ui: &mut egui::Ui,
+    props: Vec<Prop>,
+    settings: &mut Map<String, Value>,
+) -> (bool, Option<String>) {
+    let mut changed = false;
+    let mut press = None;
+    let def = |m: &Map<String, Value>, k: &str| {
+        m.get(k)
+            .cloned()
+            .or_else(|| obsr_core::scripting::default_of(m, k))
+    };
+    for p in props {
+        let cur = def(settings, &p.name);
+        ui.horizontal(|ui| match &p.kind {
+            PropKind::Bool => {
+                let mut b = cur.and_then(|v| v.as_bool()).unwrap_or(false);
+                if ui.checkbox(&mut b, &p.desc).changed() {
+                    settings.insert(p.name.clone(), b.into());
+                    changed = true;
+                }
+            }
+            PropKind::Button => {
+                if ui.button(&p.desc).clicked() {
+                    press = Some(p.name.clone());
+                }
+            }
+            PropKind::Int { min, max, .. } => {
+                ui.label(&p.desc);
+                let mut v = cur.and_then(|v| v.as_i64()).unwrap_or(0);
+                if ui
+                    .add(egui::DragValue::new(&mut v).range(*min..=*max))
+                    .changed()
+                {
+                    settings.insert(p.name.clone(), v.into());
+                    changed = true;
+                }
+            }
+            PropKind::Float { min, max, step, .. } => {
+                ui.label(&p.desc);
+                let mut v = cur.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut v)
+                            .range(*min..=*max)
+                            .speed(*step),
+                    )
+                    .changed()
+                {
+                    settings.insert(p.name.clone(), v.into());
+                    changed = true;
+                }
+            }
+            PropKind::List { items, .. } => {
+                ui.label(&p.desc);
+                let v = cur
+                    .map(|v| match v {
+                        Value::String(s) => s,
+                        o => o.to_string(),
+                    })
+                    .unwrap_or_default();
+                let shown = items
+                    .iter()
+                    .find(|(_, x)| *x == v)
+                    .map(|(l, _)| l.clone())
+                    .unwrap_or(v.clone());
+                egui::ComboBox::from_id_salt(&p.name)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for (l, x) in items {
+                            if ui.selectable_label(*x == v, l).clicked() {
+                                let val = x
+                                    .parse::<i64>()
+                                    .map(Value::from)
+                                    .ok()
+                                    .filter(|_| {
+                                        !matches!(
+                                            def(settings, &p.name),
+                                            Some(Value::String(_))
+                                        )
+                                    })
+                                    .unwrap_or_else(|| Value::String(x.clone()));
+                                settings.insert(p.name.clone(), val);
+                                changed = true;
+                            }
+                        }
+                    });
+            }
+            PropKind::Color => {
+                ui.label(&p.desc);
+                let c = cur.and_then(|v| v.as_i64()).unwrap_or(0xffffffff) as u32;
+                let mut rgb = [
+                    (c & 0xff) as u8,
+                    (c >> 8 & 0xff) as u8,
+                    (c >> 16 & 0xff) as u8,
+                ];
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    let v = 0xff000000u32
+                        | rgb[0] as u32
+                        | (rgb[1] as u32) << 8
+                        | (rgb[2] as u32) << 16;
+                    settings.insert(p.name.clone(), (v as i64).into());
+                    changed = true;
+                }
+            }
+            PropKind::Text {
+                multiline,
+                password,
+            } => {
+                ui.label(&p.desc);
+                let mut t = cur
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                let r = if *multiline {
+                    ui.text_edit_multiline(&mut t)
+                } else {
+                    ui.add(egui::TextEdit::singleline(&mut t).password(*password))
+                };
+                if r.changed() {
+                    settings.insert(p.name.clone(), t.into());
+                    changed = true;
+                }
+            }
+            PropKind::Path { filter } => {
+                ui.label(&p.desc);
+                let mut t = cur
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                let mut ch = ui.text_edit_singleline(&mut t).changed();
+                if ui.button("参照").clicked() {
+                    let _ = filter;
+                    if let Some(f) = rfd::FileDialog::new().pick_file() {
+                        t = f.display().to_string();
+                        ch = true;
+                    }
+                }
+                if ch {
+                    settings.insert(p.name.clone(), t.into());
+                    changed = true;
+                }
+            }
+        });
+    }
+    (changed, press)
 }

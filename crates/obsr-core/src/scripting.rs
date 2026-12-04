@@ -227,6 +227,182 @@ fn lua_to_json(v: &LValue) -> Value {
     }
 }
 
+/// obs_register_source + the recorded graphics subset (see script_gfx).
+const LUA_SOURCES: &str = r#"
+local o = obslua
+for k, v in pairs({OBS_SOURCE_TYPE_INPUT=0, OBS_SOURCE_TYPE_FILTER=1, OBS_SOURCE_TYPE_TRANSITION=2,
+  OBS_SOURCE_VIDEO=1, OBS_SOURCE_AUDIO=2, OBS_SOURCE_ASYNC=4, OBS_SOURCE_CUSTOM_DRAW=8,
+  OBS_SOURCE_INTERACTION=32, OBS_SOURCE_COMPOSITE=64, OBS_SOURCE_DO_NOT_DUPLICATE=128,
+  OBS_SOURCE_DEPRECATED=256, OBS_SOURCE_DO_NOT_SELF_MONITOR=512, OBS_SOURCE_CAP_DISABLED=1024,
+  OBS_SOURCE_SRGB=16384,
+  OBS_EFFECT_DEFAULT=0, OBS_EFFECT_DEFAULT_RECT=1, OBS_EFFECT_OPAQUE=2, OBS_EFFECT_SOLID=3,
+  OBS_EFFECT_BICUBIC=4, OBS_EFFECT_LANCZOS=5, OBS_EFFECT_BILINEAR_LOWRES=6, OBS_EFFECT_PREMULTIPLIED_ALPHA=7,
+  OBS_EFFECT_REPEAT=8, OBS_EFFECT_AREA=9,
+  GS_FLIP_U=1, GS_FLIP_V=2, GS_CLEAR_COLOR=1, GS_CLEAR_DEPTH=2, GS_CLEAR_STENCIL=4,
+  GS_BLEND_ZERO=0, GS_BLEND_ONE=1, GS_BLEND_SRCALPHA=4, GS_BLEND_INVSRCALPHA=5}) do
+  if o[k] == nil then o[k] = v end
+end
+o._obsr_types = {}
+o._obsr_inst = {}
+function o.obs_register_source(info)
+  if info and info.id then o._obsr_types[info.id] = info end
+end
+-- graphics recorder
+local G = { ops = nil, stack = {}, m = {1,0,0,1,0,0}, color = 0xffffffff, tex = nil }
+local function mul(m, n) -- m * n (apply n first)
+  return { m[1]*n[1] + m[3]*n[2], m[2]*n[1] + m[4]*n[2], m[1]*n[3] + m[3]*n[4], m[2]*n[3] + m[4]*n[4],
+           m[1]*n[5] + m[3]*n[6] + m[5], m[2]*n[5] + m[4]*n[6] + m[6] }
+end
+function o.obs_enter_graphics() end
+function o.obs_leave_graphics() end
+function o.gs_matrix_push() table.insert(G.stack, G.m) end
+function o.gs_matrix_pop() G.m = table.remove(G.stack) or {1,0,0,1,0,0} end
+function o.gs_matrix_identity() G.m = {1,0,0,1,0,0} end
+function o.gs_matrix_translate3f(x, y, z) G.m = mul(G.m, {1,0,0,1,x or 0,y or 0}) end
+function o.gs_matrix_scale3f(x, y, z) G.m = mul(G.m, {x or 1,0,0,y or 1,0,0}) end
+function o.gs_matrix_rotaa4f(x, y, z, r) if (z or 0) ~= 0 then local c, s = math.cos(r), math.sin(r) G.m = mul(G.m, {c,s,-s,c,0,0}) end end
+function o.gs_blend_state_push() end
+function o.gs_blend_state_pop() end
+function o.gs_blend_function() end
+function o.gs_blend_function_separate() end
+function o.gs_enable_blending() end
+function o.gs_reset_blend_state() end
+function o.gs_enable_framebuffer_srgb() end
+function o.gs_framebuffer_srgb_enabled() return false end
+function o.gs_get_linear_srgb() return false end
+function o.gs_set_linear_srgb() end
+function o.gs_clear(flags, color)
+  if G.ops then
+    for i = #G.ops, 1, -1 do G.ops[i] = nil end
+  end
+end
+function o.obs_get_base_effect(kind) return { kind = kind, loops = 0 } end
+function o.gs_effect_get_param_by_name(e, n) return { e = e, name = n } end
+function o.gs_effect_get_technique(e, n) return { e = e, name = n } end
+function o.gs_technique_begin(t) return 1 end
+function o.gs_technique_begin_pass(t, i) return true end
+function o.gs_technique_end_pass() end
+function o.gs_technique_end() end
+function o.gs_effect_loop(e, tech)
+  if e == nil then return false end
+  e.loops = (e.loops or 0) + 1
+  if e.loops == 1 then G.effect = e return true end
+  e.loops = 0
+  return false
+end
+function o.gs_effect_set_color(p, c) if p and p.name == "color" then G.color = c end end
+function o.gs_effect_set_vec4(p, v)
+  if p and p.name == "color" and v then
+    local function b(x) return math.max(0, math.min(255, math.floor((x or 0) * 255 + 0.5))) end
+    G.color = b(v.w) * 16777216 + b(v.x) * 65536 + b(v.y) * 256 + b(v.z)
+  end
+end
+function o.gs_effect_set_texture(p, t) if p and p.name == "image" then G.tex = t end end
+function o.gs_effect_set_texture_srgb(p, t) o.gs_effect_set_texture(p, t) end
+function o.vec4() return { x = 0, y = 0, z = 0, w = 0 } end
+function o.vec4_set(v, x, y, z, w) v.x, v.y, v.z, v.w = x, y, z, w end
+function o.vec4_from_rgba(v, c) v.x = (c % 256) / 255 v.y = (math.floor(c / 256) % 256) / 255 v.z = (math.floor(c / 65536) % 256) / 255 v.w = (math.floor(c / 16777216) % 256) / 255 end
+local function sprite(tex, w, h, sub)
+  if not G.ops then return end
+  local solid = G.effect and G.effect.kind == o.OBS_EFFECT_SOLID
+  local op = { m = { G.m[1], G.m[2], G.m[3], G.m[4], G.m[5], G.m[6] }, w = w, h = h,
+               color = solid and G.color or 0xffffffff }
+  tex = tex or G.tex
+  if not solid and tex and tex.img then op.img = tex.img end
+  if sub then op.sx, op.sy, op.sw, op.sh = sub[1], sub[2], sub[3], sub[4] end
+  table.insert(G.ops, op)
+end
+function o.gs_draw_sprite(tex, flags, w, h)
+  if (w or 0) == 0 and tex and tex.cx then w, h = tex.cx, tex.cy end
+  sprite(tex, w, h)
+end
+function o.gs_draw_sprite_subregion(tex, flags, x, y, cx, cy) sprite(tex, cx, cy, { x, y, cx, cy }) end
+function o.obs_source_draw(tex, x, y, cx, cy, flip)
+  o.gs_matrix_push() o.gs_matrix_translate3f(x or 0, y or 0, 0)
+  local e = G.effect G.effect = nil
+  if (cx or 0) == 0 and tex then cx, cy = tex.cx, tex.cy end
+  sprite(tex, cx, cy) G.effect = e o.gs_matrix_pop()
+end
+function o.gs_texture_get_width(t) return t and t.cx or 0 end
+function o.gs_texture_get_height(t) return t and t.cy or 0 end
+function o.gs_image_file() return { loaded = false, cx = 0, cy = 0 } end
+function o.gs_image_file_init(img, path)
+  local id, w, h = o._obsr_load_image(path or "")
+  if id then img.loaded, img.cx, img.cy = true, w, h img.texture = { img = id, cx = w, cy = h } img._id = id
+  else img.loaded = false end
+end
+function o.gs_image_file_init_texture(img) end
+function o.gs_image_file_tick(img, ns) return false end
+function o.gs_image_file_update_texture(img) end
+function o.gs_image_file_free(img) if img and img._id then o._obsr_free_image(img._id) img._id = nil end end
+-- instance management called from Rust
+local function settings_of(json) return o.obs_data_create_from_json(json or "{}") end
+function o._obsr_src_types()
+  local t = {}
+  for id, info in pairs(o._obsr_types) do
+    local name = id
+    if info.get_name then local ok, n = pcall(info.get_name, info.type_data) if ok and n then name = n end end
+    table.insert(t, { id, name, info.type or 0 })
+  end
+  return t
+end
+function o._obsr_src_defaults(id)
+  local info = o._obsr_types[id]
+  local s = o.obs_data_create()
+  if info and info.get_defaults then info.get_defaults(s) end
+  return o.obs_data_get_json(s)
+end
+function o._obsr_src_create(id, name, json)
+  local info = o._obsr_types[id]
+  if not info then return false end
+  local s = settings_of(json)
+  if info.get_defaults then
+    local d = o.obs_data_create() info.get_defaults(d)
+    local dj = o.obs_data_get_json(d)
+    o.obs_data_apply(d, s) s = d
+  end
+  local src = o.obs_get_source_by_name and o.obs_get_source_by_name(name) or name
+  local data = info.create and info.create(s, src) or {}
+  o._obsr_inst[name] = { info = info, data = data, settings = s }
+  return true
+end
+function o._obsr_src_update(name, json)
+  local i = o._obsr_inst[name]
+  if not i then return end
+  local s = settings_of(json)
+  if i.info.get_defaults then local d = o.obs_data_create() i.info.get_defaults(d) o.obs_data_apply(d, s) s = d end
+  i.settings = s
+  if i.info.update then i.info.update(i.data, s) end
+end
+function o._obsr_src_destroy(name)
+  local i = o._obsr_inst[name]
+  if not i then return end
+  if i.info.destroy then pcall(i.info.destroy, i.data) end
+  o._obsr_inst[name] = nil
+end
+function o._obsr_src_names() local t = {} for n in pairs(o._obsr_inst) do table.insert(t, n) end return t end
+function o._obsr_src_tick(name, secs)
+  local i = o._obsr_inst[name]
+  if i and i.info.video_tick then i.info.video_tick(i.data, secs) end
+end
+function o._obsr_src_props(name)
+  local i = o._obsr_inst[name]
+  if i and i.info.get_properties then return i.info.get_properties(i.data) end
+  return nil
+end
+function o._obsr_src_render(name)
+  local i = o._obsr_inst[name]
+  if not i then return nil end
+  local w = i.info.get_width and i.info.get_width(i.data) or 0
+  local h = i.info.get_height and i.info.get_height(i.data) or 0
+  G.ops, G.stack, G.m, G.color, G.tex, G.effect = {}, {}, {1,0,0,1,0,0}, 0xffffffff, nil, nil
+  if i.info.video_render then i.info.video_render(i.data, o.obs_get_base_effect(o.OBS_EFFECT_DEFAULT)) end
+  local ops = G.ops
+  G.ops = nil
+  return { w = w, h = h, ops = ops }
+end
+"#;
+
 /// obslua functions built on `_obsr_call` (only where not defined natively).
 const LUA_PRELUDE: &str = r#"
 local o = obslua
@@ -620,6 +796,17 @@ fn install_api(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    o.set(
+        "obs_data_apply",
+        lua.create_function(|_, (t, src): (mlua::UserDataRef<Data>, mlua::UserDataRef<Data>)| {
+            let add = src.0.borrow().clone();
+            let mut d = t.0.borrow_mut();
+            for (k, v) in add {
+                d.insert(k, v);
+            }
+            Ok(())
+        })?,
+    )?;
     // ---------------- sources
     o.set(
         "obs_get_source_by_name",
@@ -1337,8 +1524,25 @@ fn install_api(lua: &Lua) -> mlua::Result<()> {
             Ok(name)
         })?,
     )?;
+    o.set(
+        "_obsr_load_image",
+        lua.create_function(|_, path: String| {
+            Ok(match crate::script_gfx::load_image(&path) {
+                Some((i, w, h)) => (Some(i), Some(w), Some(h)),
+                None => (None, None, None),
+            })
+        })?,
+    )?;
+    o.set(
+        "_obsr_free_image",
+        lua.create_function(|_, id: i64| {
+            crate::script_gfx::free_image(id);
+            Ok(())
+        })?,
+    )?;
     g.set("obslua", o)?;
     lua.load(LUA_PRELUDE).set_name("obsr_prelude").exec()?;
+    lua.load(LUA_SOURCES).set_name("obsr_sources").exec()?;
     // LuaJIT / 5.1 compatibility used by many OBS scripts
     lua.load("unpack = unpack or table.unpack; loadstring = loadstring or load")
         .exec()?;
@@ -1461,6 +1665,121 @@ impl Script {
                 self.error = Some(e.to_string());
             }
         }
+    }
+
+    fn o_fn(&self, name: &str) -> Option<Function> {
+        self.lua
+            .globals()
+            .get::<mlua::Table>("obslua")
+            .ok()?
+            .get::<Function>(name)
+            .ok()
+    }
+
+    /// Source types registered with obs_register_source: (id, display name, type).
+    pub fn source_types(&self) -> Vec<(String, String, i64)> {
+        let Some(f) = self.o_fn("_obsr_src_types") else { return Vec::new() };
+        match f.call::<LValue>(()) {
+            Ok(v) => lua_to_json(&v)
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| {
+                            Some((
+                                e[0].as_str()?.to_string(),
+                                e[1].as_str().unwrap_or("").to_string(),
+                                e[2].as_i64().unwrap_or(0),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Instances this script currently runs.
+    pub fn source_instances(&self) -> Vec<String> {
+        self.o_fn("_obsr_src_names")
+            .and_then(|f| f.call::<LValue>(()).ok())
+            .map(|v| {
+                lua_to_json(&v)
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn source_defaults(&self, id: &str) -> Map<String, Value> {
+        self.o_fn("_obsr_src_defaults")
+            .and_then(|f| f.call::<String>(id).ok())
+            .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+            .and_then(|v| v.as_object().cloned())
+            .map(|mut m| {
+                // flatten obs_data defaults into plain values
+                if let Some(Value::Object(d)) = m.remove("\u{1}defaults") {
+                    for (k, v) in d {
+                        m.entry(k).or_insert(v);
+                    }
+                }
+                m
+            })
+            .unwrap_or_default()
+    }
+
+    fn src_call(&mut self, f: &str, args: impl mlua::IntoLuaMulti) -> Option<LValue> {
+        let func = self.o_fn(f)?;
+        match func.call::<LValue>(args) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                None
+            }
+        }
+    }
+
+    pub fn source_create(&mut self, id: &str, name: &str, settings: &Map<String, Value>) {
+        let j = Value::Object(settings.clone()).to_string();
+        self.src_call("_obsr_src_create", (id.to_string(), name.to_string(), j));
+    }
+    pub fn source_update(&mut self, name: &str, settings: &Map<String, Value>) {
+        let j = Value::Object(settings.clone()).to_string();
+        self.src_call("_obsr_src_update", (name.to_string(), j));
+    }
+    pub fn source_destroy(&mut self, name: &str) {
+        self.src_call("_obsr_src_destroy", name.to_string());
+    }
+    pub fn source_tick(&mut self, name: &str, seconds: f64) {
+        self.src_call("_obsr_src_tick", (name.to_string(), seconds));
+    }
+    /// get_properties of an instance.
+    pub fn source_properties(&mut self, name: &str) -> Vec<Prop> {
+        let Some(f) = self.o_fn("_obsr_src_props") else { return Vec::new() };
+        f.call::<mlua::AnyUserData>(name.to_string())
+            .ok()
+            .and_then(|u| u.borrow::<Props>().ok().map(|p| p.0.borrow().props.clone()))
+            .unwrap_or_default()
+    }
+    /// video_render recorded: (width, height, draw ops for script_gfx::rasterize).
+    pub fn source_render(&mut self, name: &str) -> Option<(u32, u32, Vec<Value>)> {
+        let v = lua_to_json(&self.src_call("_obsr_src_render", name.to_string())?);
+        let w = v["w"].as_f64()? as u32;
+        let h = v["h"].as_f64()? as u32;
+        let ops = match &v["ops"] {
+            Value::Array(a) => a.clone(),
+            Value::Object(m) => {
+                // lua_to_json turns sparse/empty tables into objects
+                let mut k: Vec<(usize, Value)> = m
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.parse().ok()?, v.clone())))
+                    .collect();
+                k.sort_by_key(|x| x.0);
+                k.into_iter().map(|x| x.1).collect()
+            }
+            _ => Vec::new(),
+        };
+        Some((w, h, ops))
     }
 
     /// Advance timers and call script_tick (seconds since last call).
@@ -1780,5 +2099,73 @@ function script_tick() print("hit", hit) end
             host,
         );
         assert_eq!(s.error, None);
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    struct H(parking_lot::Mutex<SceneCollection>);
+    impl FrontendHost for H {
+        fn collection(&self) -> parking_lot::MutexGuard<'_, SceneCollection> {
+            self.0.lock()
+        }
+        fn output_active(&self, _: &str) -> bool {
+            false
+        }
+        fn output_set(&self, _: &str, _: bool) {}
+        fn replay_save(&self) {}
+        fn set_program_scene(&self, _: &str) {}
+        fn studio_mode(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn lua_register_source_renders() {
+        let code = r#"
+obs = obslua
+local info = { id = "box_src", type = obs.OBS_SOURCE_TYPE_INPUT, output_flags = obs.OBS_SOURCE_VIDEO }
+info.get_name = function() return "Box" end
+info.create = function(settings, source) return { w = obs.obs_data_get_int(settings, "w") } end
+info.get_defaults = function(s) obs.obs_data_set_default_int(s, "w", 4) end
+info.update = function(d, s) d.w = obs.obs_data_get_int(s, "w") end
+info.get_width = function(d) return d.w end
+info.get_height = function(d) return 2 end
+info.video_render = function(d, effect)
+  local solid = obs.obs_get_base_effect(obs.OBS_EFFECT_SOLID)
+  local color = obs.gs_effect_get_param_by_name(solid, "color")
+  obs.gs_effect_set_color(color, 0xff00ff00)
+  while obs.gs_effect_loop(solid, "Solid") do
+    obs.gs_matrix_push()
+    obs.gs_matrix_translate3f(1, 0, 0)
+    obs.gs_draw_sprite(nil, 0, 2, 2)
+    obs.gs_matrix_pop()
+  end
+end
+obs.obs_register_source(info)
+"#;
+        let dir = std::env::temp_dir().join("obsr_src_test.lua");
+        std::fs::write(&dir, code).unwrap();
+        let host = Rc::new(H(parking_lot::Mutex::new(SceneCollection::new_default("t"))));
+        let mut s = Script::load(dir.to_str().unwrap(), Map::new(), host);
+        assert!(s.error.is_none(), "{:?}", s.error);
+        let t = s.source_types();
+        assert_eq!(t, vec![("box_src".into(), "Box".into(), 0)]);
+        assert_eq!(s.source_defaults("box_src")["w"], 4);
+        s.source_create("box_src", "B1", &Map::new());
+        let (w, h, ops) = s.source_render("B1").unwrap();
+        assert_eq!((w, h, ops.len()), (4, 2, 1));
+        let px = crate::script_gfx::rasterize(w, h, &ops, &Default::default());
+        assert_eq!(&px[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&px[0..4], &[0, 0, 0, 0]);
+        let mut m = Map::new();
+        m.insert("w".into(), 8.into());
+        s.source_update("B1", &m);
+        assert_eq!(s.source_render("B1").unwrap().0, 8);
+        assert_eq!(s.source_instances(), vec!["B1".to_string()]);
+        s.source_destroy("B1");
+        assert!(s.source_instances().is_empty());
     }
 }

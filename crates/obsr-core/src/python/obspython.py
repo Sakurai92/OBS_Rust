@@ -512,6 +512,201 @@ def take_log(id):
     l, s.log = s.log, []
     return l
 
+# ------------------------------------------------------------------ script sources
+OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_TYPE_FILTER, OBS_SOURCE_TYPE_TRANSITION = 0, 1, 2
+OBS_SOURCE_VIDEO, OBS_SOURCE_AUDIO, OBS_SOURCE_ASYNC, OBS_SOURCE_CUSTOM_DRAW = 1, 2, 4, 8
+OBS_SOURCE_INTERACTION, OBS_SOURCE_COMPOSITE, OBS_SOURCE_DO_NOT_DUPLICATE = 32, 64, 128
+OBS_SOURCE_CAP_DISABLED, OBS_SOURCE_SRGB = 1024, 16384
+(OBS_EFFECT_DEFAULT, OBS_EFFECT_DEFAULT_RECT, OBS_EFFECT_OPAQUE, OBS_EFFECT_SOLID, OBS_EFFECT_BICUBIC,
+ OBS_EFFECT_LANCZOS, OBS_EFFECT_BILINEAR_LOWRES, OBS_EFFECT_PREMULTIPLIED_ALPHA, OBS_EFFECT_REPEAT,
+ OBS_EFFECT_AREA) = range(10)
+GS_FLIP_U, GS_FLIP_V = 1, 2
+GS_CLEAR_COLOR, GS_CLEAR_DEPTH, GS_CLEAR_STENCIL = 1, 2, 4
+
+class obs_source_info:
+    def __init__(self):
+        self.id = None; self.type = 0; self.output_flags = 0; self.type_data = None
+
+_types_by_id = {}   # id -> (script, info)
+_inst = {}          # name -> [script, info, data, settings]
+
+def obs_register_source(info):
+    if info is not None and getattr(info, "id", None):
+        _types_by_id[info.id] = (_cur, info)
+
+class _Gs:
+    ops = None; stack = []; m = [1, 0, 0, 1, 0, 0]; color = 0xffffffff; tex = None; effect = None
+_G = _Gs()
+def _mul(m, n):
+    return [m[0]*n[0] + m[2]*n[1], m[1]*n[0] + m[3]*n[1], m[0]*n[2] + m[2]*n[3], m[1]*n[2] + m[3]*n[3],
+            m[0]*n[4] + m[2]*n[5] + m[4], m[1]*n[4] + m[3]*n[5] + m[5]]
+def obs_enter_graphics(): pass
+def obs_leave_graphics(): pass
+def gs_matrix_push(): _G.stack.append(list(_G.m))
+def gs_matrix_pop(): _G.m = _G.stack.pop() if _G.stack else [1, 0, 0, 1, 0, 0]
+def gs_matrix_identity(): _G.m = [1, 0, 0, 1, 0, 0]
+def gs_matrix_translate3f(x, y, z=0): _G.m = _mul(_G.m, [1, 0, 0, 1, x, y])
+def gs_matrix_scale3f(x, y, z=1): _G.m = _mul(_G.m, [x, 0, 0, y, 0, 0])
+def gs_matrix_rotaa4f(x, y, z, r):
+    import math
+    if z: c, s_ = math.cos(r), math.sin(r); _G.m = _mul(_G.m, [c, s_, -s_, c, 0, 0])
+for _n in ["gs_blend_state_push", "gs_blend_state_pop", "gs_blend_function", "gs_blend_function_separate",
+           "gs_enable_blending", "gs_reset_blend_state", "gs_enable_framebuffer_srgb", "gs_set_linear_srgb",
+           "gs_technique_end_pass", "gs_technique_end"]:
+    globals()[_n] = lambda *a: None
+def gs_framebuffer_srgb_enabled(): return False
+def gs_get_linear_srgb(): return False
+def gs_clear(flags, color=None, depth=0, stencil=0):
+    if _G.ops is not None: del _G.ops[:]
+class _Effect:
+    def __init__(self, kind): self.kind = kind; self.loops = 0
+class _Param:
+    def __init__(self, e, n): self.e = e; self.name = n
+def obs_get_base_effect(kind): return _Effect(kind)
+def gs_effect_get_param_by_name(e, n): return _Param(e, n)
+def gs_effect_get_technique(e, n): return _Param(e, n)
+def gs_technique_begin(t): return 1
+def gs_technique_begin_pass(t, i): return True
+def gs_effect_loop(e, tech):
+    if e is None: return False
+    e.loops += 1
+    if e.loops == 1:
+        _G.effect = e; return True
+    e.loops = 0; return False
+def gs_effect_set_color(p, c):
+    if p is not None and p.name == "color": _G.color = c
+class vec4:
+    def __init__(self): self.x = self.y = self.z = self.w = 0.0
+def vec4_set(v, x, y, z, w): v.x, v.y, v.z, v.w = x, y, z, w
+def vec4_from_rgba(v, c):
+    v.x, v.y, v.z, v.w = (c & 255) / 255, (c >> 8 & 255) / 255, (c >> 16 & 255) / 255, (c >> 24 & 255) / 255
+def gs_effect_set_vec4(p, v):
+    if p is not None and p.name == "color":
+        b = lambda x: max(0, min(255, int(x * 255 + 0.5)))
+        _G.color = b(v.w) << 24 | b(v.x) << 16 | b(v.y) << 8 | b(v.z)
+def gs_effect_set_texture(p, t):
+    if p is not None and p.name == "image": _G.tex = t
+gs_effect_set_texture_srgb = gs_effect_set_texture
+class _Tex:
+    def __init__(self, img, cx, cy): self.img, self.cx, self.cy = img, cx, cy
+def _sprite(tex, w, h, sub=None):
+    if _G.ops is None: return
+    solid = _G.effect is not None and _G.effect.kind == OBS_EFFECT_SOLID
+    op = {"m": list(_G.m), "w": w, "h": h, "color": _G.color if solid else 0xffffffff}
+    tex = tex or _G.tex
+    if not solid and tex is not None and getattr(tex, "img", None): op["img"] = tex.img
+    if sub: op["sx"], op["sy"], op["sw"], op["sh"] = sub
+    _G.ops.append(op)
+def gs_draw_sprite(tex, flags, w, h):
+    if not w and tex is not None: w, h = tex.cx, tex.cy
+    _sprite(tex, w, h)
+def gs_draw_sprite_subregion(tex, flags, x, y, cx, cy): _sprite(tex, cx, cy, (x, y, cx, cy))
+def obs_source_draw(tex, x, y, cx, cy, flip):
+    gs_matrix_push(); gs_matrix_translate3f(x, y, 0)
+    e, _G.effect = _G.effect, None
+    if not cx and tex is not None: cx, cy = tex.cx, tex.cy
+    _sprite(tex, cx, cy); _G.effect = e; gs_matrix_pop()
+def gs_texture_get_width(t): return t.cx if t else 0
+def gs_texture_get_height(t): return t.cy if t else 0
+class gs_image_file:
+    def __init__(self): self.loaded = False; self.cx = self.cy = 0; self.texture = None; self._id = None
+def gs_image_file_init(img, path):
+    r = _call("load_image", path or "")
+    if r:
+        img._id, img.cx, img.cy = r; img.loaded = True; img.texture = _Tex(r[0], r[1], r[2])
+    else:
+        img.loaded = False
+def gs_image_file_init_texture(img): pass
+def gs_image_file_tick(img, ns): return False
+def gs_image_file_update_texture(img): pass
+def gs_image_file_free(img):
+    if img is not None and img._id: _call("free_image", img._id); img._id = None
+
+def _with_defaults(info, d):
+    f = getattr(info, "get_defaults", None)
+    s = _Data(d)
+    if f: f(s)
+    return s
+
+def src_types(id):
+    out = []
+    for tid, (s, info) in _types_by_id.items():
+        if s is not _scripts.get(id): continue
+        name = tid
+        f = getattr(info, "get_name", None)
+        if f:
+            try: name = f(info.type_data) or tid
+            except Exception: pass
+        out.append([tid, name, info.type])
+    return out
+
+def src_defaults(tid):
+    s, info = _types_by_id[tid]
+    d = _with_defaults(info, {})
+    r = dict(d.defaults); r.update(d.d)
+    return r
+
+def src_create(tid, name, settings):
+    s, info = _types_by_id[tid]
+    st = _with_defaults(info, settings)
+    res = [None]
+    def go():
+        f = getattr(info, "create", None)
+        res[0] = f(st, _Source(name)) if f else None
+    err = _run(s, go)
+    _inst[name] = [s, info, res[0], st]
+    return err
+
+def src_update(name, settings):
+    i = _inst.get(name)
+    if not i: return None
+    i[3] = _with_defaults(i[1], settings)
+    f = getattr(i[1], "update", None)
+    return _run(i[0], lambda: f(i[2], i[3])) if f else None
+
+def src_destroy(name):
+    i = _inst.pop(name, None)
+    if not i: return None
+    f = getattr(i[1], "destroy", None)
+    return _run(i[0], lambda: f(i[2])) if f else None
+
+def src_names(id):
+    return [n for n, i in _inst.items() if i[0] is _scripts.get(id)]
+
+def src_tick(name, secs):
+    i = _inst.get(name)
+    f = getattr(i[1], "video_tick", None) if i else None
+    return _run(i[0], lambda: f(i[2], secs)) if f else None
+
+def src_props(name):
+    i = _inst.get(name)
+    out = []
+    f = getattr(i[1], "get_properties", None) if i else None
+    if f:
+        def go():
+            p = f(i[2])
+            if p: out.extend(p.props)
+        _run(i[0], go)
+    return out
+
+def src_render(name):
+    i = _inst.get(name)
+    if not i: return None
+    info, data = i[1], i[2]
+    res = {"w": 0, "h": 0, "ops": []}
+    def go():
+        gw, gh = getattr(info, "get_width", None), getattr(info, "get_height", None)
+        res["w"] = gw(data) if gw else 0
+        res["h"] = gh(data) if gh else 0
+        _G.ops, _G.stack, _G.m, _G.color, _G.tex, _G.effect = [], [], [1, 0, 0, 1, 0, 0], 0xffffffff, None, None
+        f = getattr(info, "video_render", None)
+        if f: f(data, obs_get_base_effect(OBS_EFFECT_DEFAULT))
+        res["ops"] = _G.ops
+        _G.ops = None
+    err = _run(i[0], go)
+    if err: res["error"] = err
+    return res
+
 def rpc(cmd):
     c = _json.loads(cmd)
     return _json.dumps(globals()[c["f"]](*c["a"]))

@@ -71,7 +71,18 @@ struct Transition {
     kind: obsr_core::transition::TransitionKind,
 }
 
+/// A frame rendered by a script-defined source (obs_register_source), BGRA.
+#[derive(Default, Clone)]
+pub struct ScriptFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub serial: u64,
+}
+
 pub struct Shared {
+    /// script-defined sources: name -> latest frame (filled by the frontend)
+    pub script_frames: Mutex<HashMap<String, ScriptFrame>>,
     pub collection: Mutex<SceneCollection>,
     pub profile: Mutex<Profile>,
     pub preview: Mutex<PreviewFrame>,
@@ -218,6 +229,7 @@ impl Engine {
             collection: Mutex::new(collection),
             profile: Mutex::new(profile),
             preview: Mutex::new(PreviewFrame::default()),
+            script_frames: Mutex::new(HashMap::new()),
             levels: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             encoder: Mutex::new(encoder),
@@ -1269,6 +1281,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         ),
     > = HashMap::new();
     let mut browser_check = 0u32;
+    // script-defined sources: name -> (texture, serial)
+    let mut script_tex: HashMap<String, (Option<(Tex, u32, u32)>, u64)> = HashMap::new();
     // obs-browser events: last frontend state and per-source active flag
     let mut browser_state = crate::browser_api::State::read(&engine_handle);
     let mut browser_active: Vec<String> = Vec::new();
@@ -1463,6 +1477,33 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 drop(f);
                 if let Some(t) = &b.2 {
                     out.insert(name.clone(), t.clone());
+                }
+            }
+            {
+                let frames = shared.script_frames.lock();
+                script_tex.retain(|k, _| frames.contains_key(k));
+                for (name, f) in frames.iter() {
+                    if f.width == 0 || f.bgra.len() != (f.width * f.height * 4) as usize {
+                        continue;
+                    }
+                    let e = script_tex.entry(name.clone()).or_insert((None, 0));
+                    if e.1 != f.serial {
+                        e.1 = f.serial;
+                        let same = e.0.as_ref().map(|t| (t.1, t.2)) == Some((f.width, f.height));
+                        if same {
+                            let t = &e.0.as_ref().unwrap().0;
+                            unsafe {
+                                dev.context.UpdateSubresource(t, 0, None, f.bgra.as_ptr() as _, f.width * 4, 0)
+                            };
+                        } else {
+                            e.0 = crate::text::upload(&dev, f.width, f.height, &f.bgra)
+                                .ok()
+                                .map(|t| (t, f.width, f.height));
+                        }
+                    }
+                    if let Some(t) = &e.0 {
+                        out.insert(name.clone(), t.clone());
+                    }
                 }
             }
             drop(c);

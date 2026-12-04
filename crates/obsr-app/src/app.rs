@@ -1979,6 +1979,17 @@ impl App {
                         ui.close();
                     }
                 }
+                // obs_register_source from scripts
+                let st = self.scripts.src_types.clone();
+                if !st.is_empty() {
+                    ui.separator();
+                    for (id, label, _) in st {
+                        if ui.button(&label).clicked() {
+                            self.add_source(&id, &label);
+                            ui.close();
+                        }
+                    }
+                }
                 ui.separator();
                 ui.menu_button("既存のソースを追加", |ui| {
                     let existing: Vec<String> = {
@@ -2040,6 +2051,7 @@ impl App {
 
     fn add_source(&mut self, id: &str, label: &str) {
         let name = self.unique_name(label);
+        let script_defaults = self.script_source_defaults(id);
         let canvas = {
             let p = self.engine.shared.profile.lock();
             (p.base_width, p.base_height)
@@ -2050,6 +2062,9 @@ impl App {
                 c.add_scene(&name);
             } else {
                 let mut s = Source::new(id, &name);
+                if let Some(d) = script_defaults.clone() {
+                    s.settings = d;
+                }
                 match id {
                     "wasapi_input_capture" | "wasapi_output_capture" => {
                         s.settings.insert("device_id".into(), "default".into());
@@ -3278,6 +3293,10 @@ impl App {
                             }
                         });
                     ui.label("※ Microsoft Edge WebView2 で描画します。window.obsstudio API・対話・音声（専用ブラウザプロセスのアプリ音声キャプチャ）に対応。");
+                }
+                other if self.scripts.src_types.iter().any(|t| t.0 == other) => {
+                    let n = src.name.clone();
+                    self.script_source_props_ui(ui, &n, &mut s);
                 }
                 other => {
                     ui.colored_label(Color32::YELLOW, format!("ソース種類 '{other}' の専用画面はありません。設定値を直接編集できます。"));

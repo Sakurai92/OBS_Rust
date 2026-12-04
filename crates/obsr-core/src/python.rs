@@ -365,6 +365,65 @@ impl PyScript {
         self.call("unload", json!([self.id]));
     }
 
+    pub fn source_types(&mut self) -> Vec<(String, String, i64)> {
+        self.call("src_types", json!([self.id]))
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        Some((
+                            e[0].as_str()?.to_string(),
+                            e[1].as_str().unwrap_or("").to_string(),
+                            e[2].as_i64().unwrap_or(0),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub fn source_instances(&mut self) -> Vec<String> {
+        self.call("src_names", json!([self.id]))
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    }
+    pub fn source_defaults(&mut self, id: &str) -> Map<String, Value> {
+        self.call("src_defaults", json!([id])).as_object().cloned().unwrap_or_default()
+    }
+    pub fn source_create(&mut self, id: &str, name: &str, settings: &Map<String, Value>) {
+        let r = self.call("src_create", json!([id, name, settings]));
+        self.note_err(&r);
+    }
+    pub fn source_update(&mut self, name: &str, settings: &Map<String, Value>) {
+        let r = self.call("src_update", json!([name, settings]));
+        self.note_err(&r);
+    }
+    pub fn source_destroy(&mut self, name: &str) {
+        let r = self.call("src_destroy", json!([name]));
+        self.note_err(&r);
+    }
+    pub fn source_tick(&mut self, name: &str, secs: f64) {
+        let r = self.call("src_tick", json!([name, secs]));
+        self.note_err(&r);
+    }
+    pub fn source_properties(&mut self, name: &str) -> Vec<Prop> {
+        self.call("src_props", json!([name]))
+            .as_array()
+            .map(|a| a.iter().filter_map(prop_from_json).collect())
+            .unwrap_or_default()
+    }
+    pub fn source_render(&mut self, name: &str) -> Option<(u32, u32, Vec<Value>)> {
+        let v = self.call("src_render", json!([name]));
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+            self.error = Some(e.to_string());
+        }
+        Some((
+            v.get("w")?.as_f64()? as u32,
+            v.get("h")?.as_f64()? as u32,
+            v.get("ops")?.as_array()?.clone(),
+        ))
+    }
+
     pub fn take_log(&mut self) -> Vec<String> {
         self.call("take_log", json!([self.id]))
             .as_array()
@@ -565,5 +624,43 @@ def script_load(s):
         };
         assert!(bad.error.is_some());
         bad.unload();
+        // obs_register_source
+        std::fs::write(
+            dir.join("src.py"),
+            r#"
+import obspython as obs
+info = obs.obs_source_info()
+info.id = "py_box"
+info.type = obs.OBS_SOURCE_TYPE_INPUT
+info.get_name = lambda t: "PyBox"
+def create(settings, source): return {"w": obs.obs_data_get_int(settings, "w")}
+info.create = create
+info.get_defaults = lambda s: obs.obs_data_set_default_int(s, "w", 3)
+info.get_width = lambda d: d["w"]
+info.get_height = lambda d: 1
+def render(d, effect):
+    solid = obs.obs_get_base_effect(obs.OBS_EFFECT_SOLID)
+    obs.gs_effect_set_color(obs.gs_effect_get_param_by_name(solid, "color"), 0xff0000ff)
+    while obs.gs_effect_loop(solid, "Solid"):
+        obs.gs_draw_sprite(None, 0, 1, 1)
+info.video_render = render
+obs.obs_register_source(info)
+"#,
+        )
+        .unwrap();
+        let c2 = Arc::new(Mutex::new(crate::SceneCollection::new_default("t")));
+        let h2 = Rc::new(Host(c2, RefCell::new(Vec::new())));
+        let mut ps = PyScript::load(dir.join("src.py").to_str().unwrap(), Map::new(), h2, None);
+        assert_eq!(ps.error, None);
+        assert_eq!(ps.source_types(), vec![("py_box".into(), "PyBox".into(), 0)]);
+        assert_eq!(ps.source_defaults("py_box")["w"], 3);
+        ps.source_create("py_box", "P1", &Map::new());
+        let (w, h, ops) = ps.source_render("P1").unwrap();
+        assert_eq!((w, h, ops.len()), (3, 1, 1), "{:?}", ps.error);
+        let px = crate::script_gfx::rasterize(w, h, &ops, &Default::default());
+        assert_eq!(&px[0..4], &[255, 0, 0, 255]);
+        assert_eq!(ps.source_instances(), vec!["P1".to_string()]);
+        ps.source_destroy("P1");
+        ps.unload();
     }
 }

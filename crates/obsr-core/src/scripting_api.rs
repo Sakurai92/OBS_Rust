@@ -104,6 +104,14 @@ fn any_source<'a>(c: &'a mut SceneCollection, n: &str) -> Option<&'a mut crate::
 
 pub fn dispatch(host: &dyn FrontendHost, name: &str, a: &[Value]) -> Value {
     match name {
+        "load_image" => match crate::script_gfx::load_image(&s(a, 0)) {
+            Some((i, w, h)) => json!([i, w, h]),
+            None => Value::Null,
+        },
+        "free_image" => {
+            crate::script_gfx::free_image(a.first().and_then(|v| v.as_i64()).unwrap_or(0));
+            Value::Null
+        }
         "output_active" => json!(host.output_active(&s(a, 0))),
         "output_set" => {
             host.output_set(
