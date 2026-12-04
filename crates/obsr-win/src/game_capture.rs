@@ -853,8 +853,8 @@ mod tests {
                     unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
                     let s = unsafe { std::ptr::read_volatile(info) };
                     last = format!(
-                        "kind {} api {} frame {} serial {}",
-                        s.kind, s.api, s.frame, s.serial
+                        "kind {} api {} frame {} serial {} step {} hr {:#x}",
+                        s.kind, s.api, s.frame, s.serial, s.step, s.hresult
                     );
                     if s.frame > 2 && s.kind == KIND_SHTEX_NAMED {
                         assert_eq!((s.width, s.height, s.api), (64, 48, 4));
