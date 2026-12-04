@@ -49,6 +49,9 @@ pub struct GeneralSettings {
     pub hotkey_focus: String,
     /// [General] BrowserHWAccel
     pub browser_hw_accel: bool,
+    pub overflow_hidden: bool,
+    pub overflow_always_visible: bool,
+    pub overflow_selection_hidden: bool,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -124,6 +127,9 @@ impl Default for GeneralSettings {
             sys_tray_minimize: false,
             hotkey_focus: "NeverDisableHotkeys".into(),
             browser_hw_accel: true,
+            overflow_hidden: false,
+            overflow_always_visible: false,
+            overflow_selection_hidden: false,
         }
     }
 }
@@ -207,6 +213,9 @@ impl GeneralSettings {
                 .unwrap_or("NeverDisableHotkeys")
                 .to_string(),
             browser_hw_accel: b("General", "BrowserHWAccel", true),
+            overflow_hidden: b(w, "OverflowHidden", false),
+            overflow_always_visible: b(w, "OverflowAlwaysVisible", false),
+            overflow_selection_hidden: b(w, "OverflowSelectionHidden", false),
         }
     }
 
@@ -258,6 +267,9 @@ impl GeneralSettings {
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
         ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
         ini.set("General", "BrowserHWAccel", self.browser_hw_accel);
+        ini.set(w, "OverflowHidden", self.overflow_hidden);
+        ini.set(w, "OverflowAlwaysVisible", self.overflow_always_visible);
+        ini.set(w, "OverflowSelectionHidden", self.overflow_selection_hidden);
     }
 
     pub fn apply_hotkey_focus(&self) {

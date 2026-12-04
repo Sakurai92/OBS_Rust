@@ -1742,6 +1742,51 @@ impl App {
             }
         }
         let selc = self.general.selection_color();
+        // overflow (OBS: OverflowHidden / OverflowAlwaysVisible /
+        // OverflowSelectionHidden): hatch item areas outside the canvas
+        if !self.general.overflow_hidden {
+            let c = self.engine.shared.collection.lock();
+            if let Some(sc) = c.scene(&c.current_scene) {
+                for it in &sc.items {
+                    let sel = Some(it.id) == self.selected_item;
+                    if !(sel || self.general.overflow_always_visible) {
+                        continue;
+                    }
+                    if !it.visible && !self.general.overflow_selection_hidden {
+                        continue;
+                    }
+                    let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+                        .iter()
+                        .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
+                        .collect();
+                    let bb = Rect::from_points(&pts);
+                    if rect.contains_rect(bb) {
+                        continue;
+                    }
+                    let strips = [
+                        Rect::from_min_max(bb.min, Pos2::new(bb.max.x, rect.min.y)),
+                        Rect::from_min_max(Pos2::new(bb.min.x, rect.max.y), bb.max),
+                        Rect::from_min_max(Pos2::new(bb.min.x, rect.min.y.max(bb.min.y)), Pos2::new(rect.min.x, rect.max.y.min(bb.max.y))),
+                        Rect::from_min_max(Pos2::new(rect.max.x, rect.min.y.max(bb.min.y)), Pos2::new(bb.max.x, rect.max.y.min(bb.max.y))),
+                    ];
+                    let col = Color32::from_rgba_unmultiplied(selc.r(), selc.g(), selc.b(), 110);
+                    for st in strips {
+                        if st.width() <= 0.0 || st.height() <= 0.0 {
+                            continue;
+                        }
+                        let p = painter.with_clip_rect(st.intersect(painter.clip_rect()));
+                        let mut x = st.min.x - st.height();
+                        while x < st.max.x {
+                            p.line_segment(
+                                [Pos2::new(x, st.max.y), Pos2::new(x + st.height(), st.min.y)],
+                                Stroke::new(1.0, col),
+                            );
+                            x += 8.0;
+                        }
+                    }
+                }
+            }
+        }
         // selection box
         if let Some(id) = self.selected_item {
             let c = self.engine.shared.collection.lock();
@@ -4090,6 +4135,13 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.transition_on_double_click, "シーンのダブルクリックでトランジション");
                                 ui.checkbox(&mut g.studio_portrait_layout, "縦型レイアウト");
+                            });
+                            ui.end_row();
+                            ui.label("プレビュー");
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut g.overflow_hidden, "はみ出し領域を非表示");
+                                ui.add_enabled(!g.overflow_hidden, egui::Checkbox::new(&mut g.overflow_always_visible, "はみ出し領域を常に表示"));
+                                ui.add_enabled(!g.overflow_hidden, egui::Checkbox::new(&mut g.overflow_selection_hidden, "非表示のソースもはみ出し領域を表示"));
                             });
                             ui.end_row();
                             ui.label("プロジェクター");
