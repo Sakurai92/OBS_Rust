@@ -369,6 +369,9 @@ impl App {
             s.unload();
         }
         self.scripts.list.clear();
+        if super::menus::safe_mode() {
+            return;
+        }
         let saved = obsr_core::scripting::saved_scripts(&self.engine.shared.collection.lock());
         let host = self.script_host();
         let py = self.python_lib();

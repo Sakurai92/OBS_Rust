@@ -41,7 +41,117 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
+/// `--safe-mode`: scripts and the WebSocket server are not started (OBS 30 safe mode).
+pub fn safe_mode() -> bool {
+    std::env::args().any(|a| a == "--safe-mode")
+}
+
 impl App {
+    /// ヘルプ(H), in OBS' order.
+    pub(super) fn help_menu(&mut self, ui: &mut egui::Ui) {
+        let url = |ui: &mut egui::Ui, label: &str, u: &str| {
+            if ui.button(label).clicked() {
+                let _ = std::process::Command::new("explorer").arg(u).spawn();
+                ui.close();
+            }
+        };
+        url(ui, "ヘルプポータル", "https://obsproject.com/help");
+        url(ui, "Web サイトにアクセス", "https://github.com/sakurai92/obs_rust");
+        url(ui, "Discord サーバーに参加", "https://obsproject.com/discord");
+        ui.separator();
+        ui.menu_button("ログファイル", |ui| {
+            if ui.button("ログファイルを表示").clicked() {
+                open_dir(&rust_root().join("logs"));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("ログビューア").clicked() {
+                self.tools.log_open = true;
+                ui.close();
+            }
+        });
+        ui.menu_button("クラッシュレポート", |ui| {
+            if ui.button("クラッシュレポートを表示").clicked() {
+                open_dir(&rust_root().join("crashes"));
+                ui.close();
+            }
+        });
+        ui.separator();
+        if ui.button("更新を確認").clicked() {
+            self.check_updates(true);
+            ui.close();
+        }
+        url(ui, "新機能", "https://github.com/sakurai92/obs_rust/releases");
+        ui.separator();
+        if safe_mode() {
+            if ui.button("通常モードで再起動").clicked() {
+                self.restart(false);
+            }
+        } else if ui.button("セーフモードで再起動").clicked() {
+            self.restart(true);
+        }
+        ui.separator();
+        if ui.button("OBS_Rust について").clicked() {
+            self.about_open = true;
+            ui.close();
+        }
+    }
+
+    fn restart(&mut self, safe: bool) {
+        self.save_now();
+        if let Ok(exe) = std::env::current_exe() {
+            let mut c = std::process::Command::new(exe);
+            if safe {
+                c.arg("--safe-mode");
+            }
+            if c.spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+    }
+
+    /// OBSAbout
+    pub(super) fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("OBS_Rust について")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.heading("OBS_Rust");
+                    ui.label(format!("バージョン {}", env!("CARGO_PKG_VERSION")));
+                    ui.label("OBS Studio の Rust 移植版");
+                    ui.add_space(6.0);
+                    ui.label("ライセンス: GNU General Public License v2.0 以降");
+                    ui.label("元の C/C++ コード: OBS Project contributors");
+                    ui.hyperlink_to("OBS Studio", "https://obsproject.com");
+                    ui.hyperlink_to("ソースコード", "https://github.com/sakurai92/obs_rust");
+                });
+            });
+        if !open {
+            self.about_open = false;
+        }
+    }
+
+    /// Window title like OBS: "OBS <ver> - プロファイル: P - シーン: C".
+    pub(super) fn title_tick(&mut self, ctx: &egui::Context) {
+        let t = format!(
+            "OBS_Rust {}{} - プロファイル: {} - シーン: {}",
+            env!("CARGO_PKG_VERSION"),
+            if safe_mode() { " (セーフモード)" } else { "" },
+            self.paths.profile_name(),
+            self.paths.collection_name()
+        );
+        if self.title != t {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
+            self.title = t;
+        }
+    }
+
     pub(super) fn file_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("録画を表示").clicked() {
             let dir = self

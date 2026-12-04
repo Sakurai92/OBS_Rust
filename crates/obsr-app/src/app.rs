@@ -160,6 +160,8 @@ struct App {
     missing: missing::MissingState,
     menu_confirm: Option<menus::Confirm>,
     always_on_top: bool,
+    about_open: bool,
+    title: String,
     dock_gen: u32,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
@@ -234,6 +236,8 @@ impl App {
             },
             menu_confirm: None,
             always_on_top: false,
+            about_open: false,
+            title: String::new(),
             dock_gen: 0,
             drag: None,
             settings: None,
@@ -409,6 +413,9 @@ impl App {
 
     /// Load obs-websocket config and start the server if enabled.
     fn init_websocket(&mut self) {
+        if menus::safe_mode() {
+            return;
+        }
         let path = Self::ws_config_path();
         let mut cfg = std::fs::read_to_string(&path)
             .ok()
@@ -1057,36 +1064,7 @@ impl App {
                     ui.close();
                 }
             });
-            ui.menu_button("ヘルプ(H)", |ui| {
-                ui.label("OBS_Rust — OBS Studio の Rust 移植版 (GPL-2.0-or-later)");
-                ui.hyperlink_to("OBS Studio", "https://obsproject.com");
-                ui.separator();
-                if ui.button("更新を確認").clicked() {
-                    self.check_updates(true);
-                    ui.close();
-                }
-                let open = |sub: &str| {
-                    let d = crate::paths::rust_root().join(sub);
-                    let _ = std::fs::create_dir_all(&d);
-                    let _ = std::process::Command::new("explorer").arg(d).spawn();
-                };
-                ui.menu_button("ログファイル", |ui| {
-                    if ui.button("ログフォルダを表示").clicked() {
-                        open("logs");
-                        ui.close();
-                    }
-                    if ui.button("ログビューア").clicked() {
-                        self.tools.log_open = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("クラッシュレポート", |ui| {
-                    if ui.button("クラッシュフォルダを表示").clicked() {
-                        open("crashes");
-                        ui.close();
-                    }
-                });
-            });
+            ui.menu_button("ヘルプ(H)", |ui| self.help_menu(ui));
         });
     }
 
@@ -4014,6 +3992,8 @@ impl eframe::App for App {
         self.menu_confirm_window(&ctx);
         self.remux_window(&ctx);
         self.missing_files_window(&ctx);
+        self.about_window(&ctx);
+        self.title_tick(&ctx);
         if self
             .engine
             .shared
