@@ -328,20 +328,29 @@ impl EngineHandle {
                 };
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| format!("録画フォルダを作れません: {e}"))?;
-                let path = output_path(
-                    &p,
-                    &dir,
-                    "",
-                    "",
-                    OutputConfig::file_extension(&p.rec_format),
-                );
-                (
-                    Target::File {
-                        path: path.clone(),
-                        format: p.rec_format.clone(),
-                    },
-                    Some(path),
-                )
+                let custom = p.output_mode == "Advanced" && p.ff.enabled;
+                if custom && !p.ff.to_file {
+                    // custom output to a URL
+                    if p.ff.url.is_empty() {
+                        return Err("カスタム出力の URL が設定されていません".into());
+                    }
+                    (Target::File { path: PathBuf::from(&p.ff.url), format: "custom".into() }, None)
+                } else {
+                    let dir = if custom && !p.ff.path.is_empty() { PathBuf::from(&p.ff.path) } else { dir };
+                    let ext = if custom {
+                        p.ff.extension.clone()
+                    } else {
+                        OutputConfig::file_extension(&p.rec_format).to_string()
+                    };
+                    let path = output_path(&p, &dir, "", "", &ext);
+                    (
+                        Target::File {
+                            path: path.clone(),
+                            format: p.rec_format.clone(),
+                        },
+                        Some(path),
+                    )
+                }
             }
             OutputKind::Streaming => {
                 if p.stream_server.is_empty() {
@@ -422,6 +431,8 @@ impl EngineHandle {
                 _ => tuning.as_ref().filter(|t| t.constant_quality()).map(|t| t.cq),
             },
             tuning: tuning.clone(),
+            custom: (kind == OutputKind::Recording && p.output_mode == "Advanced" && p.ff.enabled)
+                .then(|| p.ff.clone()),
             audio_tracks: if p.output_mode == "Advanced" {
                 match kind {
                     OutputKind::Streaming => {
@@ -431,7 +442,15 @@ impl EngineHandle {
                     _ => {
                         let v: Vec<(usize, u32)> = (0..6)
                             .filter(|i| p.rec_tracks & (1 << i) != 0)
-                            .map(|i| (i, p.track_bitrates[i]))
+                            .map(|i| {
+                                // custom ffmpeg output: its own audio bitrate
+                                let br = if kind == OutputKind::Recording && p.ff.enabled {
+                                    p.ff.abitrate
+                                } else {
+                                    p.track_bitrates[i]
+                                };
+                                (i, br)
+                            })
                             .collect();
                         if v.is_empty() { vec![(0, p.track_bitrates[0])] } else { v }
                     }

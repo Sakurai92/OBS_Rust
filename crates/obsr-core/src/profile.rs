@@ -138,6 +138,50 @@ pub struct Profile {
     /// [AdvOut] Track1Bitrate.. / Track1Name..
     pub track_bitrates: [u32; 6],
     pub track_names: [String; 6],
+    /// [AdvOut] RecType=FFmpeg "カスタム出力 (FFmpeg)"
+    pub ff: FfOutput,
+}
+
+/// Advanced recording "Custom Output (FFmpeg)" ([AdvOut] FF* keys).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FfOutput {
+    pub enabled: bool,
+    /// FFOutputToFile: file in `path`, else `url`
+    pub to_file: bool,
+    pub path: String,
+    pub url: String,
+    /// ffmpeg muxer name (FFFormat), empty = from the extension
+    pub format: String,
+    pub extension: String,
+    pub mux_custom: String,
+    pub vbitrate: u32,
+    pub gop: u32,
+    pub vencoder: String,
+    pub vcustom: String,
+    pub abitrate: u32,
+    pub aencoder: String,
+    pub acustom: String,
+}
+
+impl Default for FfOutput {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            to_file: true,
+            path: String::new(),
+            url: String::new(),
+            format: String::new(),
+            extension: "mp4".into(),
+            mux_custom: String::new(),
+            vbitrate: 2500,
+            gop: 250,
+            vencoder: "libx264".into(),
+            vcustom: String::new(),
+            abitrate: 160,
+            aencoder: "aac".into(),
+            acustom: String::new(),
+        }
+    }
 }
 
 /// OBS encoder properties used by advanced output mode (obs-nvenc,
@@ -269,6 +313,7 @@ impl Default for Profile {
             rec_tracks: 1,
             track_bitrates: [160; 6],
             track_names: Default::default(),
+            ff: FfOutput::default(),
             rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
             stream_service_name: String::new(),
@@ -408,6 +453,27 @@ impl Profile {
         p.dynamic_bitrate = b(o, "DynamicBitrate", false);
         p.stream_track = ini.get_u32("AdvOut", "TrackIndex").unwrap_or(1).clamp(1, 6);
         p.rec_tracks = ini.get_u32("AdvOut", "RecTracks").unwrap_or(1) & 0x3f;
+        {
+            let a = "AdvOut";
+            let d = FfOutput::default();
+            let g = |k: &str, d: &str| ini.get(a, k).unwrap_or(d).to_string();
+            p.ff = FfOutput {
+                enabled: ini.get(a, "RecType") == Some("FFmpeg"),
+                to_file: ini.get(a, "FFOutputToFile").map(|v| v == "true" || v == "1").unwrap_or(true),
+                path: g("FFFilePath", ""),
+                url: g("FFURL", ""),
+                format: g("FFFormat", ""),
+                extension: g("FFExtension", &d.extension),
+                mux_custom: g("FFMCustom", ""),
+                vbitrate: ini.get_u32(a, "FFVBitrate").unwrap_or(d.vbitrate),
+                gop: ini.get_u32(a, "FFVGOPSize").unwrap_or(d.gop),
+                vencoder: g("FFVEncoder", &d.vencoder),
+                vcustom: g("FFVCustom", ""),
+                abitrate: ini.get_u32(a, "FFABitrate").unwrap_or(d.abitrate),
+                aencoder: g("FFAEncoder", &d.aencoder),
+                acustom: g("FFACustom", ""),
+            };
+        }
         for i in 0..6 {
             p.track_bitrates[i] = ini
                 .get_u32("AdvOut", &format!("Track{}Bitrate", i + 1))
@@ -632,6 +698,23 @@ impl Profile {
         ini.set("Output", "DynamicBitrate", self.dynamic_bitrate);
         ini.set("AdvOut", "TrackIndex", self.stream_track);
         ini.set("AdvOut", "RecTracks", self.rec_tracks);
+        {
+            let (a, f) = ("AdvOut", &self.ff);
+            ini.set(a, "RecType", if f.enabled { "FFmpeg" } else { "Standard" });
+            ini.set(a, "FFOutputToFile", f.to_file);
+            ini.set(a, "FFFilePath", &f.path);
+            ini.set(a, "FFURL", &f.url);
+            ini.set(a, "FFFormat", &f.format);
+            ini.set(a, "FFExtension", &f.extension);
+            ini.set(a, "FFMCustom", &f.mux_custom);
+            ini.set(a, "FFVBitrate", f.vbitrate);
+            ini.set(a, "FFVGOPSize", f.gop);
+            ini.set(a, "FFVEncoder", &f.vencoder);
+            ini.set(a, "FFVCustom", &f.vcustom);
+            ini.set(a, "FFABitrate", f.abitrate);
+            ini.set(a, "FFAEncoder", &f.aencoder);
+            ini.set(a, "FFACustom", &f.acustom);
+        }
         for i in 0..6 {
             ini.set("AdvOut", &format!("Track{}Bitrate", i + 1), self.track_bitrates[i]);
             ini.set("AdvOut", &format!("Track{}Name", i + 1), &self.track_names[i]);

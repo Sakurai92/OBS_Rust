@@ -4753,6 +4753,67 @@ impl App {
                                     ui.end_row();
                                 }
                             } else {
+                                ui.label("録画の種類");
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut p.ff.enabled, false, "標準");
+                                    ui.radio_value(&mut p.ff.enabled, true, "カスタム出力 (FFmpeg)");
+                                });
+                                ui.end_row();
+                                if p.ff.enabled {
+                                    let f = &mut p.ff;
+                                    ui.label("FFmpeg 出力の種類");
+                                    ui.horizontal(|ui| {
+                                        ui.radio_value(&mut f.to_file, true, "ファイルに出力");
+                                        ui.radio_value(&mut f.to_file, false, "URL に出力");
+                                    });
+                                    ui.end_row();
+                                    if f.to_file {
+                                        ui.label("ファイルパス");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(&mut f.path).desired_width(240.0));
+                                            if ui.button("参照").clicked() {
+                                                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                                    f.path = d.display().to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                        ui.label("拡張子");
+                                        ui.add(egui::TextEdit::singleline(&mut f.extension).desired_width(80.0));
+                                        ui.end_row();
+                                    } else {
+                                        ui.label("URL");
+                                        ui.add(egui::TextEdit::singleline(&mut f.url).desired_width(280.0));
+                                        ui.end_row();
+                                    }
+                                    ui.label("コンテナフォーマット");
+                                    ui.add(egui::TextEdit::singleline(&mut f.format).desired_width(140.0).hint_text("既定 (拡張子から)"));
+                                    ui.end_row();
+                                    ui.label("マルチプレクサー設定");
+                                    ui.add(egui::TextEdit::singleline(&mut f.mux_custom).desired_width(280.0).hint_text("key=value ..."));
+                                    ui.end_row();
+                                    ui.label("映像ビットレート");
+                                    ui.add(egui::DragValue::new(&mut f.vbitrate).range(0..=300000).suffix(" Kbps").speed(50));
+                                    ui.end_row();
+                                    ui.label("キーフレーム間隔 (フレーム)");
+                                    ui.add(egui::DragValue::new(&mut f.gop).range(0..=10000));
+                                    ui.end_row();
+                                    ui.label("映像エンコーダ");
+                                    ui.add(egui::TextEdit::singleline(&mut f.vencoder).desired_width(160.0).hint_text("libx264 / h264_nvenc ..."));
+                                    ui.end_row();
+                                    ui.label("映像エンコーダ設定");
+                                    ui.add(egui::TextEdit::singleline(&mut f.vcustom).desired_width(280.0).hint_text("key=value ..."));
+                                    ui.end_row();
+                                    ui.label("音声ビットレート");
+                                    ui.add(egui::DragValue::new(&mut f.abitrate).range(0..=1536).suffix(" Kbps"));
+                                    ui.end_row();
+                                    ui.label("音声エンコーダ");
+                                    ui.add(egui::TextEdit::singleline(&mut f.aencoder).desired_width(160.0).hint_text("aac / libopus ..."));
+                                    ui.end_row();
+                                    ui.label("音声エンコーダ設定");
+                                    ui.add(egui::TextEdit::singleline(&mut f.acustom).desired_width(280.0).hint_text("key=value ..."));
+                                    ui.end_row();
+                                }
                                 ui.label("録画エンコーダ");
                                 let same = p.rec_encoder == "none" || p.rec_encoder.is_empty();
                                 let cur = VideoEncoder::from_obs_id(&p.rec_encoder);

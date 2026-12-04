@@ -160,6 +160,9 @@ pub struct OutputConfig {
     /// mixer tracks to encode (index, kbps); empty = track 1 at
     /// `audio_bitrate_kbps` (advanced output: TrackIndex / RecTracks)
     pub audio_tracks: Vec<(usize, u32)>,
+    /// advanced recording "Custom Output (FFmpeg)": encoders and muxer are
+    /// taken from these settings; the output goes to `Target::File` path
+    pub custom: Option<obsr_core::profile::FfOutput>,
 }
 
 impl OutputConfig {
@@ -216,22 +219,36 @@ impl OutputConfig {
             ins.extend(b);
         }
         a.splice(i + 1..i + 1, ins);
-        // maps right after the video input
+        // the generic audio bitrate would override the per-track ones
+        if let Some(b) = a.iter().position(|x| x == "-b:a") {
+            a.drain(b..b + 2);
+        }
+        // maps and per-track bitrates right after the video input (options
+        // after the output url would be ignored)
         if let Some(v) = a.iter().position(|x| x == "pipe:0") {
             let n = ports.len();
             let mut m = vec!["-map".to_string(), format!("{n}:v")];
             for k in 0..n {
                 m.extend(["-map".to_string(), format!("{k}:a")]);
             }
+            for (k, (_, kbps)) in tracks.iter().enumerate() {
+                m.extend([format!("-b:a:{k}"), format!("{kbps}k")]);
+            }
             a.splice(v + 1..v + 1, m);
-        }
-        for (k, (_, kbps)) in tracks.iter().enumerate() {
-            a.extend([format!("-b:a:{k}"), format!("{kbps}k")]);
         }
         a
     }
 
     pub fn args(&self, audio_port: u16) -> Vec<String> {
+        let mut a = self.args_std(audio_port);
+        if let (Some(f), Some(v)) = (&self.custom, a.iter().position(|x| x == "pipe:0")) {
+            a.truncate(v + 1);
+            a.extend(custom_ff_args(f, &self.target));
+        }
+        a
+    }
+
+    fn args_std(&self, audio_port: u16) -> Vec<String> {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
         let gop = (self.keyint_sec() * self.fps_num / self.fps_den.max(1)).max(1).to_string();
         let vb = format!("{}k", self.video_bitrate_kbps);
@@ -1211,6 +1228,46 @@ pub fn add_chapters(
 }
 
 /// Muxer arguments for a recording file (RecFormat2 names).
+/// OBS custom ffmpeg output options are "key=value" pairs separated by
+/// spaces (obs-ffmpeg-output.c parse_params) → "-key value".
+fn kv_args(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .filter_map(|p| p.split_once('='))
+        .flat_map(|(k, v)| [format!("-{k}"), v.to_string()])
+        .collect()
+}
+
+/// Encoder / muxer arguments of a custom FFmpeg output.
+pub fn custom_ff_args(f: &obsr_core::profile::FfOutput, target: &Target) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if !f.vencoder.is_empty() {
+        a.extend(["-c:v".into(), f.vencoder.clone()]);
+        if f.vbitrate > 0 {
+            a.extend(["-b:v".into(), format!("{}k", f.vbitrate)]);
+        }
+        if f.gop > 0 {
+            a.extend(["-g".into(), f.gop.to_string()]);
+        }
+        a.extend(kv_args(&f.vcustom));
+    } else {
+        a.push("-vn".into());
+    }
+    if !f.aencoder.is_empty() {
+        a.extend(["-c:a".into(), f.aencoder.clone(), "-b:a".into(), format!("{}k", f.abitrate)]);
+        a.extend(kv_args(&f.acustom));
+    } else {
+        a.push("-an".into());
+    }
+    a.extend(kv_args(&f.mux_custom));
+    if !f.format.is_empty() {
+        a.extend(["-f".into(), f.format.clone()]);
+    }
+    if let Target::File { path, .. } = target {
+        a.push(path.to_string_lossy().into_owned());
+    }
+    a
+}
+
 pub fn file_mux_args(path: &std::path::Path, format: &str) -> Vec<String> {
     let (fmt, extra): (&str, &[&str]) = match format {
         "mp4" => ("mp4", &["-movflags", "+faststart"]),
@@ -1376,6 +1433,7 @@ mod tests {
             quality: None,
             tuning: None,
             audio_tracks: Vec::new(),
+            custom: None,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1410,13 +1468,34 @@ mod tests {
                 ..Default::default()
             }),
             audio_tracks: vec![(0, 160), (2, 96)],
+            custom: None,
         };
         let a = cfg.args_multi(&[1, 2]).join(" ");
         assert!(a.contains("-i tcp://127.0.0.1:1 -probesize 32 -analyzeduration 0 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:2"), "{a}");
-        assert!(a.contains("-i pipe:0 -map 2:v -map 0:a -map 1:a"), "{a}");
+        assert!(a.contains("-i pipe:0 -map 2:v -map 0:a -map 1:a -b:a:0 160k -b:a:1 96k"), "{a}");
+        assert!(!a.contains("-b:a 160k"), "{a}");
+        assert!(a.ends_with("x.mkv"), "{a}");
         assert!(a.contains("-b:a:1 96k"), "{a}");
         assert!(a.contains("-g 120"), "{a}");
         assert!(a.contains("-preset fast"), "{a}");
+    }
+
+    #[test]
+    fn custom_ffmpeg_args() {
+        let f = obsr_core::profile::FfOutput {
+            enabled: true,
+            format: "matroska".into(),
+            vencoder: "libx265".into(),
+            vcustom: "preset=slow crf=20".into(),
+            mux_custom: "cluster_time_limit=500".into(),
+            ..Default::default()
+        };
+        let t = Target::File { path: "out.mkv".into(), format: "custom".into() };
+        let a = custom_ff_args(&f, &t).join(" ");
+        assert_eq!(
+            a,
+            "-c:v libx265 -b:v 2500k -g 250 -preset slow -crf 20 -c:a aac -b:a 160k -cluster_time_limit 500 -f matroska out.mkv"
+        );
     }
 
     /// End-to-end with the real ffmpeg binary (x264), skipped if ffmpeg is missing.
@@ -1447,6 +1526,7 @@ mod tests {
             quality: None,
             tuning: None,
             audio_tracks: Vec::new(),
+            custom: None,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -1514,6 +1594,7 @@ mod delay_tests {
                 quality: None,
                 tuning: None,
                 audio_tracks: Vec::new(),
+                custom: None,
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];
