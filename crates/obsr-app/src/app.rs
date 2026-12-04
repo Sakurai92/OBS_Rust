@@ -303,6 +303,18 @@ impl App {
         app.scripts_load();
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
+        {
+            let c = app.engine.shared.collection.lock();
+            let v = c.extra.get("virtual-camera");
+            let t = v.and_then(|v| v.get("type2")).and_then(|t| t.as_i64()).unwrap_or(0);
+            let name = |k: &str| v.and_then(|v| v.get(k)).and_then(|n| n.as_str()).map(String::from);
+            *obsr_win::engine::VCAM_SOURCE.lock() = match t {
+                1 => Some("\u{1}preview".into()),
+                2 => name("scene"),
+                3 => name("source"),
+                _ => None,
+            };
+        }
         obsr_win::game_capture::register_vulkan_layer();
         general::apply_theme(&cc.egui_ctx, &app.general);
         app.load_preview_state();
@@ -3246,6 +3258,14 @@ impl App {
                         }
                     }
                 });
+                // persist like OBS (collection "virtual-camera")
+                let v = match sel.as_deref() {
+                    None => serde_json::json!({"type2": 0}),
+                    Some("\u{1}preview") => serde_json::json!({"type2": 1}),
+                    Some(n) if scenes.iter().any(|s| s == n) => serde_json::json!({"type2": 2, "scene": n}),
+                    Some(n) => serde_json::json!({"type2": 3, "source": n}),
+                };
+                self.engine.shared.collection.lock().extra.insert("virtual-camera".into(), v);
             });
         });
         let studio = self.studio();
