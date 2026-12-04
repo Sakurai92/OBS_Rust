@@ -473,23 +473,58 @@ impl App {
             .show(ctx, |ui| {
                 ui.columns(2, |cols| {
                     let ui = &mut cols[0];
+                    // OBS: "音声/映像フィルタ" (audio + async video) and "エフェクトフィルタ"
+                    let is_av = |id: &str| {
+                        id == "async_delay_filter" || SPECS.iter().any(|sp| sp.id == id && sp.audio)
+                    };
                     let mut action: Option<(usize, i32)> = None;
-                    for (i, f) in filters.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut f.enabled, "");
-                            if ui.selectable_label(sel == i, &f.name).clicked() {
-                                sel = i;
-                            }
-                            if ui.small_button("▲").clicked() {
-                                action = Some((i, -1));
-                            }
-                            if ui.small_button("▼").clicked() {
-                                action = Some((i, 1));
-                            }
-                            if ui.small_button("🗑").clicked() {
-                                action = Some((i, 0));
+                    for (av, title) in [(true, "音声/映像フィルタ"), (false, "エフェクトフィルタ")] {
+                        if (av && !has_audio && !has_video) || (!av && !has_video) {
+                            continue;
+                        }
+                        ui.strong(title);
+                        let idx: Vec<usize> = (0..filters.len()).filter(|&i| is_av(&filters[i].id) == av).collect();
+                        for (k, &i) in idx.iter().enumerate() {
+                            let f = &mut filters[i];
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut f.enabled, "");
+                                if ui.selectable_label(sel == i, &f.name).clicked() {
+                                    sel = i;
+                                }
+                                if k > 0 && ui.small_button("▲").clicked() {
+                                    action = Some((i, idx[k - 1] as i32 - i as i32));
+                                }
+                                if k + 1 < idx.len() && ui.small_button("▼").clicked() {
+                                    action = Some((i, idx[k + 1] as i32 - i as i32));
+                                }
+                                if ui.small_button("🗑").clicked() {
+                                    action = Some((i, 0));
+                                }
+                            });
+                        }
+                        ui.menu_button("＋ フィルタを追加", |ui| {
+                            for sp in SPECS.iter().filter(|sp| {
+                                is_av(sp.id) == av && ((sp.audio && has_audio) || (!sp.audio && has_video))
+                            }) {
+                                if ui.button(sp.label).clicked() {
+                                    let mut n = sp.label.to_string();
+                                    let mut k = 2;
+                                    while filters.iter().any(|f| f.name == n) {
+                                        n = format!("{} {k}", sp.label);
+                                        k += 1;
+                                    }
+                                    filters.push(Filter {
+                                        id: sp.id.into(),
+                                        name: n,
+                                        enabled: true,
+                                        settings: Map::new(),
+                                    });
+                                    sel = filters.len() - 1;
+                                    ui.close();
+                                }
                             }
                         });
+                        ui.add_space(6.0);
                     }
                     match action {
                         Some((i, 0)) => {
@@ -503,26 +538,6 @@ impl App {
                         }
                         None => {}
                     }
-                    ui.menu_button("＋ フィルタを追加", |ui| {
-                        for sp in SPECS.iter().filter(|s| (s.audio && has_audio) || (!s.audio && has_video)) {
-                            if ui.button(sp.label).clicked() {
-                                let mut n = sp.label.to_string();
-                                let mut k = 2;
-                                while filters.iter().any(|f| f.name == n) {
-                                    n = format!("{} {k}", sp.label);
-                                    k += 1;
-                                }
-                                filters.push(Filter {
-                                    id: sp.id.into(),
-                                    name: n,
-                                    enabled: true,
-                                    settings: Map::new(),
-                                });
-                                sel = filters.len() - 1;
-                                ui.close();
-                            }
-                        }
-                    });
                     let ui = &mut cols[1];
                     if let Some((t, sz)) = preview {
                         let w = ui.available_width();
