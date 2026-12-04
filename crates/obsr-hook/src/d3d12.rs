@@ -95,7 +95,9 @@ unsafe fn setup(
             Quality: 0,
         },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
+        // D3D11 can only open shared D3D12 textures that allow these
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
         ..Default::default()
     };
     let mut tex: Option<ID3D12Resource> = None;

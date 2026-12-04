@@ -404,8 +404,14 @@ pub fn foreground_fullscreen() -> isize {
 
 /// Open a D3D12 hook texture by its name (ID3D11Device1::OpenSharedResourceByName).
 pub fn open_named(dev: &Device, name: &str) -> Option<ID3D11Texture2D> {
+    open_named_r(dev, name)
+        .map_err(|e| log::warn!("open {name}: {e}"))
+        .ok()
+}
+
+pub fn open_named_r(dev: &Device, name: &str) -> windows::core::Result<ID3D11Texture2D> {
     let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    let d1: ID3D11Device1 = dev.device.cast().ok()?;
+    let d1: ID3D11Device1 = dev.device.cast()?;
     unsafe {
         d1.OpenSharedResourceByName::<_, ID3D11Texture2D>(
             windows::core::PCWSTR(w.as_ptr()),
@@ -413,7 +419,6 @@ pub fn open_named(dev: &Device, name: &str) -> Option<ID3D11Texture2D> {
                 | windows::Win32::Graphics::Dxgi::DXGI_SHARED_RESOURCE_WRITE)
                 .0,
         )
-        .ok()
     }
 }
 
@@ -858,8 +863,8 @@ mod tests {
                     );
                     if s.frame > 2 && s.kind == KIND_SHTEX_NAMED {
                         assert_eq!((s.width, s.height, s.api), (64, 48, 4));
-                        let tex = open_named(&dev, &texture_name(pid, s.serial))
-                            .ok_or("OpenSharedResourceByName failed")?;
+                        let tex = open_named_r(&dev, &texture_name(pid, s.serial))
+                            .map_err(|e| format!("OpenSharedResourceByName failed: {e}"))?;
                         let stage = dev
                             .staging(
                                 64,
