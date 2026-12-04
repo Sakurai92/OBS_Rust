@@ -50,6 +50,8 @@ pub struct GeneralSettings {
     /// [General] BrowserHWAccel
     pub browser_hw_accel: bool,
     pub overflow_hidden: bool,
+    pub studio_labels: bool,
+    pub projector_hide_cursor: bool,
     pub overflow_always_visible: bool,
     pub overflow_selection_hidden: bool,
 }
@@ -128,6 +130,8 @@ impl Default for GeneralSettings {
             hotkey_focus: "NeverDisableHotkeys".into(),
             browser_hw_accel: true,
             overflow_hidden: false,
+            studio_labels: true,
+            projector_hide_cursor: false,
             overflow_always_visible: false,
             overflow_selection_hidden: false,
         }
@@ -214,6 +218,8 @@ impl GeneralSettings {
                 .to_string(),
             browser_hw_accel: b("General", "BrowserHWAccel", true),
             overflow_hidden: b(w, "OverflowHidden", false),
+            studio_labels: b(w, "StudioModeLabels", true),
+            projector_hide_cursor: b(w, "HideProjectorCursor", false),
             overflow_always_visible: b(w, "OverflowAlwaysVisible", false),
             overflow_selection_hidden: b(w, "OverflowSelectionHidden", false),
         }
@@ -268,6 +274,8 @@ impl GeneralSettings {
         ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
         ini.set("General", "BrowserHWAccel", self.browser_hw_accel);
         ini.set(w, "OverflowHidden", self.overflow_hidden);
+        ini.set(w, "StudioModeLabels", self.studio_labels);
+        ini.set(w, "HideProjectorCursor", self.projector_hide_cursor);
         ini.set(w, "OverflowAlwaysVisible", self.overflow_always_visible);
         ini.set(w, "OverflowSelectionHidden", self.overflow_selection_hidden);
     }

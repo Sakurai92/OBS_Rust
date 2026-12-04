@@ -548,6 +548,7 @@ impl App {
         let mut closed = Vec::new();
         let studio = self.studio();
         let on_top = self.general.projector_always_on_top;
+        let hide_cursor = self.general.projector_hide_cursor;
         for &(id, program) in &self.projectors {
             let tex = if program || !studio {
                 self.preview.as_ref()
@@ -600,6 +601,9 @@ impl App {
                                 ui.scope_id().with("proj"),
                                 Sense::click(),
                             );
+                            if hide_cursor && resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::None);
+                            }
                             if resp.double_clicked() {
                                 let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
@@ -1209,6 +1213,35 @@ impl App {
     // ------------------------------------------------------------ preview
 
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        if self.studio() && self.general.studio_portrait_layout {
+            // OBS portrait studio layout: preview / controls / program
+            let avail = ui.available_size();
+            let h = ((avail.y - 110.0) / 2.0 - 8.0).max(50.0);
+            ui.allocate_ui(egui::vec2(avail.x, h), |ui| {
+                ui.vertical(|ui| {
+                    if self.general.studio_labels {
+                        let sc = self.engine.shared.collection.lock().current_scene.clone();
+                        ui.label(egui::RichText::new(format!("プレビュー - {sc}")).strong());
+                    }
+                    self.edit_preview(ui);
+                });
+            });
+            ui.allocate_ui(egui::vec2(avail.x, 110.0), |ui| {
+                egui::ScrollArea::horizontal().id_salt("studio_mid").show(ui, |ui| {
+                    ui.horizontal_top(|ui| self.studio_center(ui, 0.0));
+                });
+            });
+            ui.allocate_ui(egui::vec2(avail.x, h), |ui| {
+                ui.vertical(|ui| {
+                    if self.general.studio_labels {
+                        let sc = self.engine.shared.collection.lock().current_program_scene.clone();
+                        ui.label(egui::RichText::new(format!("番組 - {sc}")).strong());
+                    }
+                    self.program_view(ui);
+                });
+            });
+            return;
+        }
         if self.studio() {
             // OBS: preview | transition controls | program
             let avail = ui.available_size();
@@ -1217,7 +1250,10 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.allocate_ui(egui::vec2(w, avail.y), |ui| {
                     ui.vertical(|ui| {
-                        ui.label("プレビュー");
+                        if self.general.studio_labels {
+                            let sc = self.engine.shared.collection.lock().current_scene.clone();
+                            ui.label(egui::RichText::new(format!("プレビュー - {sc}")).strong());
+                        }
                         self.edit_preview(ui);
                     });
                 });
@@ -1226,7 +1262,10 @@ impl App {
                 });
                 ui.allocate_ui(egui::vec2(w, avail.y), |ui| {
                     ui.vertical(|ui| {
-                        ui.label("番組");
+                        if self.general.studio_labels {
+                            let sc = self.engine.shared.collection.lock().current_program_scene.clone();
+                            ui.label(egui::RichText::new(format!("番組 - {sc}")).strong());
+                        }
                         self.program_view(ui);
                     });
                 });
@@ -4135,6 +4174,7 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.transition_on_double_click, "シーンのダブルクリックでトランジション");
                                 ui.checkbox(&mut g.studio_portrait_layout, "縦型レイアウト");
+                                ui.checkbox(&mut g.studio_labels, "プレビュー/番組のラベルを表示");
                             });
                             ui.end_row();
                             ui.label("プレビュー");
@@ -4145,7 +4185,10 @@ impl App {
                             });
                             ui.end_row();
                             ui.label("プロジェクター");
-                            ui.checkbox(&mut g.projector_always_on_top, "常に手前に表示");
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut g.projector_always_on_top, "常に手前に表示");
+                                ui.checkbox(&mut g.projector_hide_cursor, "プロジェクター上でカーソルを隠す");
+                            });
                             ui.end_row();
                             ui.label("マルチビュー");
                             ui.vertical(|ui| {
