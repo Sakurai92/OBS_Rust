@@ -19,6 +19,14 @@ jobs:
           cargo build -p obsr-hook --release
           New-Item -ItemType Directory -Force hookbin | Out-Null
           Copy-Item target/release/obsr_hook.dll hookbin/
+      - name: Build 32-bit hook (inject-helper32 / graphics-hook32)
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo build -p obsr-hook --release --target i686-pc-windows-msvc
+          New-Item -ItemType Directory -Force hook32 | Out-Null
+          Copy-Item target/i686-pc-windows-msvc/release/obsr_hook.dll hook32/obsr_hook32.dll
+          Copy-Item target/i686-pc-windows-msvc/release/obsr_inject.exe hook32/obsr_inject32.exe
+          Copy-Item target/i686-pc-windows-msvc/release/obsr_gl_child.exe hook32/obsr_gl_child32.exe
       - name: Locate Python (Python scripting test)
         run: |
           $dir = Split-Path (Get-Command python).Source
@@ -27,6 +35,7 @@ jobs:
         env:
           OBSR_REQUIRE_D3D: "1"
           OBSR_HOOK_DLL: ${{ github.workspace }}\hookbin\obsr_hook.dll
+          OBSR_HOOK32_DIR: ${{ github.workspace }}\hook32
         run: cargo test --workspace --release
       - name: Build
         run: cargo build --workspace --release
@@ -36,6 +45,8 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/obs-rust.exe dist
           Copy-Item target/release/obsr_hook.dll dist
+          Copy-Item hook32/obsr_hook32.dll dist
+          Copy-Item hook32/obsr_inject32.exe dist
           Copy-Item LICENSE dist
           # bundle the real ffmpeg.exe (not the chocolatey shim); gyan.dev builds include NVENC/QSV/AMF
           $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1

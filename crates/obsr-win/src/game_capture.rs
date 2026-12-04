@@ -16,8 +16,6 @@ use std::path::PathBuf;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -29,70 +27,62 @@ pub fn hook_dll_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("obsr_hook.dll"))
 }
 
-/// Load `dll` into process `pid` (inject-helper.c inject_library_obf, without
-/// the obfuscation). 64-bit targets only.
-pub fn inject(pid: u32, dll: &std::path::Path) -> Result<(), String> {
+/// Whether `pid` is a 32-bit (WOW64) process.
+pub fn is_wow64(pid: u32) -> bool {
     unsafe {
-        let proc = OpenProcess(
-            PROCESS_CREATE_THREAD
-                | PROCESS_QUERY_INFORMATION
-                | PROCESS_VM_OPERATION
-                | PROCESS_VM_WRITE
-                | PROCESS_VM_READ,
-            false,
-            pid,
-        )
-        .map_err(|e| format!("OpenProcess: {e}"))?;
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
         let mut wow = BOOL(0);
-        let _ = IsWow64Process(proc, &mut wow);
-        if wow.as_bool() {
-            let _ = CloseHandle(proc);
-            return Err("32-bit process is not supported".into());
-        }
-        let path: Vec<u16> = dll
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let bytes = path.len() * 2;
-        let mem = VirtualAllocEx(proc, None, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if mem.is_null() {
-            let _ = CloseHandle(proc);
-            return Err("VirtualAllocEx failed".into());
-        }
-        let r = (|| {
-            WriteProcessMemory(proc, mem, path.as_ptr() as _, bytes, None)
-                .map_err(|e| format!("WriteProcessMemory: {e}"))?;
-            let k32 =
-                GetModuleHandleW(windows::core::w!("kernel32.dll")).map_err(|e| e.to_string())?;
-            let ll = GetProcAddress(k32, windows::core::s!("LoadLibraryW"))
-                .ok_or("LoadLibraryW not found")?;
-            let th = CreateRemoteThread(
-                proc,
-                None,
-                0,
-                Some(std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
-                >(ll)),
-                Some(mem),
-                0,
-                None,
-            )
-            .map_err(|e| format!("CreateRemoteThread: {e}"))?;
-            WaitForSingleObject(th, 5000);
-            let mut code = 0u32;
-            let _ = GetExitCodeThread(th, &mut code);
-            let _ = CloseHandle(th);
-            if code == 0 {
-                return Err("LoadLibraryW failed in the target".into());
-            }
-            Ok(())
-        })();
-        let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
-        let _ = CloseHandle(proc);
-        r
+        let _ = IsWow64Process(p, &mut wow);
+        let _ = CloseHandle(p);
+        wow.as_bool()
+    }
+}
+
+/// Directory holding the 32-bit helper + DLL (next to the exe, or
+/// OBSR_HOOK32_DIR).
+fn hook32_dir() -> PathBuf {
+    std::env::var_os("OBSR_HOOK32_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .parent()
+                .map(|d| d.to_path_buf())
+        })
+        .unwrap_or_default()
+}
+
+/// Load the hook into process `pid` (inject-helper.c). 32-bit targets go
+/// through obsr_inject32.exe with obsr_hook32.dll, as OBS uses
+/// inject-helper32.exe / graphics-hook32.dll.
+pub fn inject(pid: u32, dll: &std::path::Path) -> Result<(), String> {
+    if !is_wow64(pid) {
+        return obsr_hook::inject::inject_library(pid, dll);
+    }
+    let dir = hook32_dir();
+    let helper = dir.join("obsr_inject32.exe");
+    let dll32 = dir.join("obsr_hook32.dll");
+    if !helper.exists() || !dll32.exists() {
+        return Err("32-bit hook (obsr_inject32.exe / obsr_hook32.dll) not found".into());
+    }
+    let mut cmd = std::process::Command::new(&helper);
+    cmd.arg(pid.to_string()).arg(&dll32);
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{}: {e}", helper.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "inject32: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
     }
 }
 
@@ -682,6 +672,44 @@ mod tests {
                 }
                 if t0.elapsed().as_secs() > 20 {
                     return Err("no frames from the GL hook".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })();
+        let _ = child.kill();
+        r.unwrap();
+    }
+
+    /// 32-bit target (WOW64): injection through obsr_inject32.exe with
+    /// obsr_hook32.dll into a 32-bit OpenGL app (CI builds them for i686).
+    #[test]
+    fn injects_32bit_gl_and_reads_frames() {
+        let Some(dir) = std::env::var_os("OBSR_HOOK32_DIR") else {
+            return;
+        };
+        let child_exe = std::path::Path::new(&dir).join("obsr_gl_child32.exe");
+        let mut child = std::process::Command::new(child_exe).spawn().unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r = (|| -> Result<(), String> {
+            assert!(is_wow64(pid), "child is not 32-bit");
+            inject(pid, std::path::Path::new("unused-for-32bit"))?;
+            let t0 = std::time::Instant::now();
+            loop {
+                if let Some(shm) = open_shm(pid) {
+                    let info = unsafe { &mut *shm.view };
+                    unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
+                    let s = unsafe { std::ptr::read_volatile(info) };
+                    if s.frame > 2 && s.kind == KIND_SHMEM {
+                        assert_eq!((s.width, s.height, s.api), (40, 30, 2));
+                        let d = open_data(pid, s.serial).ok_or("data mapping")?;
+                        let px = unsafe { std::slice::from_raw_parts(d.view, 4) };
+                        assert_eq!([px[0], px[1], px[2]], [0, 255, 0], "BGRA green expected");
+                        return Ok(());
+                    }
+                }
+                if t0.elapsed().as_secs() > 20 {
+                    return Err("no frames from the 32-bit GL hook".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
