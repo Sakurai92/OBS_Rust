@@ -201,11 +201,24 @@ fn load_item(v: &Value) -> SceneItem {
     };
     it.scale_filter = scale_filter_from(s(v, "scale_filter"));
     it.blend = blend_from(s(v, "blend_type"));
+    if let Some(o) = v.as_object() {
+        for (k, val) in o {
+            if !ITEM_KEYS.contains(&k.as_str()) {
+                it.extra.insert(k.clone(), val.clone());
+            }
+        }
+    }
     it
 }
 
+const ITEM_KEYS: &[&str] = &[
+    "name", "source_uuid", "id", "visible", "locked", "rot", "align", "pos", "scale",
+    "bounds_type", "bounds_align", "bounds", "bounds_crop", "crop_left", "crop_top",
+    "crop_right", "crop_bottom", "scale_filter", "blend_type",
+];
+
 fn save_item(it: &SceneItem, uuid: &str) -> Value {
-    json!({
+    let mut v = json!({
         "name": it.source, "source_uuid": uuid, "id": it.id,
         "visible": it.visible, "locked": it.locked, "rot": it.rot, "align": it.align.0,
         "pos": {"x": it.pos.x, "y": it.pos.y}, "scale": {"x": it.scale.x, "y": it.scale.y},
@@ -214,7 +227,13 @@ fn save_item(it: &SceneItem, uuid: &str) -> Value {
         "crop_left": it.crop.left, "crop_top": it.crop.top, "crop_right": it.crop.right, "crop_bottom": it.crop.bottom,
         "scale_filter": scale_filter_str(it.scale_filter), "blend_type": blend_str(it.blend),
         "blend_method": "default",
-    })
+    });
+    if let Some(o) = v.as_object_mut() {
+        for (k, val) in &it.extra {
+            o.entry(k.clone()).or_insert_with(|| val.clone());
+        }
+    }
+    v
 }
 
 impl SceneCollection {
