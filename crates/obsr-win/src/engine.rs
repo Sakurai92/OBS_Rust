@@ -127,8 +127,6 @@ pub struct Shared {
     pub injected_keys: Mutex<Vec<obsr_core::hotkey::KeyCombo>>,
     /// obs_output settings set via SetOutputSettings, by output name
     pub output_settings: Mutex<HashMap<String, serde_json::Map<String, serde_json::Value>>>,
-    /// CEA-608 caption text queued by SendStreamCaption
-    pub captions: Mutex<Vec<String>>,
     /// hybrid MP4 chapter markers: (recording start ns, [(offset ns, name)])
     pub chapters: Mutex<(u64, Vec<(u64, String)>)>,
 }
@@ -244,7 +242,6 @@ impl Engine {
             source_views: Mutex::new(HashMap::new()),
             injected_keys: Mutex::new(Vec::new()),
             output_settings: Mutex::new(HashMap::new()),
-            captions: Mutex::new(Vec::new()),
             chapters: Mutex::new((0, Vec::new())),
         });
         let s1 = shared.clone();

@@ -511,7 +511,7 @@ impl EngineHandle {
                     return Err((status::OUTPUT_NOT_RUNNING, "Stream is not active.".into()));
                 }
                 let t = need_str(d, "captionText")?;
-                self.shared.captions.lock().push(t.to_string());
+                crate::native_out::queue_caption(t);
                 Ok(Value::Null)
             }
             "CreateRecordChapter" => {

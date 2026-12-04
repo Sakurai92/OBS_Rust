@@ -9,6 +9,7 @@
 pub mod audio;
 pub mod audio_filters;
 pub mod autoconfig;
+pub mod caption;
 pub mod collection;
 pub mod color;
 pub mod flv;

@@ -214,6 +214,20 @@ pub struct Native {
     pub bytes: u64,
     /// frames arrive as textures (GpuFeed) instead of `video()`
     pub texture: bool,
+    /// stream outputs carry captions (obs_output_output_caption_text2)
+    captions: bool,
+    hevc: bool,
+    /// pts (100 ns) at which the shown caption is erased
+    caption_clear_at: Option<i64>,
+}
+
+/// Captions waiting for the next video packet of the stream output.
+static CAPTIONS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// libobs' default caption duration (obs_output_output_caption_text1).
+const CAPTION_SECS: i64 = 2;
+
+pub fn queue_caption(text: &str) {
+    CAPTIONS.lock().push(text.to_string());
 }
 
 /// Whether this config can use the in-process encoders.
@@ -343,7 +357,16 @@ impl Native {
             channels: cfg.channels,
             bytes: 0,
             texture,
+            captions: matches!(
+                cfg.target,
+                Target::Stream { .. } | Target::DelayedStream { .. }
+            ),
+            hevc: matches!(codec, VideoCodec::Hevc),
+            caption_clear_at: None,
         };
+        if me.captions {
+            CAPTIONS.lock().clear();
+        }
         let mut head = FlvMuxer::file_header();
         head.extend(tag_bytes(&me.mux.metadata()));
         me.write(&head)?;
@@ -372,7 +395,22 @@ impl Native {
     }
 
     fn video_packets(&mut self, p: Vec<crate::mf_encode::Packet>) -> Result<(), String> {
-        for p in p {
+        for mut p in p {
+            if self.captions {
+                let pending = std::mem::take(&mut *CAPTIONS.lock());
+                let mut cc = Vec::new();
+                if let Some(t) = pending.last() {
+                    cc = obsr_core::caption::popon(t);
+                    self.caption_clear_at = Some(p.pts + CAPTION_SECS * 10_000_000);
+                } else if self.caption_clear_at.is_some_and(|t| p.pts >= t) {
+                    cc = obsr_core::caption::clear();
+                    self.caption_clear_at = None;
+                }
+                if !cc.is_empty() {
+                    let sei = obsr_core::caption::sei_nals(&cc, self.hevc);
+                    p.data = obsr_core::caption::insert_sei(&p.data, &sei, self.hevc);
+                }
+            }
             let tags = self
                 .mux
                 .video(&p.data, p.key, p.dts / 10_000, p.pts / 10_000);
