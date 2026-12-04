@@ -34,7 +34,7 @@ pub struct HookInfo {
     pub pitch: u32,
     /// bumped whenever the data mapping is recreated (size change)
     pub serial: u32,
-    /// which API is hooked: 1 d3d11/dxgi, 2 opengl, 3 d3d9
+    /// which API is hooked: 1 d3d11/dxgi, 2 opengl, 3 d3d9, 4 d3d12
     pub api: u32,
 }
 
@@ -42,6 +42,14 @@ pub const HOOK_MAGIC: u32 = 0x4F42_5352; // "OBSR"
 pub const HOOK_VERSION: u32 = 2;
 pub const KIND_SHTEX: u32 = 0;
 pub const KIND_SHMEM: u32 = 1;
+/// D3D12: a shared resource opened by name (`texture_name(pid, serial)`).
+pub const KIND_SHTEX_NAMED: u32 = 2;
+
+/// Name of a D3D12 shared texture (NT handles are per process, so the
+/// capture side opens it by name: OpenSharedResourceByName).
+pub fn texture_name(pid: u32, serial: u32) -> String {
+    format!("Local\\obsr_hook_tex_{pid}_{serial}")
+}
 
 pub fn data_mapping_name(pid: u32, serial: u32) -> String {
     format!("Local\\obsr_hook_data_{pid}_{serial}")
@@ -51,6 +59,8 @@ pub fn mapping_name(pid: u32) -> String {
     format!("Local\\obsr_hook_{pid}")
 }
 
+#[cfg(windows)]
+mod d3d12;
 #[cfg(windows)]
 mod d3d9;
 #[cfg(windows)]

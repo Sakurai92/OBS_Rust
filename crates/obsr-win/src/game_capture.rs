@@ -7,7 +7,10 @@
 
 use crate::capture::{CaptureTarget, WgcCapture};
 use crate::d3d::Device;
-use obsr_hook::{data_mapping_name, mapping_name, HookInfo, HOOK_MAGIC, KIND_SHMEM};
+use obsr_hook::{
+    data_mapping_name, mapping_name, texture_name, HookInfo, HOOK_MAGIC, KIND_SHMEM,
+    KIND_SHTEX_NAMED,
+};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use windows::core::{Interface, PCWSTR};
@@ -249,23 +252,28 @@ impl GameCapture {
             let info = unsafe { &mut *shm.view };
             unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
             let snap = unsafe { std::ptr::read_volatile(info) };
-            if snap.magic == HOOK_MAGIC && snap.handle != 0 {
+            if snap.magic == HOOK_MAGIC && snap.kind == KIND_SHTEX_NAMED && snap.serial != 0 {
+                hooked = Some(snap);
+            } else if snap.magic == HOOK_MAGIC && snap.handle != 0 {
                 hooked = Some(snap);
             } else if snap.magic == HOOK_MAGIC && snap.kind == KIND_SHMEM && snap.width > 0 {
                 return self.shmem_frame(&mut g, dev, snap, now);
             }
         }
         if let Some(info) = hooked {
-            if g.tex.as_ref().map(|t| t.0) != Some(info.handle) {
-                let mut t: Option<ID3D11Texture2D> = None;
-                let r = unsafe {
-                    dev.device
-                        .OpenSharedResource(HANDLE(info.handle as _), &mut t)
+            // D3D12 textures are keyed by serial (opened by name)
+            let id = if info.kind == KIND_SHTEX_NAMED {
+                (1u64 << 63) | info.serial as u64
+            } else {
+                info.handle
+            };
+            if g.tex.as_ref().map(|t| t.0) != Some(id) {
+                let t = if info.kind == KIND_SHTEX_NAMED {
+                    open_named(dev, &texture_name(g.pid, info.serial))
+                } else {
+                    open_shared(dev, info.handle)
                 };
-                g.tex = r
-                    .ok()
-                    .and(t)
-                    .map(|t| (info.handle, t, info.width, info.height));
+                g.tex = t.map(|t| (id, t, info.width, info.height));
             }
             if info.frame != g.last_frame {
                 g.last_frame = info.frame;
@@ -391,6 +399,21 @@ pub fn foreground_fullscreen() -> isize {
         } else {
             0
         }
+    }
+}
+
+/// Open a D3D12 hook texture by its name (ID3D11Device1::OpenSharedResourceByName).
+pub fn open_named(dev: &Device, name: &str) -> Option<ID3D11Texture2D> {
+    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let d1: ID3D11Device1 = dev.device.cast().ok()?;
+    unsafe {
+        d1.OpenSharedResourceByName::<_, ID3D11Texture2D>(
+            windows::core::PCWSTR(w.as_ptr()),
+            (windows::Win32::Graphics::Dxgi::DXGI_SHARED_RESOURCE_READ
+                | windows::Win32::Graphics::Dxgi::DXGI_SHARED_RESOURCE_WRITE)
+                .0,
+        )
+        .ok()
     }
 }
 
@@ -654,6 +677,214 @@ mod tests {
                 }
                 if t0.elapsed().as_secs() > 20 {
                     return Err("no frames from the GL hook".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })();
+        let _ = child.kill();
+        r.unwrap();
+    }
+
+    /// Child-process half of `injects_d3d12_and_reads_frames`: a D3D12 flip
+    /// swap chain cleared to blue every frame.
+    #[test]
+    #[ignore]
+    fn present_d3d12_child() {
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!("obsr d3d12 test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                48,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
+            }
+            let dev = dev.unwrap();
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let sc: IDXGISwapChain3 = factory
+                .CreateSwapChainForHwnd(
+                    &queue,
+                    hwnd,
+                    &DXGI_SWAP_CHAIN_DESC1 {
+                        Width: 64,
+                        Height: 48,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 2,
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .unwrap()
+                .cast()
+                .unwrap();
+            let heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step =
+                dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let base = heap.GetCPUDescriptorHandleForHeapStart();
+            let mut bufs = Vec::new();
+            for i in 0..2u32 {
+                let b: ID3D12Resource = sc.GetBuffer(i).unwrap();
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: base.ptr + i as usize * step,
+                };
+                dev.CreateRenderTargetView(&b, None, h);
+                bufs.push((b, h));
+            }
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let ev = CreateEventW(None, false, false, None).unwrap();
+            let mut fv = 0u64;
+            let barrier = |r: &ID3D12Resource, a, b| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(r),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: a,
+                        StateAfter: b,
+                    }),
+                },
+            };
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 40 {
+                let (b, h) = &bufs[sc.GetCurrentBackBufferIndex() as usize];
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+                list.ResourceBarrier(&[barrier(
+                    b,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                list.ClearRenderTargetView(*h, &[0.0, 0.0, 1.0, 1.0], None);
+                list.ResourceBarrier(&[barrier(
+                    b,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                let _ = sc.Present(1, DXGI_PRESENT(0));
+                fv += 1;
+                queue.Signal(&fence, fv).unwrap();
+                if fence.GetCompletedValue() < fv {
+                    fence.SetEventOnCompletion(fv, ev).unwrap();
+                    WaitForSingleObject(ev, 1000);
+                }
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
+    }
+
+    /// Inject the hook into a D3D12 app and read its frames by name.
+    #[test]
+    fn injects_d3d12_and_reads_frames() {
+        if std::env::var_os("OBSR_REQUIRE_D3D").is_none() {
+            return;
+        }
+        let dll = find_hook_dll().expect("obsr_hook.dll not built");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "game_capture::tests::present_d3d12_child",
+                "--nocapture",
+            ])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r = (|| -> Result<(), String> {
+            inject(pid, &dll)?;
+            let dev = Device::new().map_err(|e| e.to_string())?;
+            let t0 = std::time::Instant::now();
+            let mut last = String::new();
+            loop {
+                if let Some(shm) = open_shm(pid) {
+                    let info = unsafe { &mut *shm.view };
+                    unsafe { std::ptr::write_volatile(&mut info.keepalive, tick()) };
+                    let s = unsafe { std::ptr::read_volatile(info) };
+                    last = format!(
+                        "kind {} api {} frame {} serial {}",
+                        s.kind, s.api, s.frame, s.serial
+                    );
+                    if s.frame > 2 && s.kind == KIND_SHTEX_NAMED {
+                        assert_eq!((s.width, s.height, s.api), (64, 48, 4));
+                        let tex = open_named(&dev, &texture_name(pid, s.serial))
+                            .ok_or("OpenSharedResourceByName failed")?;
+                        let stage = dev
+                            .staging(
+                                64,
+                                48,
+                                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                                    s.format as i32,
+                                ),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        unsafe {
+                            dev.context.CopyResource(&stage, &tex);
+                            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                            dev.context
+                                .Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                                .map_err(|e| e.to_string())?;
+                            let px = std::slice::from_raw_parts(m.pData as *const u8, 4);
+                            let got = [px[0], px[1], px[2]];
+                            dev.context.Unmap(&stage, 0);
+                            assert_eq!(got, [255, 0, 0], "BGRA blue expected");
+                        }
+                        return Ok(());
+                    }
+                }
+                if t0.elapsed().as_secs() > 25 {
+                    return Err(format!("no D3D12 frames from the hook ({last})"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }

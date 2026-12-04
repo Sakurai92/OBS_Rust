@@ -47,8 +47,10 @@ unsafe fn capture(swap: *mut c_void) {
         return;
     }
     let Ok(dev) = sc.GetDevice::<ID3D11Device>() else {
+        drop(guard);
+        crate::d3d12::capture(sc); // D3D12 swap chains belong to a queue
         return;
-    }; // not D3D11 (D3D12 etc.)
+    };
     let Ok(bb) = sc.GetBuffer::<ID3D11Texture2D>(0) else {
         return;
     };

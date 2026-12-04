@@ -40,7 +40,7 @@
 | win-capture: 画面キャプチャ（DXGI複製） | ✅ | WGC/DXGI 切替可 |
 | win-capture: ウィンドウキャプチャ（WGC） | ✅ | `title:class:exe` 形式で互換 |
 | win-capture: ウィンドウキャプチャ（BitBlt） | ✅ | WGC/BitBlt 切替可（カーソル含む） |
-| win-capture: ゲームキャプチャ（フック） | 🟡 | D3D11（共有テクスチャ）/ OpenGL・D3D9（共有メモリ）。Vulkan・D3D12・32bit ゲーム未対応 |
+| win-capture: ゲームキャプチャ（フック） | 🟡 | D3D11（共有テクスチャ）/ D3D12（アプリのキューでコピー、名前付き共有リソース）/ OpenGL・D3D9（共有メモリ）。Vulkan・32bit ゲーム未対応 |
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
 | 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
