@@ -135,6 +135,24 @@ impl VideoEffect {
     }
 }
 
+/// One render pass per enabled filter, in order (OBS renders every filter
+/// into its own texture: obs_source_process_filter_begin/end). Geometry
+/// (crop / scale / render delay) is left to `build_effect`.
+pub fn build_passes(filters: &[Filter], src_w: u32, src_h: u32) -> Vec<VideoEffect> {
+    filters
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| {
+            let mut e = build_effect(std::slice::from_ref(f), src_w, src_h);
+            e.extra_crop = Crop::default();
+            e.scale_to = None;
+            e.delay_ms = 0;
+            e
+        })
+        .filter(|e| e.has_shader_work())
+        .collect()
+}
+
 /// Supported per-pixel filter ids.
 pub fn is_supported_video_filter(id: &str) -> bool {
     matches!(

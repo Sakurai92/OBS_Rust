@@ -200,6 +200,15 @@ struct ItemCb {
     misc: [f32; 4],
 }
 
+/// One filter pass (obs_source_process_filter): rendered into its own
+/// texture at the source size before the item is drawn.
+#[derive(Clone, Copy)]
+pub struct Pass<'a> {
+    pub effect: &'a obsr_core::video_filters::VideoEffect,
+    pub mask: Option<(&'a ID3D11Texture2D, u8, [f32; 4])>,
+    pub clut: Option<(&'a ID3D11Texture2D, f32)>,
+}
+
 /// What to draw for one scene item.
 pub enum DrawSource<'a> {
     Texture {
@@ -223,6 +232,10 @@ pub struct DrawItem<'a> {
     pub opacity: f32,
     /// Deinterlace (mode 1..=8 as in OBS, bottom field first)
     pub deinterlace: Option<(u8, bool)>,
+    /// Filter passes, in order (each renders into an intermediate texture).
+    pub passes: Vec<Pass<'a>>,
+    /// Cache key for the pass textures (source name).
+    pub key: &'a str,
     /// Filter chain effect (None = no shader work).
     pub effect: Option<&'a obsr_core::video_filters::VideoEffect>,
     /// Seconds since start, for animated filters (scroll).
@@ -295,6 +308,8 @@ pub struct Compositor {
     /// target is not re-created every frame.
     thumb_rt: Option<Target>,
     thumb_stage: Option<ID3D11Texture2D>,
+    /// filter pass targets by (source, pass index); dropped when unused
+    pass_rts: HashMap<(String, usize), (Target, bool)>,
 }
 
 impl Compositor {
@@ -383,6 +398,7 @@ impl Compositor {
             preview_rt: None,
             preview_stage: None,
             thumb_rt: None,
+            pass_rts: HashMap::new(),
             thumb_stage: None,
             dev: dev.clone(),
         })
@@ -436,17 +452,98 @@ impl Compositor {
 
     /// render_main_texture: draw scene items bottom-to-top onto the canvas.
     pub fn render_scene(&mut self, items: &[DrawItem]) -> Result<()> {
+        for v in self.pass_rts.values_mut() {
+            v.1 = false;
+        }
         let ctx = self.dev.context.clone();
         let rtv = self.canvas_rt.rtv.clone();
         unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
-        self.set_target(&rtv, self.canvas.0, self.canvas.1);
+        self.begin_items(&rtv, self.canvas);
+        for it in items {
+            if !it.passes.is_empty() {
+                if let DrawSource::Texture { texture, width, height } = &it.source {
+                    let out = self.run_passes(it, texture, *width, *height)?;
+                    self.begin_items(&rtv, self.canvas);
+                    let item = DrawItem {
+                        source: DrawSource::Texture { texture: &out, width: *width, height: *height },
+                        passes: Vec::new(),
+                        mask: None,
+                        clut: None,
+                        deinterlace: None,
+                        ..*it
+                    };
+                    self.draw_item(&item, self.canvas, None)?;
+                    continue;
+                }
+            }
+            self.draw_item(it, self.canvas, None)?;
+        }
+        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None])) };
+        self.pass_rts.retain(|_, v| v.1); // MEMORY: free textures of removed sources
+        Ok(())
+    }
+
+    fn begin_items(&self, rtv: &ID3D11RenderTargetView, size: (u32, u32)) {
+        let ctx = &self.dev.context;
+        self.set_target(rtv, size.0, size.1);
         unsafe {
             ctx.VSSetShader(&self.vs_item, None);
             ctx.PSSetShader(&self.ps_item, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
         }
-        for it in items {
+    }
+
+    /// Render the filter chain: source -> pass 0 -> pass 1 ... at the
+    /// source size; returns the last pass' texture.
+    fn run_passes(&mut self, it: &DrawItem, src: &ID3D11Texture2D, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        let (tw, th, _) = crate::d3d::texture_size(src);
+        let mut cur = src.clone();
+        let mut cur_size = (tw, th);
+        for (i, p) in it.passes.iter().enumerate() {
+            let key = (it.key.to_string(), i);
+            let ok = self.pass_rts.get(&key).map(|(t, _)| t.w == w && t.h == h).unwrap_or(false);
+            if !ok {
+                let t = Target::new(&self.dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+                self.pass_rts.insert(key.clone(), (t, true));
+            }
+            let (rtv, out) = {
+                let e = self.pass_rts.get_mut(&key).unwrap();
+                e.1 = true;
+                (e.0.rtv.clone(), e.0.tex.clone())
+            };
+            unsafe { self.dev.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]) };
+            self.begin_items(&rtv, (w, h));
+            // the first pass samples the (possibly larger) source texture
+            let sx = if i == 0 { w as f32 / cur_size.0.max(1) as f32 } else { 1.0 };
+            let _ = sx;
+            let item = DrawItem {
+                source: DrawSource::Texture { texture: &cur, width: w, height: h },
+                transform: obsr_core::Affine2::IDENTITY,
+                crop: Crop::default(),
+                filter: it.filter,
+                blend: BlendType::Normal,
+                opacity: 1.0,
+                passes: Vec::new(),
+                key: it.key,
+                effect: Some(p.effect),
+                time: it.time,
+                luma: None,
+                mask: p.mask,
+                clut: p.clut,
+                deinterlace: if i == 0 { it.deinterlace } else { None },
+            };
+            let nb = self.no_blend.clone();
+            self.draw_item(&item, (w, h), Some(nb))?;
+            unsafe { self.dev.context.PSSetShaderResources(0, Some(&[None, None, None, None])) };
+            cur = out;
+            cur_size = (w, h);
+        }
+        Ok(cur)
+    }
+
+    fn draw_item(&mut self, it: &DrawItem, canvas: (u32, u32), blend_override: Option<ID3D11BlendState>) -> Result<()> {
+        let ctx = self.dev.context.clone();
             let (w, h, srv, mode, color) = match &it.source {
                 DrawSource::Texture {
                     texture,
@@ -460,7 +557,7 @@ impl Compositor {
                 } => (*width, *height, None, 1.0, *rgba),
             };
             if w == 0 || h == 0 {
-                continue;
+                return Ok(());
             }
             // texture-space crop -> uv rect; quad size is the cropped size
             let c = it.crop;
@@ -483,7 +580,7 @@ impl Compositor {
                     (c.left + qw) as f32 / tw,
                     (c.top + qh) as f32 / th,
                 ],
-                canvas: [self.canvas.0 as f32, self.canvas.1 as f32, mode, it.opacity],
+                canvas: [canvas.0 as f32, canvas.1 as f32, mode, it.opacity],
                 color,
                 ..Default::default()
             };
@@ -535,7 +632,10 @@ impl Compositor {
                 }
                 None => None,
             };
-            let blend = self.blend_state(it.blend)?;
+            let blend = match blend_override {
+                Some(b) => b,
+                None => self.blend_state(it.blend)?,
+            };
             let samp = if it.filter == ScaleFilter::Point {
                 &self.point
             } else {
@@ -548,9 +648,7 @@ impl Compositor {
                 ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
                 ctx.Draw(4, 0);
             }
-        }
-        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None])) };
-        Ok(())
+                Ok(())
     }
 
     fn full_pass(
@@ -758,6 +856,8 @@ mod tests {
                 height: 32,
             },
             deinterlace: None,
+            passes: Vec::new(),
+            key: "t",
             transform: Affine2::IDENTITY,
             crop: Crop::default(),
             filter: ScaleFilter::Disable,
@@ -800,5 +900,39 @@ mod tests {
             "preview {:?}",
             &rgba[..4]
         );
+    }
+
+    /// Two key-opacity passes chain (0.5 * 0.5) like separate OBS filters.
+    #[test]
+    fn filter_passes_chain() {
+        let Ok(dev) = Device::new() else {
+            assert!(std::env::var_os("OBSR_REQUIRE_D3D").is_none());
+            return;
+        };
+        let mut comp = Compositor::new(&dev, (16, 16), (16, 16)).unwrap();
+        let px: Vec<u8> = std::iter::repeat([255u8, 255, 255, 255]).take(16 * 16).flatten().collect();
+        let tex = crate::text::upload(&dev, 16, 16, &px).unwrap();
+        let mut e = obsr_core::video_filters::VideoEffect::default();
+        e.matrix[3] = [0.0, 0.0, 0.0, 0.5];
+        let item = DrawItem {
+            source: DrawSource::Texture { texture: &tex, width: 16, height: 16 },
+            deinterlace: None,
+            passes: vec![Pass { effect: &e, mask: None, clut: None }, Pass { effect: &e, mask: None, clut: None }],
+            key: "white",
+            transform: Affine2::IDENTITY,
+            crop: Crop::default(),
+            filter: ScaleFilter::Disable,
+            blend: BlendType::Normal,
+            opacity: 1.0,
+            effect: None,
+            time: 0.0,
+            luma: None,
+            mask: None,
+            clut: None,
+        };
+        comp.render_scene(std::slice::from_ref(&item)).unwrap();
+        let (_, _, rgba) = comp.preview(16).unwrap();
+        // white at 25% alpha over black
+        assert!((rgba[0] as i32 - 64).abs() <= 4, "got {:?}", &rgba[..4]);
     }
 }

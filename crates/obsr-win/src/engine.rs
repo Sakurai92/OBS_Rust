@@ -566,6 +566,8 @@ struct Flat {
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
     effect: Option<obsr_core::video_filters::VideoEffect>,
+    /// per-filter render passes (each into its own texture, like OBS)
+    passes: Vec<obsr_core::video_filters::VideoEffect>,
     /// luma wipe (time, softness, invert)
     luma: Option<(f32, f32, bool)>,
     /// deinterlace (mode, bottom field first)
@@ -647,7 +649,13 @@ fn flatten(
         crop.top += effect.extra_crop.top;
         crop.right += effect.extra_crop.right;
         crop.bottom += effect.extra_crop.bottom;
-        let effect = effect.has_shader_work().then_some(effect);
+        let passes = obsr_core::video_filters::build_passes(&src.filters, w, h);
+        // per-pixel work happens in the passes; the item keeps only geometry + opaque
+        let effect = {
+            let mut base = obsr_core::video_filters::VideoEffect::default();
+            base.opaque = effect.opaque;
+            base.has_shader_work().then_some(base)
+        };
         let (filter, blend) = (it.scale_filter, it.blend);
         match src.kind {
             SourceKind::Scene | SourceKind::Group => {
@@ -682,6 +690,7 @@ fn flatten(
                     opacity,
                     color,
                     effect,
+                    passes,
                     luma: None,
                     deint: src
                         .extra
@@ -759,6 +768,16 @@ fn to_items<'a>(
                 blend: f.blend,
                 opacity: f.opacity,
                 effect: f.effect.as_ref(),
+                passes: f
+                    .passes
+                    .iter()
+                    .map(|e| crate::compositor::Pass {
+                        effect: e,
+                        mask: e.mask.as_ref().and_then(|(p, k, c)| get(p).map(|t| (t, *k, *c))),
+                        clut: e.clut.as_ref().and_then(|(p, a)| get(p).map(|t| (t, *a))),
+                    })
+                    .collect(),
+                key: &f.source,
                 deinterlace: f.deint,
                 time,
                 luma: match (f.luma, luma_tex) {
@@ -790,6 +809,8 @@ fn to_items<'a>(
                 mask: item.mask,
                 clut: item.clut,
                 luma: item.luma,
+                passes: item.passes.clone(),
+                key: "\u{1}slide-prev",
                 ..item
             };
             let mut cur = item;
@@ -1244,6 +1265,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         opacity: 1.0,
                         color: None,
                         effect: None,
+                        passes: Vec::new(),
                         luma: None,
                         deint: None,
                     });
@@ -1260,6 +1282,7 @@ fn graphics_thread(shared: &Shared) -> windows::core::Result<()> {
                         opacity: col[3],
                         color: Some(([col[0], col[1], col[2], 1.0], canvas.0, canvas.1)),
                         effect: None,
+                        passes: Vec::new(),
                         luma: None,
                         deint: None,
                     });
