@@ -344,23 +344,7 @@ impl OutputConfig {
         }
         match &self.target {
             Target::File { path, format } => {
-                let (fmt, extra): (&str, &[&str]) = match format.as_str() {
-                    "mp4" => ("mp4", &["-movflags", "+faststart"]),
-                    "hybrid_mp4" | "fragmented_mp4" => (
-                        "mp4",
-                        &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
-                    ),
-                    "mov" => ("mov", &[]),
-                    "flv" => ("flv", &[]),
-                    "ts" | "mpegts" => ("mpegts", &[]),
-                    _ => ("matroska", &[]),
-                };
-                a.extend(extra.iter().map(|s| s.to_string()));
-                a.extend([
-                    "-f".to_string(),
-                    fmt.to_string(),
-                    path.display().to_string(),
-                ]);
+                a.extend(file_mux_args(path, format));
             }
             Target::Segments { dir, wrap } => {
                 a.extend(
@@ -434,7 +418,10 @@ pub enum OutputError {
 
 /// A running ffmpeg output. Feed it with `write_video` / `write_audio`.
 pub struct FfmpegOutput {
-    child: Child,
+    child: Option<Child>,
+    /// in-process encoders (Media Foundation) when available
+    #[cfg(windows)]
+    native: Option<parking_lot::Mutex<crate::native_out::Native>>,
     stdin: parking_lot::Mutex<Option<ChildStdin>>,
     audio: parking_lot::Mutex<Option<BufWriter<TcpStream>>>,
     interleave: parking_lot::Mutex<Vec<u8>>,
@@ -487,6 +474,13 @@ impl Progress {
 
 impl FfmpegOutput {
     pub fn start(cfg: &OutputConfig) -> Result<Arc<Self>, OutputError> {
+        #[cfg(windows)]
+        if crate::native_out::eligible(cfg) {
+            match Self::start_native(cfg) {
+                Ok(o) => return Ok(o),
+                Err(e) => log::warn!("native encode unavailable, using ffmpeg: {e}"),
+            }
+        }
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let mut cmd = Command::new(&cfg.ffmpeg);
@@ -580,9 +574,101 @@ impl FfmpegOutput {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         Ok(Arc::new(Self {
-            child,
+            child: Some(child),
+            #[cfg(windows)]
+            native: None,
             stdin: parking_lot::Mutex::new(stdin),
             audio: parking_lot::Mutex::new(Some(BufWriter::with_capacity(64 * 1024, stream))),
+            interleave: parking_lot::Mutex::new(Vec::new()),
+            channels: cfg.channels,
+            failed: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            frames_written: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            rtmp,
+            progress,
+        }))
+    }
+
+    /// In-process encoders; files go through an ffmpeg copy muxer
+    /// (obs-ffmpeg-mux), rtmp(s) through the own RTMP client.
+    #[cfg(windows)]
+    fn start_native(cfg: &OutputConfig) -> Result<Arc<Self>, String> {
+        let progress = Arc::new(Progress::default());
+        let (sink, child, rtmp): (Box<dyn Write + Send>, Option<Child>, _) = match &cfg.target {
+            Target::Stream { url } => {
+                let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
+                let st = Arc::new(obsr_core::rtmp::Stats::default());
+                let (st2, url) = (st.clone(), url.clone());
+                std::thread::Builder::new()
+                    .name("rtmp-stream".into())
+                    .spawn(move || {
+                        if let Err(e) = obsr_core::rtmp::Publisher::run(&url, r, st2) {
+                            log::warn!("rtmp: {e}");
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                (
+                    Box::new(BufWriter::with_capacity(256 * 1024, w)),
+                    None,
+                    Some(st),
+                )
+            }
+            Target::File { path, format } => {
+                let mut cmd = Command::new(&cfg.ffmpeg);
+                cmd.args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "flv",
+                    "-i",
+                    "pipe:0",
+                    "-c",
+                    "copy",
+                ])
+                .args(file_mux_args(path, format))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+                if let Some(err) = child.stderr.take() {
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for l in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                            log::warn!("ffmpeg-mux: {l}");
+                        }
+                    });
+                }
+                let stdin = child.stdin.take().ok_or("no stdin")?;
+                (
+                    Box::new(BufWriter::with_capacity(256 * 1024, stdin)),
+                    Some(child),
+                    None,
+                )
+            }
+            _ => return Err("target".into()),
+        };
+        let native = match crate::native_out::Native::new(cfg, sink) {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some(mut c) = child {
+                    let _ = c.kill();
+                }
+                return Err(e);
+            }
+        };
+        log::info!("output: in-process encoder '{}'", native.encoder_name());
+        Ok(Arc::new(Self {
+            child,
+            native: Some(parking_lot::Mutex::new(native)),
+            stdin: parking_lot::Mutex::new(None),
+            audio: parking_lot::Mutex::new(None),
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
             failed: AtomicBool::new(false),
@@ -615,6 +701,17 @@ impl FfmpegOutput {
         if self.paused() {
             return;
         }
+        #[cfg(windows)]
+        if let Some(n) = &self.native {
+            let mut n = n.lock();
+            if let Err(e) = n.video(planes) {
+                log::warn!("native video: {e}");
+                self.failed.store(true, Ordering::Relaxed);
+            }
+            self.progress.total_size.store(n.bytes, Ordering::Relaxed);
+            self.frames_written.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let mut g = self.stdin.lock();
         let Some(w) = g.as_mut() else { return };
         for p in planes {
@@ -632,6 +729,14 @@ impl FfmpegOutput {
     /// Write one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
     pub fn write_audio(&self, planar: &[f32]) {
         if self.paused() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(n) = &self.native {
+            if let Err(e) = n.lock().audio(planar) {
+                log::warn!("native audio: {e}");
+                self.failed.store(true, Ordering::Relaxed);
+            }
             return;
         }
         let mut buf = self.interleave.lock();
@@ -653,6 +758,10 @@ impl FfmpegOutput {
 
     /// Close inputs and wait for ffmpeg to finalize the file (up to 15 s).
     pub fn stop(mut self: Arc<Self>) {
+        #[cfg(windows)]
+        if let Some(n) = &self.native {
+            n.lock().finish();
+        }
         *self.stdin.lock() = None;
         if let Some(mut w) = self.audio.lock().take() {
             let _ = w.flush();
@@ -663,15 +772,27 @@ impl FfmpegOutput {
         // wait for other Arc holders (video/audio callbacks) to drop
         for _ in 0..200 {
             if let Some(me) = Arc::get_mut(&mut self) {
+                let Some(child) = me.child.as_mut() else {
+                    // native stream: give the RTMP thread time to send the tail
+                    if let Some(r) = &me.rtmp {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !r.finished.load(Ordering::Relaxed)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    return;
+                };
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 loop {
-                    match me.child.try_wait() {
+                    match child.try_wait() {
                         Ok(Some(_)) => return,
                         Ok(None) if std::time::Instant::now() < deadline => {
                             std::thread::sleep(Duration::from_millis(50))
                         }
                         _ => {
-                            let _ = me.child.kill();
+                            let _ = child.kill();
                             return;
                         }
                     }
@@ -680,6 +801,28 @@ impl FfmpegOutput {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Muxer arguments for a recording file (RecFormat2 names).
+pub fn file_mux_args(path: &std::path::Path, format: &str) -> Vec<String> {
+    let (fmt, extra): (&str, &[&str]) = match format {
+        "mp4" => ("mp4", &["-movflags", "+faststart"]),
+        "hybrid_mp4" | "fragmented_mp4" => (
+            "mp4",
+            &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
+        ),
+        "mov" => ("mov", &[]),
+        "flv" => ("flv", &[]),
+        "ts" | "mpegts" => ("mpegts", &[]),
+        _ => ("matroska", &[]),
+    };
+    let mut a: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+    a.extend([
+        "-f".to_string(),
+        fmt.to_string(),
+        path.display().to_string(),
+    ]);
+    a
 }
 
 /// Holds encoded MPEG-TS for `delay` seconds, then forwards it to a relay

@@ -510,6 +510,8 @@ pub struct Stats {
     pub dropped_frames: AtomicU64,
     pub failed: AtomicBool,
     pub connected: AtomicBool,
+    /// `Publisher::run` returned (stream ended or failed)
+    pub finished: AtomicBool,
 }
 
 // ---------------------------------------------------------------- transport
@@ -768,6 +770,12 @@ impl Publisher {
     /// Connect, then send every FLV tag read from `flv` until it ends or
     /// the connection fails. Blocks; run it on its own thread.
     pub fn run(url: &str, flv: impl Read, stats: Arc<Stats>) -> io::Result<()> {
+        let r = Self::run_inner(url, flv, &stats);
+        stats.finished.store(true, Ordering::Relaxed);
+        r
+    }
+
+    fn run_inner(url: &str, flv: impl Read, stats: &Arc<Stats>) -> io::Result<()> {
         let u = parse_url(url)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad rtmp url"))?;
         let (sock, mut reader, stream_id) = match connect_publish(&u) {

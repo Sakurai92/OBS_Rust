@@ -33,6 +33,8 @@ pub mod mf_capture;
 #[cfg(windows)]
 pub mod mf_encode;
 #[cfg(windows)]
+pub mod native_out;
+#[cfg(windows)]
 pub mod text;
 #[cfg(windows)]
 pub mod virtualcam;
