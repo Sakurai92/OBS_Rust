@@ -190,6 +190,9 @@ pub struct SourceAudio {
     pub push: crate::hotkey::PushToState,
     /// OBS_MONITORING_TYPE: 0 none, 1 monitor only, 2 monitor and output.
     pub monitoring: i64,
+    /// How far behind the mix clock this source's newest samples arrived
+    /// in the last tick (ns); drives adaptive audio buffering.
+    late_ns: u64,
 }
 
 /// Max samples kept per channel before dropping old audio (1 s @ 48k), mirrors MAX_BUF_SIZE intent.
@@ -215,6 +218,7 @@ impl SourceAudio {
             filters: Default::default(),
             push: Default::default(),
             monitoring: 0,
+            late_ns: 0,
         }
     }
 
@@ -265,12 +269,18 @@ impl SourceAudio {
     /// audio_render/mix_audio start_point handling.
     fn render(&mut self, sample_rate: u32, start: u64, end: u64) {
         self.out_valid = false;
+        self.late_ns = 0;
         let Some(in_ts) = self.input_ts else { return };
         if in_ts >= end {
             return;
         }
         // drop samples older than the tick
         if in_ts < start {
+            // samples for time already mixed: the source is behind the mix
+            // clock (obs-audio.c add_audio_buffering)
+            if !self.input[0].is_empty() {
+                self.late_ns = start - in_ts;
+            }
             let drop = ns_to_frames(sample_rate, start - in_ts).min(self.input[0].len());
             for ch in &mut self.input {
                 ch.drain(..drop);
@@ -375,7 +385,17 @@ pub struct AudioMixer {
     monitor: Vec<f32>,
     monitor_valid: bool,
     next_ts: u64,
+    /// obs-audio.c total_buffering_ticks
+    buffering_ticks: u32,
+    /// [Audio] fixed buffering (OBS "LowLatencyAudioBuffering" off and
+    /// fixed mode): buffering is set to the maximum up front.
+    pub fixed_buffering: bool,
+    /// Log of buffering changes: (added ms, total ms, source).
+    pub buffering_log: Vec<(u64, u64, String)>,
 }
+
+/// obs-audio.c MAX_BUFFERING_TICKS (45 ticks of 1024 frames ~ 960 ms @ 48k).
+pub const MAX_BUFFERING_TICKS: u32 = 45;
 
 impl AudioMixer {
     pub fn new(sample_rate: u32, channels: usize) -> Self {
@@ -388,7 +408,49 @@ impl AudioMixer {
             monitor: Vec::new(),
             monitor_valid: false,
             next_ts: 0,
+            buffering_ticks: 1,
+            fixed_buffering: false,
+            buffering_log: Vec::new(),
         }
+    }
+
+    /// Current audio buffering (how far the mix runs behind real time).
+    pub fn buffering_ns(&self) -> u64 {
+        let t = if self.fixed_buffering {
+            MAX_BUFFERING_TICKS
+        } else {
+            self.buffering_ticks
+        };
+        t as u64 * self.tick_duration_ns()
+    }
+
+    /// add_audio_buffering: grow the buffering by the ticks the latest
+    /// source needs (never shrinks, like libobs), capped at the maximum.
+    fn adapt_buffering(&mut self) {
+        if self.fixed_buffering || self.buffering_ticks >= MAX_BUFFERING_TICKS {
+            return;
+        }
+        let tick = self.tick_duration_ns();
+        let Some(src) = self.sources.iter().max_by_key(|s| s.late_ns) else {
+            return;
+        };
+        if src.late_ns == 0 {
+            return;
+        }
+        let add = (src.late_ns.div_ceil(tick) as u32)
+            .min(MAX_BUFFERING_TICKS - self.buffering_ticks)
+            .max(1);
+        self.buffering_ticks += add;
+        let entry = (
+            add as u64 * tick / 1_000_000,
+            self.buffering_ticks as u64 * tick / 1_000_000,
+            src.name.clone(),
+        );
+        log::info!(
+            "adding {} milliseconds of audio buffering, total audio buffering is now {} milliseconds (source: {})",
+            entry.0, entry.1, entry.2
+        );
+        self.buffering_log.push(entry);
     }
 
     pub fn tick_duration_ns(&self) -> u64 {
@@ -494,6 +556,7 @@ impl AudioMixer {
             }
         }
 
+        self.adapt_buffering();
         // clamp like audio-io's clamp_audio_output
         let mut tracks: [Option<&[f32]>; MAX_AUDIO_MIXES] = Default::default();
         for (t, m) in self.mixes.iter_mut().enumerate() {
@@ -688,5 +751,25 @@ mod tests {
         m.tick();
         // libobs: 10 * 192 KiB output buffers alone = 1.9 MiB
         assert!(m.allocated_bytes() < 300 * 1024, "{}", m.allocated_bytes());
+    }
+
+    #[test]
+    fn adaptive_buffering_grows_for_late_source() {
+        let mut m = AudioMixer::new(48_000, 1);
+        m.sources.push(SourceAudio::new("late", 1));
+        let tick = m.tick_duration_ns();
+        assert_eq!(m.buffering_ns(), tick);
+        m.set_start_time(10 * tick);
+        // data for a time 3 ticks before the mix clock
+        let samples = vec![0.1f32; AUDIO_OUTPUT_FRAMES * 4];
+        m.source_mut("late")
+            .unwrap()
+            .push(48_000, 7 * tick, &[&samples]);
+        m.tick();
+        assert_eq!(m.buffering_ns(), 4 * tick);
+        assert_eq!(m.buffering_log.len(), 1);
+        assert_eq!(m.buffering_log[0].2, "late");
+        m.fixed_buffering = true;
+        assert_eq!(m.buffering_ns(), MAX_BUFFERING_TICKS as u64 * tick);
     }
 }

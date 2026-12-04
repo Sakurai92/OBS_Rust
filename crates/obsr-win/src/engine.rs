@@ -1873,12 +1873,13 @@ fn audio_thread(shared: &Arc<Shared>) {
     crate::wasapi::com_init();
     let p = shared.profile.lock().clone();
     let mut mixer = AudioMixer::new(p.sample_rate, p.channels);
-    // ~3 ticks of buffering so device packets arrive before we mix them
-    const LATENCY_NS: u64 = 64_000_000;
-    mixer.set_start_time(now_ns().saturating_sub(LATENCY_NS));
+    // the mix runs `buffering_ns` behind real time; it grows when a source
+    // delivers late (obs-audio.c adaptive buffering)
+    let t0 = now_ns().saturating_sub(mixer.buffering_ns());
+    mixer.set_start_time(t0);
     *shared.mixer.lock() = Some(mixer);
     let tick = shared.mixer.lock().as_ref().unwrap().tick_duration_ns();
-    let mut tick_end = now_ns().saturating_sub(LATENCY_NS) + tick;
+    let mut tick_end = t0 + tick;
     let mut caps: HashMap<String, (String, WasapiCapture)> = HashMap::new();
     let mut sync_counter = 0u32;
     let rate = p.sample_rate;
@@ -1887,7 +1888,13 @@ fn audio_thread(shared: &Arc<Shared>) {
     let mut ff_audio: HashMap<String, (String, crate::ffmpeg_in::FfmpegAudioIn)> = HashMap::new();
 
     while !shared.stop.load(Ordering::Relaxed) {
-        sleep_until_ns(tick_end + LATENCY_NS);
+        let buffering = shared
+            .mixer
+            .lock()
+            .as_ref()
+            .map(|m| m.buffering_ns())
+            .unwrap_or(0);
+        sleep_until_ns(tick_end + buffering);
         tick_end += tick;
 
         // every ~100 ms: sync capture set and per-source volume/mute/mixers

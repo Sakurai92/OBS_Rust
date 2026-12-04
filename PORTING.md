@@ -11,7 +11,7 @@
 | obs-scene.c（入れ子シーン） | `obsr-win/engine.rs` | ✅ | 深さ8まで |
 | obs-scene.c（グループ） | — | ✅ | 読み込み・描画・グループ化/解除 |
 | media-io/video-io.c | `obsr-core/video_io.rs` | ✅ | **省メモリ**: 生フレームキャッシュを使う時だけ確保 |
-| media-io/audio-io.c, obs-audio.c | `obsr-core/audio.rs` | 🟡 | ミックス・トラック・遅延開始は移植。適応バッファリングは簡略化 |
+| media-io/audio-io.c, obs-audio.c | `obsr-core/audio.rs` | ✅ | ミックス・トラック・遅延開始・適応バッファリング（遅れたソースに合わせて最大45ティックまで増加、ログ出力も本家同様）|
 | obs-audio-controls.c（フェーダー曲線・dB） | `obsr-core/audio.rs` | ✅ | 3次 / IEC / 対数 |
 | obs-source.c（音量・ミュート・バランス・同期オフセット・トラック） | `obsr-core/audio.rs` | ✅ | **省メモリ**: ソースごとの出力バッファを1本化（192KB→8KB） |
 | obs-source.c（モニタリング） | `audio.rs`, `wasapi.rs` | ✅ | モニタリングデバイス選択あり |
