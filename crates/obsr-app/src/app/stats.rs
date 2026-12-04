@@ -13,6 +13,18 @@ pub struct Stats {
     cpu: f64,
     /// per output: (time, bytes) for the bitrate
     rate: [(Option<(Instant, u64)>, f64); 2],
+    /// counters at the last reset (OBSBasicStats::Reset): (skipped, total)
+    base: (u64, u64),
+    /// per output (dropped, frames) at the last reset
+    out_base: [(u64, u64); 2],
+    reset_pending: bool,
+}
+
+impl Stats {
+    /// "統計をリセット" (button and OBSBasic.ResetStats hotkey).
+    pub fn reset(&mut self) {
+        self.reset_pending = true;
+    }
 }
 
 fn human(b: u64) -> String {
@@ -44,6 +56,18 @@ impl App {
             self.stats.last = Some((now, cpu_t));
         }
         let st = self.engine.shared.stats.lock().clone();
+        if std::mem::take(&mut self.stats.reset_pending) {
+            self.stats.base = (st.skipped_frames, st.total_frames);
+            for (i, k) in [OutputKind::Streaming, OutputKind::Recording].into_iter().enumerate() {
+                self.stats.out_base[i] = self
+                    .engine
+                    .output_stats(k)
+                    .map(|(_, d, f)| (d, f))
+                    .unwrap_or((0, 0));
+            }
+        }
+        let skipped = st.skipped_frames.saturating_sub(self.stats.base.0);
+        let total = st.total_frames.saturating_sub(self.stats.base.1);
         let rec_path = self.engine.shared.profile.lock().rec_path.clone();
         let mut open = true;
         egui::Window::new("統計")
@@ -71,15 +95,12 @@ impl App {
                         ui.label("平均フレームレンダリング時間");
                         ui.label(format!("{:.1} ms", st.render_ms));
                         ui.label("描画ラグによりスキップされたフレーム");
-                        let pct = if st.total_frames > 0 {
-                            st.skipped_frames as f64 / st.total_frames as f64 * 100.0
+                        let pct = if total > 0 {
+                            skipped as f64 / total as f64 * 100.0
                         } else {
                             0.0
                         };
-                        ui.label(format!(
-                            "{} / {} ({:.1}%)",
-                            st.skipped_frames, st.total_frames, pct
-                        ));
+                        ui.label(format!("{skipped} / {total} ({pct:.1}%)"));
                         ui.end_row();
                     });
                 ui.separator();
@@ -107,6 +128,9 @@ impl App {
                             ui.label(label);
                             match self.engine.output_stats(kind) {
                                 Some((bytes, drop, frames)) => {
+                                    let ob = self.stats.out_base[i];
+                                    let drop = drop.saturating_sub(ob.0);
+                                    let frames = frames.saturating_sub(ob.1);
                                     ui.label("アクティブ");
                                     let p = if frames > 0 {
                                         drop as f64 / frames as f64 * 100.0
@@ -141,6 +165,10 @@ impl App {
                             ui.end_row();
                         }
                     });
+                ui.separator();
+                if ui.button("リセット").clicked() {
+                    self.stats.reset();
+                }
             });
         self.stats.open = open;
         ctx.request_repaint_after(std::time::Duration::from_millis(500));

@@ -1059,6 +1059,18 @@ impl App {
                         self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
                     }
                 }
+                "OBSBasic.EnablePreview" => self.edit.preview_disabled = false,
+                "OBSBasic.DisablePreview" => self.edit.preview_disabled = true,
+                "OBSBasic.ShowContextBar" => self.view.source_toolbar = true,
+                "OBSBasic.HideContextBar" => self.view.source_toolbar = false,
+                "OBSBasic.ResetStats" => self.stats.reset(),
+                "OBSBasic.StartVirtualCam" if !self.engine.virtualcam_active() => self.toggle_vcam(),
+                "OBSBasic.StopVirtualCam" if self.engine.virtualcam_active() => self.toggle_vcam(),
+                "OBSBasic.EnablePreviewProgram" if !self.studio() => self.set_studio(true),
+                "OBSBasic.DisablePreviewProgram" if self.studio() => self.set_studio(false),
+                "OBSBasic.AddChapterMarker" if rec => {
+                    self.engine.add_chapter(None);
+                }
                 "OBSBasic.Transition" if self.studio() => {
                     let ps = self.engine.shared.collection.lock().current_scene.clone();
                     self.engine.transition_to(&ps);
