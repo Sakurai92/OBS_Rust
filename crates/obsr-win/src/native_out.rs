@@ -264,6 +264,7 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
         && tuning_ok
         && cfg.tracks().len() == 1
         && cfg.custom.is_none()
+        && cfg.rescale.is_none()
         && fmt_ok
         && (1..=2).contains(&cfg.channels)
         && std::env::var_os("OBSR_FFMPEG_ENCODE").is_none()

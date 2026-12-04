@@ -163,6 +163,8 @@ pub struct OutputConfig {
     /// advanced recording "Custom Output (FFmpeg)": encoders and muxer are
     /// taken from these settings; the output goes to `Target::File` path
     pub custom: Option<obsr_core::profile::FfOutput>,
+    /// advanced output "Rescale Output" (encoder-side scaling)
+    pub rescale: Option<(u32, u32)>,
 }
 
 impl OutputConfig {
@@ -244,6 +246,9 @@ impl OutputConfig {
         if let (Some(f), Some(v)) = (&self.custom, a.iter().position(|x| x == "pipe:0")) {
             a.truncate(v + 1);
             a.extend(custom_ff_args(f, &self.target));
+        }
+        if let (Some((w, h)), Some(v)) = (self.rescale, a.iter().position(|x| x == "pipe:0")) {
+            a.splice(v + 1..v + 1, ["-vf".to_string(), format!("scale={w}:{h}:flags=bicubic")]);
         }
         a
     }
@@ -1434,6 +1439,7 @@ mod tests {
             tuning: None,
             audio_tracks: Vec::new(),
             custom: None,
+            rescale: None,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1469,6 +1475,7 @@ mod tests {
             }),
             audio_tracks: vec![(0, 160), (2, 96)],
             custom: None,
+            rescale: None,
         };
         let a = cfg.args_multi(&[1, 2]).join(" ");
         assert!(a.contains("-i tcp://127.0.0.1:1 -probesize 32 -analyzeduration 0 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:2"), "{a}");
@@ -1527,6 +1534,7 @@ mod tests {
             tuning: None,
             audio_tracks: Vec::new(),
             custom: None,
+            rescale: None,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -1595,6 +1603,7 @@ mod delay_tests {
                 tuning: None,
                 audio_tracks: Vec::new(),
                 custom: None,
+                rescale: None,
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];

@@ -431,6 +431,13 @@ impl EngineHandle {
                 _ => tuning.as_ref().filter(|t| t.constant_quality()).map(|t| t.cq),
             },
             tuning: tuning.clone(),
+            rescale: match (p.output_mode.as_str(), kind) {
+                ("Advanced", OutputKind::Streaming) => p.stream_rescale,
+                ("Advanced", _) if p.rec_encoder != "none" && !p.rec_encoder.is_empty() => p.rec_rescale,
+                ("Advanced", _) => p.stream_rescale,
+                _ => None,
+            }
+            .filter(|&(w, h)| w >= 2 && h >= 2 && (w, h) != (p.output_width, p.output_height)),
             custom: (kind == OutputKind::Recording && p.output_mode == "Advanced" && p.ff.enabled)
                 .then(|| p.ff.clone()),
             audio_tracks: if p.output_mode == "Advanced" {

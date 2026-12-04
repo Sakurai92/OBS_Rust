@@ -140,6 +140,9 @@ pub struct Profile {
     pub track_names: [String; 6],
     /// [AdvOut] RecType=FFmpeg "カスタム出力 (FFmpeg)"
     pub ff: FfOutput,
+    /// [AdvOut] Rescale / RescaleRes and RecRescale / RecRescaleRes
+    pub stream_rescale: Option<(u32, u32)>,
+    pub rec_rescale: Option<(u32, u32)>,
 }
 
 /// Advanced recording "Custom Output (FFmpeg)" ([AdvOut] FF* keys).
@@ -314,6 +317,8 @@ impl Default for Profile {
             track_bitrates: [160; 6],
             track_names: Default::default(),
             ff: FfOutput::default(),
+            stream_rescale: None,
+            rec_rescale: None,
             rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
             stream_service_name: String::new(),
@@ -453,6 +458,15 @@ impl Profile {
         p.dynamic_bitrate = b(o, "DynamicBitrate", false);
         p.stream_track = ini.get_u32("AdvOut", "TrackIndex").unwrap_or(1).clamp(1, 6);
         p.rec_tracks = ini.get_u32("AdvOut", "RecTracks").unwrap_or(1) & 0x3f;
+        let res = |on: &str, r: &str| -> Option<(u32, u32)> {
+            if !ini.get("AdvOut", on).map(|v| v == "true" || v == "1").unwrap_or(false) {
+                return None;
+            }
+            let (w, h) = ini.get("AdvOut", r)?.split_once('x')?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        };
+        p.stream_rescale = res("Rescale", "RescaleRes");
+        p.rec_rescale = res("RecRescale", "RecRescaleRes");
         {
             let a = "AdvOut";
             let d = FfOutput::default();
@@ -698,6 +712,12 @@ impl Profile {
         ini.set("Output", "DynamicBitrate", self.dynamic_bitrate);
         ini.set("AdvOut", "TrackIndex", self.stream_track);
         ini.set("AdvOut", "RecTracks", self.rec_tracks);
+        for (on, r, v) in [("Rescale", "RescaleRes", self.stream_rescale), ("RecRescale", "RecRescaleRes", self.rec_rescale)] {
+            ini.set("AdvOut", on, v.is_some());
+            if let Some((w, h)) = v {
+                ini.set("AdvOut", r, format!("{w}x{h}"));
+            }
+        }
         {
             let (a, f) = ("AdvOut", &self.ff);
             ini.set(a, "RecType", if f.enabled { "FFmpeg" } else { "Standard" });

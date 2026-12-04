@@ -4653,6 +4653,7 @@ impl App {
                             if p.output_mode == "Advanced" {
                                 tuning_rows(ui, &mut p.stream_tuning, d.encoder, "st");
                                 p.video_bitrate_kbps = p.stream_tuning.bitrate;
+                                rescale_row(ui, &mut p.stream_rescale, (p.output_width, p.output_height), "st");
                                 ui.label("配信の音声トラック");
                                 ui.horizontal(|ui| {
                                     for t in 1..=6u32 {
@@ -4832,6 +4833,7 @@ impl App {
                                 ui.end_row();
                                 if !same {
                                     tuning_rows(ui, &mut p.rec_tuning, cur, "rt");
+                                    rescale_row(ui, &mut p.rec_rescale, (p.output_width, p.output_height), "rt");
                                 }
                                 ui.label("録画の音声トラック");
                                 ui.horizontal(|ui| {
@@ -5437,6 +5439,32 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
 /// hotkeys go to the profile, scene / audio-source hotkeys into the
 /// collection's per-source "hotkeys" like OBS.
 /// Advanced output encoder properties as settings grid rows.
+/// "出力をリスケール" row (advanced output).
+fn rescale_row(ui: &mut egui::Ui, v: &mut Option<(u32, u32)>, out: (u32, u32), salt: &str) {
+    ui.label("出力をリスケール");
+    ui.horizontal(|ui| {
+        let mut on = v.is_some();
+        if ui.checkbox(&mut on, "").changed() {
+            *v = on.then_some(out);
+        }
+        if let Some((w, h)) = v.as_mut() {
+            egui::ComboBox::from_id_salt(format!("{salt}rs"))
+                .selected_text(format!("{w}x{h}"))
+                .show_ui(ui, |ui| {
+                    for (rw, rh) in [(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720), (1080, 1920), (854, 480), (640, 360)] {
+                        if ui.selectable_label((*w, *h) == (rw, rh), format!("{rw}x{rh}")).clicked() {
+                            (*w, *h) = (rw, rh);
+                        }
+                    }
+                });
+            ui.add(egui::DragValue::new(w).range(2..=16384));
+            ui.label("x");
+            ui.add(egui::DragValue::new(h).range(2..=16384));
+        }
+    });
+    ui.end_row();
+}
+
 fn tuning_rows(ui: &mut egui::Ui, t: &mut obsr_core::profile::EncoderTuning, enc: VideoEncoder, salt: &str) {
     let x264 = enc == VideoEncoder::X264;
     let rcs: &[&str] = if x264 { &["CBR", "VBR", "CRF"] } else { &["CBR", "VBR", "CQP"] };
