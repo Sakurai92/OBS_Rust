@@ -47,6 +47,8 @@ pub struct GeneralSettings {
     pub sys_tray_minimize: bool,
     /// [General] HotkeyFocusType
     pub hotkey_focus: String,
+    /// [Audio] PeakMeterType (1 = true peak)
+    pub true_peak: bool,
     /// [General] BrowserHWAccel
     pub browser_hw_accel: bool,
     pub overflow_hidden: bool,
@@ -128,6 +130,7 @@ impl Default for GeneralSettings {
             sys_tray_when_started: false,
             sys_tray_minimize: false,
             hotkey_focus: "NeverDisableHotkeys".into(),
+            true_peak: false,
             browser_hw_accel: true,
             overflow_hidden: false,
             studio_labels: true,
@@ -217,6 +220,7 @@ impl GeneralSettings {
                 .unwrap_or("NeverDisableHotkeys")
                 .to_string(),
             browser_hw_accel: b("General", "BrowserHWAccel", true),
+            true_peak: ini.get_u32("Audio", "PeakMeterType").unwrap_or(0) == 1,
             overflow_hidden: b(w, "OverflowHidden", false),
             studio_labels: b(w, "StudioModeLabels", true),
             projector_hide_cursor: b(w, "HideProjectorCursor", false),
@@ -272,6 +276,7 @@ impl GeneralSettings {
         ini.set(w, "SysTrayWhenStarted", self.sys_tray_when_started);
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
         ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
+        ini.set("Audio", "PeakMeterType", self.true_peak as u32);
         ini.set("General", "BrowserHWAccel", self.browser_hw_accel);
         ini.set(w, "OverflowHidden", self.overflow_hidden);
         ini.set(w, "StudioModeLabels", self.studio_labels);
@@ -281,6 +286,7 @@ impl GeneralSettings {
     }
 
     pub fn apply_hotkey_focus(&self) {
+        obsr_core::audio::TRUE_PEAK.store(self.true_peak, std::sync::atomic::Ordering::Relaxed);
         obsr_win::hotkeys::FOCUS_MODE.store(
             match self.hotkey_focus.as_str() {
                 "DisableHotkeysInFocus" => 1,

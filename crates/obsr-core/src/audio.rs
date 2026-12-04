@@ -156,6 +156,31 @@ pub fn ns_to_frames(sample_rate: u32, ns: u64) -> usize {
     ((ns as u128 * sample_rate as u128 + 500_000_000) / 1_000_000_000u128) as usize
 }
 
+/// Settings > Audio "Peak Meter Type": false = sample peak, true = true
+/// peak (4x oversampled, like libobs volmeter get_true_peak).
+pub static TRUE_PEAK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Inter-sample peak estimate: cubic (Catmull-Rom) interpolation at 1/4,
+/// 2/4, 3/4 between samples.
+pub fn true_peak(x: &[f32]) -> f32 {
+    let mut peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if x.len() < 4 {
+        return peak;
+    }
+    for w in x.windows(4) {
+        let (p0, p1, p2, p3) = (w[0], w[1], w[2], w[3]);
+        for t in [0.25f32, 0.5, 0.75] {
+            let v = 0.5
+                * (2.0 * p1
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
+            peak = peak.max(v.abs());
+        }
+    }
+    peak
+}
+
 /// Peak/magnitude meter values for one tick (per channel, in dB).
 #[derive(Clone, Debug, Default)]
 pub struct Levels {
@@ -381,6 +406,9 @@ impl SourceAudio {
                 *o = v;
                 peak = peak.max(v.abs());
                 sum += (v * v) as f64;
+            }
+            if TRUE_PEAK.load(std::sync::atomic::Ordering::Relaxed) {
+                peak = true_peak(out);
             }
             self.levels.peak_db[ch] = mul_to_db(peak);
             self.levels.rms_db[ch] = mul_to_db(((sum / want as f64).sqrt()) as f32);
@@ -696,6 +724,17 @@ impl Resampler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn true_peak_exceeds_sample_peak() {
+        // a sine sampled off its crest: samples at ±0.7071, true peak ~1
+        let x: Vec<f32> = (0..64)
+            .map(|n| (std::f32::consts::FRAC_PI_4 + n as f32 * std::f32::consts::FRAC_PI_2).sin())
+            .collect();
+        let sp = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let tp = super::true_peak(&x);
+        assert!(sp < 0.71 && tp > 0.85, "{sp} {tp}");
+    }
+
     use super::*;
 
     #[test]

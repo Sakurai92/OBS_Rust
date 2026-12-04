@@ -4353,6 +4353,76 @@ impl App {
                                 });
                             }
                             ui.end_row();
+                            // global audio devices (OBSBasicSettings audio tab)
+                            {
+                                let outs = obsr_win::wasapi::devices(true);
+                                let ins = obsr_win::wasapi::devices(false);
+                                for (key, label, name, output) in [
+                                    ("DesktopAudioDevice1", "デスクトップ音声", "デスクトップ音声", true),
+                                    ("DesktopAudioDevice2", "デスクトップ音声 2", "デスクトップ音声 2", true),
+                                    ("AuxAudioDevice1", "マイク音声", "マイク", false),
+                                    ("AuxAudioDevice2", "マイク音声 2", "マイク 2", false),
+                                    ("AuxAudioDevice3", "マイク音声 3", "マイク 3", false),
+                                    ("AuxAudioDevice4", "マイク音声 4", "マイク 4", false),
+                                ] {
+                                    let devs = if output { &outs } else { &ins };
+                                    let cur: Option<String> = {
+                                        let c = self.engine.shared.collection.lock();
+                                        c.global_audio
+                                            .iter()
+                                            .find(|(k, _)| k == key)
+                                            .map(|(_, s)| s.setting_str("device_id").unwrap_or("default").to_string())
+                                    };
+                                    let text = match cur.as_deref() {
+                                        None => "無効".to_string(),
+                                        Some("default") => "既定".to_string(),
+                                        Some(id) => devs.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_else(|| id.to_string()),
+                                    };
+                                    ui.label(label);
+                                    let mut pick: Option<Option<String>> = None;
+                                    egui::ComboBox::from_id_salt(key).selected_text(text).width(260.0).show_ui(ui, |ui| {
+                                        if ui.selectable_label(cur.is_none(), "無効").clicked() {
+                                            pick = Some(None);
+                                        }
+                                        if ui.selectable_label(cur.as_deref() == Some("default"), "既定").clicked() {
+                                            pick = Some(Some("default".into()));
+                                        }
+                                        for dv in devs {
+                                            if ui.selectable_label(cur.as_deref() == Some(dv.id.as_str()), &dv.name).clicked() {
+                                                pick = Some(Some(dv.id.clone()));
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                    if let Some(sel) = pick {
+                                        let mut c = self.engine.shared.collection.lock();
+                                        match sel {
+                                            None => c.global_audio.retain(|(k, _)| k != key),
+                                            Some(id) => {
+                                                if let Some((_, s)) = c.global_audio.iter_mut().find(|(k, _)| k == key) {
+                                                    s.settings.insert("device_id".into(), id.into());
+                                                } else {
+                                                    let kind = if output { "wasapi_output_capture" } else { "wasapi_input_capture" };
+                                                    let mut s = obsr_core::Source::new(kind, name);
+                                                    s.settings.insert("device_id".into(), id.into());
+                                                    c.global_audio.push((key.to_string(), s));
+                                                    let ord = |k: &str| obsr_core::collection::GLOBAL_AUDIO_KEYS.iter().position(|x| *x == k);
+                                                    c.global_audio.sort_by_key(|(k, _)| ord(k));
+                                                }
+                                            }
+                                        }
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                            ui.label("ピークメーターの種類");
+                            egui::ComboBox::from_id_salt("peaktype")
+                                .selected_text(if g.true_peak { "トゥルーピーク (CPU 使用率が高くなります)" } else { "サンプルピーク" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut g.true_peak, false, "サンプルピーク");
+                                    ui.selectable_value(&mut g.true_peak, true, "トゥルーピーク (CPU 使用率が高くなります)");
+                                });
+                            ui.end_row();
                             ui.label("ピークメーターの減衰率");
                             egui::ComboBox::from_id_salt("decay")
                                 .selected_text(if g.meter_decay_rate > 20.0 {
@@ -4369,7 +4439,7 @@ impl App {
                                 });
                             ui.end_row();
                             ui.label("");
-                            ui.label("※ サンプルレートとチャンネルの変更は再起動後に反映されます\n※ 音声デバイスはミキサーの各ソースのプロパティで設定します");
+                            ui.label("※ サンプルレートとチャンネルの変更は再起動後に反映されます");
                             ui.end_row();
                         }
                         6 => {
