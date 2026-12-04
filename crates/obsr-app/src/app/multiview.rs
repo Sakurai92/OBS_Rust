@@ -213,7 +213,7 @@ impl App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(66));
             },
         );
-        if let Some((name, dbl)) = clicked {
+        if let Some((name, dbl)) = clicked.filter(|_| self.general.multiview_mouse_switch) {
             self.with_coll(|c| c.current_scene = name.clone());
             self.selected_item = None;
             if !studio || dbl {

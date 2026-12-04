@@ -357,6 +357,7 @@ impl App {
 
     fn save_now(&mut self) {
         self.scripts_store();
+        self.store_projectors();
         self.tools
             .store_switcher(&mut self.engine.shared.collection.lock());
         let c = self.engine.shared.collection.lock().clone();
@@ -1074,10 +1075,7 @@ impl App {
                 "OBSBasic.AddChapterMarker" if rec => {
                     self.engine.add_chapter(None);
                 }
-                "OBSBasic.Transition" if self.studio() => {
-                    let ps = self.engine.shared.collection.lock().current_scene.clone();
-                    self.engine.transition_to(&ps);
-                }
+                "OBSBasic.Transition" if self.studio() => self.studio_transition(),
                 _ if e.starts_with("OBSBasic.QuickTransition.") && self.studio() => {
                     let id: i64 = e.rsplit('.').next().and_then(|x| x.parse().ok()).unwrap_or(-1);
                     let q = self
@@ -1331,12 +1329,31 @@ impl App {
         });
     }
 
+    /// Studio mode Transition (OBSBasic::TransitionClicked); with
+    /// SwapScenesMode the old program scene becomes the preview.
+    fn studio_transition(&mut self) {
+        let (ps, old) = {
+            let c = self.engine.shared.collection.lock();
+            (c.current_scene.clone(), c.current_program_scene.clone())
+        };
+        self.engine.transition_to(&ps);
+        if self.general.swap_scenes_mode && !old.is_empty() && old != ps {
+            self.with_coll(|c| c.current_scene = old);
+            self.selected_item = None;
+        }
+    }
+
     fn studio_center(&mut self, ui: &mut egui::Ui, h: f32) {
         ui.add_space(h * 0.25);
-        if ui.add_sized([110.0, 28.0], egui::Button::new("トランジション")).clicked() {
-            let ps = self.engine.shared.collection.lock().current_scene.clone();
-            self.engine.transition_to(&ps);
+        let r = ui.add_sized([110.0, 28.0], egui::Button::new("トランジション"));
+        if r.clicked() {
+            self.studio_transition();
         }
+        r.context_menu(|ui| {
+            if ui.checkbox(&mut self.general.swap_scenes_mode, "シーンを入れ替える").changed() {
+                self.general.save();
+            }
+        });
         ui.add_space(8.0);
         ui.label("クイックトランジション");
         // OBS: collection "quick_transitions" [{id, name, duration, fade_to_black}]
@@ -4407,6 +4424,7 @@ impl App {
                                     egui::Checkbox::new(&mut g.keep_replay_when_stream_stops, "配信停止時もリプレイバッファを継続"),
                                 );
                                 ui.checkbox(&mut g.confirm_on_exit, "配信・録画中の終了時に確認する");
+                                ui.checkbox(&mut g.open_stats_on_startup, "起動時に統計ダイアログを開く");
                             });
                             ui.end_row();
                             ui.label("システムトレイ");
@@ -4447,10 +4465,12 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.projector_always_on_top, "常に手前に表示");
                                 ui.checkbox(&mut g.projector_hide_cursor, "プロジェクター上でカーソルを隠す");
+                                ui.checkbox(&mut g.save_projectors, "終了時にプロジェクターを保存");
                             });
                             ui.end_row();
                             ui.label("マルチビュー");
                             ui.vertical(|ui| {
+                                ui.checkbox(&mut g.multiview_mouse_switch, "クリックでシーンを切り替える");
                                 ui.checkbox(&mut g.multiview_draw_names, "シーン名を表示");
                                 ui.checkbox(&mut g.multiview_draw_areas, "セーフエリアを表示");
                                 egui::ComboBox::from_id_salt("mvl")

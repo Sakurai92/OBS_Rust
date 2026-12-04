@@ -70,6 +70,59 @@ impl App {
         }
     }
 
+    /// SaveProjectors: open projectors kept in the collection
+    /// ("saved_projectors", like OBS) and reopened at startup.
+    pub(super) fn store_projectors(&mut self) {
+        let mut c = self.engine.shared.collection.lock();
+        if !self.general.save_projectors {
+            c.extra.remove("saved_projectors");
+            return;
+        }
+        let mut v: Vec<serde_json::Value> = self
+            .projectors
+            .iter()
+            .map(|(_, program)| serde_json::json!({"type": if *program { "Program" } else { "Preview" }}))
+            .collect();
+        if self.mv.open {
+            v.push(serde_json::json!({"type": "Multiview"}));
+        }
+        for (_, n) in &self.src_proj.open {
+            v.push(serde_json::json!({"type": "Source", "name": n}));
+        }
+        c.extra.insert("saved_projectors".into(), v.into());
+    }
+
+    pub(super) fn restore_projectors(&mut self) {
+        if !self.general.save_projectors {
+            return;
+        }
+        let list = self
+            .engine
+            .shared
+            .collection
+            .lock()
+            .extra
+            .get("saved_projectors")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for p in list {
+            match p["type"].as_str().unwrap_or("") {
+                "Multiview" => self.mv.open = true,
+                "Source" => {
+                    if let Some(n) = p["name"].as_str() {
+                        self.open_source_projector(n);
+                    }
+                }
+                t @ ("Program" | "Preview") => {
+                    self.projectors.push((self.next_projector, t == "Program"));
+                    self.next_projector += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Automatic recording split (AdvOut RecSplitFile, by time or size).
     pub(super) fn auto_split_tick(&mut self) {
         // window affinity / priority once the windows exist
@@ -78,6 +131,10 @@ impl App {
             obsr_win::process::set_priority(&self.general.process_priority);
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             self.general.apply_hotkey_focus();
+            if self.general.open_stats_on_startup {
+                self.stats.open = true;
+            }
+            self.restore_projectors();
         }
         let (split, ty, mins, mb) = {
             let p = self.engine.shared.profile.lock();

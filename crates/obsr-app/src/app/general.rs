@@ -56,6 +56,10 @@ pub struct GeneralSettings {
     pub projector_hide_cursor: bool,
     pub overflow_always_visible: bool,
     pub overflow_selection_hidden: bool,
+    pub save_projectors: bool,
+    pub open_stats_on_startup: bool,
+    pub multiview_mouse_switch: bool,
+    pub swap_scenes_mode: bool,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -137,6 +141,10 @@ impl Default for GeneralSettings {
             projector_hide_cursor: false,
             overflow_always_visible: false,
             overflow_selection_hidden: false,
+            save_projectors: false,
+            open_stats_on_startup: false,
+            multiview_mouse_switch: true,
+            swap_scenes_mode: true,
         }
     }
 }
@@ -226,6 +234,10 @@ impl GeneralSettings {
             projector_hide_cursor: b(w, "HideProjectorCursor", false),
             overflow_always_visible: b(w, "OverflowAlwaysVisible", false),
             overflow_selection_hidden: b(w, "OverflowSelectionHidden", false),
+            save_projectors: b(w, "SaveProjectors", false),
+            open_stats_on_startup: b("General", "OpenStatsOnStartup", false),
+            multiview_mouse_switch: b(w, "MultiviewMouseSwitch", true),
+            swap_scenes_mode: b(w, "SwapScenesMode", true),
         }
     }
 
@@ -283,6 +295,10 @@ impl GeneralSettings {
         ini.set(w, "HideProjectorCursor", self.projector_hide_cursor);
         ini.set(w, "OverflowAlwaysVisible", self.overflow_always_visible);
         ini.set(w, "OverflowSelectionHidden", self.overflow_selection_hidden);
+        ini.set(w, "SaveProjectors", self.save_projectors);
+        ini.set("General", "OpenStatsOnStartup", self.open_stats_on_startup);
+        ini.set(w, "MultiviewMouseSwitch", self.multiview_mouse_switch);
+        ini.set(w, "SwapScenesMode", self.swap_scenes_mode);
     }
 
     pub fn apply_hotkey_focus(&self) {
