@@ -1075,6 +1075,25 @@ impl App {
                     let ps = self.engine.shared.collection.lock().current_scene.clone();
                     self.engine.transition_to(&ps);
                 }
+                _ if e.starts_with("OBSBasic.QuickTransition.") && self.studio() => {
+                    let id: i64 = e.rsplit('.').next().and_then(|x| x.parse().ok()).unwrap_or(-1);
+                    let q = self
+                        .engine
+                        .shared
+                        .collection
+                        .lock()
+                        .extra
+                        .get("quick_transitions")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.iter().find(|q| q["id"].as_i64() == Some(id)).cloned());
+                    if let Some(q) = q {
+                        self.quick_transition(
+                            q["name"].as_str().unwrap_or("Cut"),
+                            q["duration"].as_u64().unwrap_or(300) as u32,
+                            q["fade_to_black"].as_bool().unwrap_or(false),
+                        );
+                    }
+                }
                 _ => {
                     if let Some(scene) = e.strip_prefix("OBSBasic.SelectScene:") {
                         let sc = scene.to_string();
@@ -1291,6 +1310,24 @@ impl App {
 
     /// Studio mode center column (OBSBasic::CreateProgramOptions): the
     /// Transition button, quick transitions and the T-bar.
+    /// Fire a quick transition (button or OBSBasic.QuickTransition.<id>).
+    fn quick_transition(&mut self, name: &str, dur: u32, ftb: bool) {
+        let c = self.engine.shared.collection.lock();
+        let target = if ftb { String::new() } else { c.current_scene.clone() };
+        let prev = (c.current_transition.clone(), c.transition_duration_ms);
+        drop(c);
+        self.with_coll(|c| {
+            c.current_transition = name.to_string();
+            c.transition_duration_ms = dur;
+        });
+        // fade to black: an empty program scene renders black
+        self.engine.transition_to(&target);
+        self.with_coll(|c| {
+            c.current_transition = prev.0;
+            c.transition_duration_ms = prev.1;
+        });
+    }
+
     fn studio_center(&mut self, ui: &mut egui::Ui, h: f32) {
         ui.add_space(h * 0.25);
         if ui.add_sized([110.0, 28.0], egui::Button::new("トランジション")).clicked() {
@@ -1355,20 +1392,7 @@ impl App {
             });
         }
         if let Some((name, dur, ftb)) = fire {
-            let c = self.engine.shared.collection.lock();
-            let target = if ftb { String::new() } else { c.current_scene.clone() };
-            let prev = (c.current_transition.clone(), c.transition_duration_ms);
-            drop(c);
-            self.with_coll(|c| {
-                c.current_transition = name.clone();
-                c.transition_duration_ms = dur;
-            });
-            // fade to black: an empty program scene renders black
-            self.engine.transition_to(&target);
-            self.with_coll(|c| {
-                c.current_transition = prev.0;
-                c.transition_duration_ms = prev.1;
-            });
+            self.quick_transition(&name, dur, ftb);
         }
         ui.add_space(8.0);
         // T-bar (OBSBasic::tBar), vertical like OBS' horizontal-layout studio mode
@@ -5424,6 +5448,39 @@ fn hotkeys_tab(
                     .unwrap_or_default();
                 if row(ui, d, "", name, label, cur) {
                     d.profile.hotkeys.remove(*name);
+                }
+            }
+            // quick transitions (OBSBasic.QuickTransition.<id>)
+            let qts: Vec<(String, String)> = coll
+                .lock()
+                .extra
+                .get("quick_transitions")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|q| {
+                            let id = q["id"].as_i64()?;
+                            let n = q["name"].as_str().unwrap_or("");
+                            let l = if q["fade_to_black"].as_bool().unwrap_or(false) {
+                                format!("クイックトランジション: {n} (黒へフェード)")
+                            } else {
+                                format!("クイックトランジション: {n}")
+                            };
+                            Some((format!("OBSBasic.QuickTransition.{id}"), l))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (name, label) in &qts {
+                let cur = d
+                    .profile
+                    .hotkeys
+                    .get(name)
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                    .map(|v| parse_bindings(v.get("bindings")))
+                    .unwrap_or_default();
+                if row(ui, d, "", name, label, cur) {
+                    d.profile.hotkeys.remove(name);
                 }
             }
             let srcs: Vec<(
