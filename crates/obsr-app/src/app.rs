@@ -57,11 +57,13 @@ const ADDABLE: &[(&str, &str)] = &[
     ("color_source_v3", "色ソース"),
     ("dshow_input", "映像キャプチャデバイス"),
     ("ffmpeg_source", "メディアソース"),
+    ("vlc_source", "VLC ビデオソース"),
     ("image_source", "画像"),
     ("text_gdiplus_v3", "テキスト (GDI+)"),
     ("slideshow_v2", "画像スライドショー"),
     ("browser_source", "ブラウザ"),
     ("scene", "シーン"),
+    ("group", "グループ"),
 ];
 
 fn type_label(id: &str) -> &str {
@@ -2314,6 +2316,9 @@ impl App {
             let scene = c.current_scene.clone();
             if id == "scene" {
                 c.add_scene(&name);
+            } else if id == "group" {
+                c.sources.push(Source::new("group", &name));
+                c.scenes.push(obsr_core::scene::Scene::new(&name));
             } else {
                 let mut s = Source::new(id, &name);
                 if let Some(d) = script_defaults.clone() {
@@ -2347,7 +2352,7 @@ impl App {
             c.scene_mut(&scene).map(|s| s.add(name.clone()).id)
         });
         self.selected_item = new_id;
-        if id != "scene" {
+        if id != "scene" && id != "group" {
             self.open_props(&name);
         }
     }
@@ -3803,6 +3808,62 @@ impl App {
                     }
                     if custom_audio {
                         pick_dev(ui, s, "audio_device_id", "音声デバイス", &self.dshow.1);
+                    }
+                }
+                "vlc_source" => {
+                    for (k, l, d) in [("loop", "プレイリストをループ", true), ("shuffle", "プレイリストをシャッフル", false)] {
+                        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                        if ui.checkbox(&mut v, l).changed() {
+                            s.insert(k.into(), v.into());
+                        }
+                    }
+                    ui.label("プレイリスト");
+                    let mut pl: Vec<serde_json::Value> =
+                        s.get("playlist").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let before = pl.clone();
+                    let mut rm = None;
+                    let mut mv: Option<(usize, usize)> = None;
+                    let n = pl.len();
+                    for (i, e) in pl.iter().enumerate() {
+                        let v = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        ui.horizontal(|ui| {
+                            ui.label(v);
+                            if ui.small_button("－").clicked() {
+                                rm = Some(i);
+                            }
+                            if i > 0 && ui.small_button("▲").clicked() {
+                                mv = Some((i, i - 1));
+                            }
+                            if i + 1 < n && ui.small_button("▼").clicked() {
+                                mv = Some((i, i + 1));
+                            }
+                        });
+                    }
+                    if let Some(i) = rm {
+                        pl.remove(i);
+                    }
+                    if let Some((a, b)) = mv {
+                        pl.swap(a, b);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("ファイルを追加").clicked() {
+                            if let Some(fs) = rfd::FileDialog::new()
+                                .add_filter("メディア", &["mp4", "ts", "mov", "flv", "mkv", "avi", "webm", "wmv", "mpg", "mp3", "aac", "ogg", "wav", "flac", "m4a"])
+                                .pick_files()
+                            {
+                                for f in fs {
+                                    pl.push(serde_json::json!({"value": f.display().to_string(), "hidden": false, "selected": false}));
+                                }
+                            }
+                        }
+                        if ui.button("ディレクトリを追加").clicked() {
+                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                pl.push(serde_json::json!({"value": d.display().to_string(), "hidden": false, "selected": false}));
+                            }
+                        }
+                    });
+                    if pl != before {
+                        s.insert("playlist".into(), serde_json::Value::Array(pl));
                     }
                 }
                 "ffmpeg_source" => {

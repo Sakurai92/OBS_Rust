@@ -1661,7 +1661,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         }
                     }
                     list.into_iter()
-                        .filter(|s| s.id == "ffmpeg_source" || s.id == "dshow_input")
+                        .filter(|s| matches!(s.id.as_str(), "ffmpeg_source" | "vlc_source" | "dshow_input"))
                         .filter_map(|s| {
                             if s.id == "dshow_input" {
                                 // capture devices are read in-process (win-dshow)
@@ -1685,8 +1685,9 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                             }
                             // decoded in-process (Media Foundation); deinterlacing
                             // happens on the GPU like any async source
-                            if let Some((path, looping, speed)) =
-                                crate::mf_media::media_args(&s.settings)
+                            if let Some((path, looping, speed)) = (s.id == "ffmpeg_source")
+                                .then(|| crate::mf_media::media_args(&s.settings))
+                                .flatten()
                             {
                                 return Some((
                                     s.name,
@@ -2618,7 +2619,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 .iter()
                 .filter_map(|s| {
                     match s.id.as_str() {
-                        "ffmpeg_source" => crate::ffmpeg_in::input_args(&s.id, &s.settings),
+                        "ffmpeg_source" | "vlc_source" => crate::ffmpeg_in::input_args(&s.id, &s.settings),
                         // in-process through WASAPI when the endpoint is found
                         "dshow_input" if dshow_endpoint(s).is_none() => {
                             crate::ffmpeg_in::dshow_audio_args(&s.settings)
