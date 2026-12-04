@@ -163,6 +163,30 @@ pub struct Levels {
     pub rms_db: Vec<f32>,
 }
 
+/// Captions audio tap (OBSBasic captions: audio of one chosen source, mono).
+type CaptionSink = Box<dyn FnMut(u32, &[f32]) + Send>;
+static CAPTION_TAP: parking_lot::Mutex<Option<(String, CaptionSink)>> =
+    parking_lot::Mutex::new(None);
+
+/// Route `source`'s processed audio (downmixed to mono) to `sink(rate, samples)`;
+/// `None` removes the tap.
+pub fn set_caption_tap(t: Option<(String, CaptionSink)>) {
+    *CAPTION_TAP.lock() = t;
+}
+
+fn caption_tap(name: &str, rate: u32, planes: &[&[f32]]) {
+    let mut g = CAPTION_TAP.lock();
+    let Some((n, sink)) = g.as_mut() else { return };
+    if n != name || planes.is_empty() {
+        return;
+    }
+    let k = 1.0 / planes.len() as f32;
+    let mono: Vec<f32> = (0..planes[0].len())
+        .map(|i| planes.iter().map(|p| p[i]).sum::<f32>() * k)
+        .collect();
+    sink(rate, &mono);
+}
+
 /// Audio state of one source. Samples are planar f32 at the mixer's sample rate.
 pub struct SourceAudio {
     pub name: String,
@@ -526,6 +550,7 @@ impl AudioMixer {
             {
                 let planes: Vec<&[f32]> = src.output.chunks(AUDIO_OUTPUT_FRAMES).collect();
                 crate::audio_filters::store_sidechain(&src.name, &planes);
+                caption_tap(&src.name, self.sample_rate, &planes);
             }
             if src.monitoring != 0 {
                 for ch in 0..self.channels {

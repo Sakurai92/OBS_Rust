@@ -15,6 +15,8 @@ pub struct TrayHandle {
 pub struct CaptionsState {
     pub open: bool,
     pub enabled: bool,
+    /// [Captions] Source (empty = default recording device)
+    pub source: String,
     run: Option<obsr_win::captions::Captioner>,
     last: Arc<parking_lot::Mutex<String>>,
 }
@@ -108,7 +110,26 @@ impl App {
                     }
                     ui.end_row();
                     ui.label("音声ソース");
-                    ui.label("既定の録音デバイス");
+                    let names: Vec<String> = {
+                        let c = self.engine.shared.collection.lock();
+                        c.global_audio
+                            .iter()
+                            .map(|(_, s)| s.name.clone())
+                            .chain(c.sources.iter().filter(|s| s.has_audio()).map(|s| s.name.clone()))
+                            .collect()
+                    };
+                    let before = self.captions.source.clone();
+                    egui::ComboBox::from_id_salt("capsrc")
+                        .selected_text(if before.is_empty() { "既定の録音デバイス" } else { before.as_str() })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.captions.source, String::new(), "既定の録音デバイス");
+                            for n in names {
+                                ui.selectable_value(&mut self.captions.source, n.clone(), n);
+                            }
+                        });
+                    if before != self.captions.source && self.captions.enabled {
+                        toggle = Some(true);
+                    }
                     ui.end_row();
                     ui.label("字幕プロバイダー");
                     ui.label("Microsoft Speech API");
@@ -125,10 +146,12 @@ impl App {
             });
         if let Some(e) = toggle {
             self.captions.enabled = e;
+            self.captions.run = None;
+            let src = Some(self.captions.source.clone()).filter(|s| !s.is_empty());
             self.captions.run = e.then(|| {
                 let l = self.captions.last.clone();
                 let c = ctx.clone();
-                obsr_win::captions::Captioner::start(move |t| {
+                obsr_win::captions::Captioner::start(src, move |t| {
                     *l.lock() = t;
                     c.request_repaint();
                 })
