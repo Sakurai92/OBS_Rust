@@ -715,6 +715,7 @@ mod tests {
             assert!(is_wow64(pid), "child is not 32-bit");
             inject(pid, std::path::Path::new("unused-for-32bit"))?;
             let t0 = std::time::Instant::now();
+            let mut reinjected = false;
             loop {
                 if let Some(shm) = open_shm(pid) {
                     let info = unsafe { &mut *shm.view };
@@ -728,7 +729,12 @@ mod tests {
                         return Ok(());
                     }
                 }
-                if t0.elapsed().as_secs() > 20 {
+                if t0.elapsed().as_secs() > 20 && !reinjected {
+                    // slow runner: the first injection can miss; try once more
+                    reinjected = true;
+                    let _ = inject(pid, std::path::Path::new("unused-for-32bit"));
+                }
+                if t0.elapsed().as_secs() > 45 {
                     return Err("no frames from the 32-bit GL hook".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));

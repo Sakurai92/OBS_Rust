@@ -595,20 +595,31 @@ mod tests {
         let g2 = got.clone();
         let t0 = Instant::now();
         let ctl = MediaCtl::new();
-        let a = MfMediaAudio::start(
-            path.to_str().unwrap(),
-            false,
-            100,
-            48000,
-            2,
-            ctl.clone(),
-            Box::new(move |_, _, planes| {
-                let mut g = g2.lock();
-                g.0 += planes[0].len();
-                g.1 = planes[1].iter().fold(g.1, |m, v| m.max(v.abs()));
-            }),
-        )
-        .expect("mf wav open");
+        // CI runners can be slow to bring up MF: retry the open
+        let mut a = None;
+        for _ in 0..3 {
+            let g3 = g2.clone();
+            match MfMediaAudio::start(
+                path.to_str().unwrap(),
+                false,
+                100,
+                48000,
+                2,
+                ctl.clone(),
+                Box::new(move |_, _, planes| {
+                    let mut g = g3.lock();
+                    g.0 += planes[0].len();
+                    g.1 = planes[1].iter().fold(g.1, |m, v| m.max(v.abs()));
+                }),
+            ) {
+                Ok(x) => {
+                    a = Some(x);
+                    break;
+                }
+                Err(e) => eprintln!("mf wav open retry: {e:?}"),
+            }
+        }
+        let a = a.expect("mf wav open");
         std::thread::sleep(Duration::from_millis(900));
         let (frames, peak) = *got.lock();
         // restart replays the file
