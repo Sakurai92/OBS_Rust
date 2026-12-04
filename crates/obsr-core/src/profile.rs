@@ -106,6 +106,9 @@ pub struct Profile {
     pub color_format: String,
     pub color_space: String,
     pub color_range: String,
+    /// [Video] SdrWhiteLevel / HdrNominalPeakLevel (nits)
+    pub sdr_white_level: u32,
+    pub hdr_nominal_peak: u32,
     /// [Video] ScaleType (bicubic, bilinear, lanczos, area)
     pub scale_type: String,
 }
@@ -142,6 +145,8 @@ impl Default for Profile {
             color_format: "NV12".into(),
             color_space: "709".into(),
             color_range: "Partial".into(),
+            sdr_white_level: 300,
+            hdr_nominal_peak: 1000,
             scale_type: "bicubic".into(),
             stream_service_type: "rtmp_custom".into(),
             stream_service_name: String::new(),
@@ -293,6 +298,14 @@ impl Profile {
             .get("Video", "ColorRange")
             .unwrap_or("Partial")
             .to_string();
+        p.sdr_white_level = ini
+            .get_u32("Video", "SdrWhiteLevel")
+            .unwrap_or(300)
+            .clamp(80, 480);
+        p.hdr_nominal_peak = ini
+            .get_u32("Video", "HdrNominalPeakLevel")
+            .unwrap_or(1000)
+            .clamp(400, 10000);
         p.scale_type = ini
             .get("Video", "ScaleType")
             .unwrap_or("bicubic")
@@ -446,6 +459,12 @@ impl Profile {
         ini.set("Video", "ColorFormat", &self.color_format);
         ini.set("Video", "ColorSpace", &self.color_space);
         ini.set("Video", "ColorRange", &self.color_range);
+        ini.set("Video", "SdrWhiteLevel", &self.sdr_white_level.to_string());
+        ini.set(
+            "Video",
+            "HdrNominalPeakLevel",
+            &self.hdr_nominal_peak.to_string(),
+        );
         ini.set("Video", "ScaleType", &self.scale_type);
         ini.set(
             "Audio",

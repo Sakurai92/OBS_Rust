@@ -8,6 +8,7 @@
 //! when it stops. The preview is downscaled on the GPU before readback.
 
 use crate::d3d::{compile, Device};
+use obsr_core::color::{ColorSpace, Plane, PlaneKind, VideoColor};
 use obsr_core::math::Affine2;
 use obsr_core::scene::{BlendType, Crop, ScaleFilter};
 use std::collections::HashMap;
@@ -33,8 +34,53 @@ cbuffer Item : register(b0) {
     float4 lumap;    // luma wipe: enabled, time, softness, invert
     float4 maskp;    // mask: enabled, kind (0 alpha / 1 color), clut enabled, clut amount
     float4 maskc;    // mask color (color mask) rgba
-    float4 misc;     // x: force opaque, y: deinterlace mode, z: field (0 top / 1 bottom)
+    float4 misc;     // x: force opaque, y: deinterlace mode, z: field (0 top / 1 bottom), w: HDR canvas multiplier
 };
+// output conversion (libobs format_conversion.effect)
+cbuffer Conv : register(b1) {
+    float4 row_y; float4 row_u; float4 row_v;
+    float4 convp;    // x: 0 SDR canvas / 1 PQ / 2 HLG, y: SDR white / 80, z: HDR nominal peak
+};
+
+float3 srgb_to_linear(float3 c) {
+    c = max(c, 0.0);
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+float3 rec709_to_rec2020(float3 c) {
+    return float3(dot(c, float3(0.6274, 0.3293, 0.0433)),
+                  dot(c, float3(0.0691, 0.9195, 0.0114)),
+                  dot(c, float3(0.0164, 0.0880, 0.8956)));
+}
+float3 pq_oetf(float3 nits) {
+    float3 y = pow(saturate(nits / 10000.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+float3 hlg_oetf(float3 e) {
+    e = max(e, 0.0);
+    return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : 0.17883277 * log(12.0 * e - 0.28466892) + 0.55991073;
+}
+// canvas value -> non-linear R'G'B' of the output color space
+float3 encode_out(float3 c) {
+    if (convp.x < 0.5)
+        return c;
+    float3 nits = rec709_to_rec2020(max(c, 0.0) * 80.0);
+    if (convp.x < 1.5)
+        return pq_oetf(nits);
+    // Rec. 2100 HLG: inverse OOTF for a display of the nominal peak
+    float lw = convp.z;
+    float gamma = 1.2 + 0.42 * log10(lw / 1000.0);
+    float yd = max(dot(nits, float3(0.2627, 0.6780, 0.0593)), 1e-6);
+    float3 e = (nits / lw) * pow(yd / lw, (1.0 - gamma) / gamma);
+    return hlg_oetf(e);
+}
+// canvas value -> SDR sRGB for the preview / RGB output
+float3 to_sdr(float3 c) {
+    return convp.x < 0.5 ? c : linear_to_srgb(c / convp.y);
+}
 Texture2D tex : register(t0);
 Texture2D lumatex : register(t1);
 SamplerState samp : register(s0);
@@ -154,6 +200,8 @@ float4 ps_item(VOut i) : SV_Target {
         c.a *= l <= t - soft ? 1.0 : (l >= t ? 0.0 : (t - l) / soft);
     }
     c.a *= canvas.w;
+    if (misc.w > 0.0)
+        c.rgb = srgb_to_linear(c.rgb) * misc.w;
     return c;
 }
 
@@ -165,18 +213,23 @@ VOut vs_full(uint id : SV_VertexID) {
     return o;
 }
 
-float4 ps_copy(VOut i) : SV_Target { return float4(tex.Sample(samp, i.uv).rgb, 1.0); }
+float4 ps_copy(VOut i) : SV_Target { return float4(to_sdr(tex.Sample(samp, i.uv).rgb), 1.0); }
 
-// BT.709 limited range (OBS default "Rec. 709" / "Partial")
 float ps_y(VOut i) : SV_Target {
-    float3 rgb = tex.Sample(samp, i.uv).rgb;
-    return dot(rgb, float3(0.2126, 0.7152, 0.0722)) * (219.0 / 255.0) + (16.0 / 255.0);
+    float3 rgb = encode_out(tex.Sample(samp, i.uv).rgb);
+    return dot(rgb, row_y.xyz) + row_y.w;
+}
+float ps_u(VOut i) : SV_Target {
+    float3 rgb = encode_out(tex.Sample(samp, i.uv).rgb);
+    return dot(rgb, row_u.xyz) + row_u.w;
+}
+float ps_v(VOut i) : SV_Target {
+    float3 rgb = encode_out(tex.Sample(samp, i.uv).rgb);
+    return dot(rgb, row_v.xyz) + row_v.w;
 }
 float2 ps_uv(VOut i) : SV_Target {
-    float3 rgb = tex.Sample(samp, i.uv).rgb;
-    float u = dot(rgb, float3(-0.1146, -0.3854, 0.5));
-    float v = dot(rgb, float3(0.5, -0.4542, -0.0458));
-    return float2(u, v) * (224.0 / 255.0) + (128.0 / 255.0);
+    float3 rgb = encode_out(tex.Sample(samp, i.uv).rgb);
+    return float2(dot(rgb, row_u.xyz) + row_u.w, dot(rgb, row_v.xyz) + row_v.w);
 }
 "#;
 
@@ -275,10 +328,41 @@ impl Target {
 }
 
 struct Readback {
-    y: [ID3D11Texture2D; 2],
-    uv: [ID3D11Texture2D; 2],
+    planes: Vec<[ID3D11Texture2D; 2]>,
     cur: usize,
     primed: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ConvCb {
+    rows: [[f32; 4]; 3],
+    p: [f32; 4],
+}
+
+fn plane_format(p: &Plane) -> DXGI_FORMAT {
+    match (p.kind, p.wide) {
+        (PlaneKind::Rgb, _) => DXGI_FORMAT_B8G8R8A8_UNORM,
+        (PlaneKind::Uv, false) => DXGI_FORMAT_R8G8_UNORM,
+        (PlaneKind::Uv, true) => DXGI_FORMAT_R16G16_UNORM,
+        (_, false) => DXGI_FORMAT_R8_UNORM,
+        (_, true) => DXGI_FORMAT_R16_UNORM,
+    }
+}
+
+fn plane_row_bytes(p: &Plane) -> usize {
+    let comps = match p.kind {
+        PlaneKind::Rgb => 4,
+        PlaneKind::Uv => 2,
+        _ => 1,
+    };
+    p.width as usize
+        * comps
+        * if p.wide && p.kind != PlaneKind::Rgb {
+            2
+        } else {
+            1
+        }
 }
 
 pub struct Compositor {
@@ -288,7 +372,11 @@ pub struct Compositor {
     vs_full: ID3D11VertexShader,
     ps_copy: ID3D11PixelShader,
     ps_y: ID3D11PixelShader,
+    ps_u: ID3D11PixelShader,
+    ps_v: ID3D11PixelShader,
     ps_uv: ID3D11PixelShader,
+    conv_cb: ID3D11Buffer,
+    pub color: VideoColor,
     cb: ID3D11Buffer,
     linear: ID3D11SamplerState,
     point: ID3D11SamplerState,
@@ -299,8 +387,7 @@ pub struct Compositor {
     pub canvas: (u32, u32),
     pub output: (u32, u32),
     canvas_rt: Target,
-    out_y: Target,
-    out_uv: Target,
+    out_planes: Vec<(Plane, Target)>,
     readback: Option<Readback>,
     preview_rt: Option<Target>,
     preview_stage: Option<ID3D11Texture2D>,
@@ -314,6 +401,17 @@ pub struct Compositor {
 
 impl Compositor {
     pub fn new(dev: &Device, canvas: (u32, u32), output: (u32, u32)) -> Result<Self> {
+        Self::with_color(dev, canvas, output, VideoColor::default())
+    }
+
+    /// `color`: output format / color space / range (obs_video_info
+    /// output_format, colorspace, range) and the HDR levels.
+    pub fn with_color(
+        dev: &Device,
+        canvas: (u32, u32),
+        output: (u32, u32),
+        color: VideoColor,
+    ) -> Result<Self> {
         let d = &dev.device;
         let mk_vs = |e: &str| -> Result<ID3D11VertexShader> {
             let code = compile(SHADERS, e, "vs_5_0")?;
@@ -370,13 +468,56 @@ impl Compositor {
             )?
         };
         let no_blend = make_blend(d, None)?;
+        let mut conv_cb = None;
+        let conv = ConvCb {
+            rows: color.yuv_rows(),
+            p: [
+                match color.space {
+                    ColorSpace::Pq => 1.0,
+                    ColorSpace::Hlg => 2.0,
+                    _ => 0.0,
+                },
+                color.sdr_white / 80.0,
+                color.hdr_peak,
+                0.0,
+            ],
+        };
+        unsafe {
+            d.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: std::mem::size_of::<ConvCb>() as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: &conv as *const _ as _,
+                    ..Default::default()
+                }),
+                Some(&mut conv_cb),
+            )?
+        };
+        let mut out_planes = Vec::new();
+        for p in color.format.gpu_planes(output.0, output.1) {
+            out_planes.push((p, Target::new(dev, p.width, p.height, plane_format(&p))?));
+        }
+        // HDR: linear scRGB canvas in half floats (libobs GS_RGBA16F)
+        let canvas_fmt = if color.hdr() {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
         Ok(Self {
             vs_item: mk_vs("vs_item")?,
             ps_item: mk_ps("ps_item")?,
             vs_full: mk_vs("vs_full")?,
             ps_copy: mk_ps("ps_copy")?,
             ps_y: mk_ps("ps_y")?,
+            ps_u: mk_ps("ps_u")?,
+            ps_v: mk_ps("ps_v")?,
             ps_uv: mk_ps("ps_uv")?,
+            conv_cb: conv_cb.unwrap(),
+            color,
             cb: cb.unwrap(),
             linear: sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?,
             point: sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?,
@@ -386,14 +527,8 @@ impl Compositor {
             srv_cache: HashMap::new(),
             canvas,
             output,
-            canvas_rt: Target::new(dev, canvas.0, canvas.1, DXGI_FORMAT_B8G8R8A8_UNORM)?,
-            out_y: Target::new(dev, output.0, output.1, DXGI_FORMAT_R8_UNORM)?,
-            out_uv: Target::new(
-                dev,
-                output.0.div_ceil(2),
-                output.1.div_ceil(2),
-                DXGI_FORMAT_R8G8_UNORM,
-            )?,
+            canvas_rt: Target::new(dev, canvas.0, canvas.1, canvas_fmt)?,
+            out_planes,
             readback: None,
             preview_rt: None,
             preview_stage: None,
@@ -625,6 +760,10 @@ impl Compositor {
             ..Default::default()
         };
         let mut cbd = cbd;
+        if blend_override.is_none() && self.color.hdr() {
+            // SDR sources on the HDR canvas: sRGB -> linear, SDR white level
+            cbd.misc[3] = self.color.sdr_white / 80.0;
+        }
         if let Some((m, bottom)) = it.deinterlace {
             // 2x modes alternate the field every frame
             let second = m % 2 == 0 && m > 2 && (it.time * 60.0) as i64 % 2 == 1;
@@ -705,6 +844,7 @@ impl Compositor {
             ctx.VSSetShader(&self.vs_full, None);
             ctx.PSSetShader(ps, None);
             ctx.PSSetShaderResources(0, Some(&[Some(src.clone())]));
+            ctx.PSSetConstantBuffers(1, Some(&[Some(self.conv_cb.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.linear.clone())]));
             ctx.OMSetBlendState(&self.no_blend, None, 0xffff_ffff);
             ctx.Draw(4, 0);
@@ -712,50 +852,60 @@ impl Compositor {
         }
     }
 
-    /// render_convert_texture: scale canvas to output size and convert to NV12 planes.
+    /// render_convert_texture: scale canvas to output size and convert to
+    /// the output format's planes.
     pub fn convert_output(&mut self) {
         let src = self.canvas_rt.srv.clone();
-        let (y, uv) = (self.out_y.rtv.clone(), self.out_uv.rtv.clone());
-        self.full_pass(&self.ps_y.clone(), &src, &y, self.out_y.w, self.out_y.h);
-        self.full_pass(&self.ps_uv.clone(), &src, &uv, self.out_uv.w, self.out_uv.h);
+        let planes: Vec<(Plane, ID3D11RenderTargetView, u32, u32)> = self
+            .out_planes
+            .iter()
+            .map(|(p, t)| (*p, t.rtv.clone(), t.w, t.h))
+            .collect();
+        for (p, rtv, w, h) in planes {
+            let ps = match p.kind {
+                PlaneKind::Y => self.ps_y.clone(),
+                PlaneKind::U => self.ps_u.clone(),
+                PlaneKind::V => self.ps_v.clone(),
+                PlaneKind::Uv => self.ps_uv.clone(),
+                PlaneKind::Rgb => self.ps_copy.clone(),
+            };
+            self.full_pass(&ps, &src, &rtv, w, h);
+        }
     }
 
-    /// NV12 planes as GPU textures (for future texture-based encoders).
-    pub fn output_textures(&self) -> (&ID3D11Texture2D, &ID3D11Texture2D) {
-        (&self.out_y.tex, &self.out_uv.tex)
+    /// Output planes as GPU textures (for texture-based encoders).
+    pub fn output_textures(&self) -> Vec<&ID3D11Texture2D> {
+        self.out_planes.iter().map(|(_, t)| &t.tex).collect()
     }
 
     /// stage_output_texture + download_frame: copy this frame to a staging
     /// surface and read back the *previous* one (avoids a GPU stall).
-    /// `write` receives (Y plane, UV plane) tightly packed.
-    pub fn download(&mut self, active: bool, write: impl FnOnce(&[u8], &[u8])) -> Result<()> {
+    /// `write` receives the planes tightly packed.
+    pub fn download(&mut self, active: bool, write: impl FnOnce(&[Vec<u8>])) -> Result<()> {
         if !active {
             self.readback = None; // MEMORY: free staging surfaces when unused
             return Ok(());
         }
         if self.readback.is_none() {
-            let (w, h) = self.output;
-            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let mut planes = Vec::new();
+            for (p, _) in &self.out_planes {
+                let f = plane_format(p);
+                planes.push([
+                    self.dev.staging(p.width, p.height, f)?,
+                    self.dev.staging(p.width, p.height, f)?,
+                ]);
+            }
             self.readback = Some(Readback {
-                y: [
-                    self.dev.staging(w, h, DXGI_FORMAT_R8_UNORM)?,
-                    self.dev.staging(w, h, DXGI_FORMAT_R8_UNORM)?,
-                ],
-                uv: [
-                    self.dev.staging(cw, ch, DXGI_FORMAT_R8G8_UNORM)?,
-                    self.dev.staging(cw, ch, DXGI_FORMAT_R8G8_UNORM)?,
-                ],
+                planes,
                 cur: 0,
                 primed: false,
             });
         }
         let ctx = self.dev.context.clone();
-        let (w, h) = self.output;
         let rb = self.readback.as_mut().unwrap();
         let cur = rb.cur;
-        unsafe {
-            ctx.CopyResource(&rb.y[cur], &self.out_y.tex);
-            ctx.CopyResource(&rb.uv[cur], &self.out_uv.tex);
+        for (st, (_, t)) in rb.planes.iter().zip(&self.out_planes) {
+            unsafe { ctx.CopyResource(&st[cur], &t.tex) };
         }
         let prev = 1 - cur;
         rb.cur = prev;
@@ -763,14 +913,16 @@ impl Compositor {
             rb.primed = true;
             return Ok(());
         }
-        let y = map_plane(&ctx, &rb.y[prev], w as usize, h as usize)?;
-        let uv = map_plane(
-            &ctx,
-            &rb.uv[prev],
-            (w.div_ceil(2) * 2) as usize,
-            h.div_ceil(2) as usize,
-        )?;
-        write(&y, &uv);
+        let mut data = Vec::with_capacity(rb.planes.len());
+        for (st, (p, _)) in rb.planes.iter().zip(&self.out_planes) {
+            data.push(map_plane(
+                &ctx,
+                &st[prev],
+                plane_row_bytes(p),
+                p.height as usize,
+            )?);
+        }
+        write(&data);
         Ok(())
     }
 
@@ -913,7 +1065,7 @@ mod tests {
         for _ in 0..2 {
             comp.render_scene(std::slice::from_ref(&item)).unwrap();
             comp.convert_output();
-            comp.download(true, |y, uv| got = Some((y.to_vec(), uv.to_vec())))
+            comp.download(true, |p| got = Some((p[0].clone(), p[1].clone())))
                 .unwrap();
         }
         let (y, uv) = got.expect("frame downloaded");
@@ -940,6 +1092,63 @@ mod tests {
             "preview {:?}",
             &rgba[..4]
         );
+    }
+
+    /// HDR: SDR white on a Rec. 2100 PQ canvas, P010 output. 300 nit SDR
+    /// white -> PQ 0.6214 -> 10-bit Y 608 (MSB aligned), neutral chroma.
+    #[test]
+    fn hdr_pq_p010_output() {
+        let Ok(dev) = Device::new() else {
+            assert!(std::env::var_os("OBSR_REQUIRE_D3D").is_none());
+            return;
+        };
+        let color = VideoColor {
+            format: obsr_core::VideoFormat::P010,
+            space: ColorSpace::Pq,
+            ..Default::default()
+        };
+        let mut comp = Compositor::with_color(&dev, (16, 16), (16, 16), color).unwrap();
+        let item = DrawItem {
+            source: DrawSource::Color {
+                rgba: [1.0, 1.0, 1.0, 1.0],
+                width: 16,
+                height: 16,
+            },
+            deinterlace: None,
+            passes: Vec::new(),
+            key: "w",
+            transform: Affine2::IDENTITY,
+            crop: Crop::default(),
+            filter: ScaleFilter::Disable,
+            blend: BlendType::Normal,
+            opacity: 1.0,
+            effect: None,
+            time: 0.0,
+            luma: None,
+            mask: None,
+            clut: None,
+        };
+        let mut got = None;
+        for _ in 0..2 {
+            comp.render_scene(std::slice::from_ref(&item)).unwrap();
+            comp.convert_output();
+            comp.download(true, |p| got = Some(p.to_vec())).unwrap();
+        }
+        let p = got.expect("frame");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].len(), 16 * 16 * 2);
+        assert_eq!(p[1].len(), 8 * 8 * 4);
+        let y = u16::from_le_bytes([p[0][0], p[0][1]]) >> 6;
+        let u = u16::from_le_bytes([p[1][0], p[1][1]]) >> 6;
+        let v = u16::from_le_bytes([p[1][2], p[1][3]]) >> 6;
+        assert!((y as i32 - 608).abs() <= 3, "Y {y}");
+        assert!(
+            (u as i32 - 512).abs() <= 2 && (v as i32 - 512).abs() <= 2,
+            "uv {u} {v}"
+        );
+        // the SDR preview of the HDR canvas is white again
+        let (_, _, rgba) = comp.preview(16).unwrap();
+        assert!(rgba[0] > 250, "preview {:?}", &rgba[..4]);
     }
 
     /// Two key-opacity passes chain (0.5 * 0.5) like separate OBS filters.

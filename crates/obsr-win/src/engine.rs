@@ -16,7 +16,7 @@ use obsr_core::math::Affine2;
 use obsr_core::profile::Profile;
 use obsr_core::scene::{BlendType, Crop, ScaleFilter};
 use obsr_core::source::SourceKind;
-use obsr_core::video_io::{VideoFormat, VideoOutput, VideoOutputInfo};
+use obsr_core::video_io::{VideoOutput, VideoOutputInfo};
 use obsr_core::SceneCollection;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -285,7 +285,9 @@ impl EngineHandle {
             encoder: *self.shared.encoder.lock(),
             video_bitrate_kbps: p.video_bitrate_kbps,
             audio_bitrate_kbps: p.audio_bitrate_kbps,
+            color: obsr_core::color::VideoColor::from_profile(&p),
         };
+        cfg.validate()?;
         let out = FfmpegOutput::start(&cfg).map_err(|e| e.to_string())?;
         if let Some(m) = self.shared.mixer.lock().as_mut() {
             m.set_track_active(0, true);
@@ -342,7 +344,17 @@ impl EngineHandle {
         let v2 = vc.clone();
         let id = video.connect(
             1,
-            Box::new(move |f| v2.write(&f.data, &f.linesize, f.timestamp)),
+            Box::new(move |f| {
+                if info.format == obsr_core::VideoFormat::Nv12 {
+                    v2.write(&f.data, &f.linesize, f.timestamp)
+                } else {
+                    // virtual camera takes NV12 (libobs converts with video_scaler)
+                    let p =
+                        obsr_core::color::to_nv12(info.format, info.width, info.height, &f.data);
+                    let ls = [info.width, info.width.div_ceil(2) * 2];
+                    v2.write(&p, &ls, f.timestamp)
+                }
+            }),
         );
         *self.shared.virtualcam.lock() = Some((id, vc));
         Ok(())
@@ -876,9 +888,11 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
     crate::wasapi::com_init();
     let dev = Device::new()?;
     let p = shared.profile.lock().clone();
-    let canvas = (p.base_width, p.base_height);
-    let output = (p.output_width, p.output_height);
-    let mut comp = Compositor::new(&dev, canvas, output)?;
+    let mut canvas = (p.base_width, p.base_height);
+    let mut output = (p.output_width, p.output_height);
+    let mut color = obsr_core::color::VideoColor::from_profile(&p);
+    let mut fps = (p.fps_num, p.fps_den);
+    let mut comp = Compositor::with_color(&dev, canvas, output, color)?;
     let mut aux_tex: HashMap<String, Option<TexT>> = HashMap::new();
     let mut mv_index = 0usize;
     let mut slide_fx: HashMap<String, (TexT, u32, u32, f32, u8)> = HashMap::new();
@@ -891,9 +905,9 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             (TexT, u32, u32),
         ),
     > = HashMap::new();
-    let video = Arc::new(VideoOutput::open(VideoOutputInfo {
+    let mut video = Arc::new(VideoOutput::open(VideoOutputInfo {
         name: "main".into(),
-        format: VideoFormat::Nv12,
+        format: color.format,
         width: output.0,
         height: output.1,
         fps_num: p.fps_num,
@@ -901,7 +915,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         cache_size: 6,
     }));
     *shared.video.lock() = Some(video.clone());
-    let interval = video.info().frame_time_ns();
+    let mut interval = video.info().frame_time_ns();
     let mut captures: HashMap<String, (String, Option<AnyCapture>)> = HashMap::new();
     // decoded images by path (image_source / slideshow)
     type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -951,6 +965,48 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
     let mut preview_serial = 0u64;
 
     while !shared.stop.load(Ordering::Relaxed) {
+        // obs_reset_video: video settings changed while nothing is using
+        // the video output -> rebuild the canvas, conversion and video-io
+        if frame_count % 30 == 0 {
+            let p = shared.profile.lock().clone();
+            let want = (
+                (p.base_width, p.base_height),
+                (p.output_width, p.output_height),
+                obsr_core::color::VideoColor::from_profile(&p),
+                (p.fps_num, p.fps_den),
+            );
+            let idle = shared.outputs.lock().is_empty() && shared.virtualcam.lock().is_none();
+            if want != (canvas, output, color, fps) && idle && p.fps_num > 0 {
+                match Compositor::with_color(&dev, want.0, want.1, want.2) {
+                    Ok(c) => {
+                        (canvas, output, color, fps) = want;
+                        comp = c;
+                        video = Arc::new(VideoOutput::open(VideoOutputInfo {
+                            name: "main".into(),
+                            format: color.format,
+                            width: output.0,
+                            height: output.1,
+                            fps_num: fps.0,
+                            fps_den: fps.1,
+                            cache_size: 6,
+                        }));
+                        *shared.video.lock() = Some(video.clone());
+                        interval = video.info().frame_time_ns();
+                        next = now_ns();
+                        log::info!(
+                            "video reset: {}x{} -> {}x{} {:?} {:?}",
+                            canvas.0,
+                            canvas.1,
+                            output.0,
+                            output.1,
+                            color.format,
+                            color.space
+                        );
+                    }
+                    Err(e) => log::warn!("video reset failed: {e}"),
+                }
+            }
+        }
         sleep_until_ns(next);
         let frame_ts = next;
         // video_sleep: count frames we fell behind as duplicates
@@ -1611,12 +1667,15 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         comp.trim_cache(&live);
         comp.convert_output();
         let raw = video.raw_active();
-        comp.download(raw, |y, uv| {
+        comp.download(raw, |planes| {
             if let Some(l) = video.lock_frame(count, frame_ts) {
                 {
                     let mut f = l.frame();
-                    f.data[0].copy_from_slice(y);
-                    f.data[1].copy_from_slice(uv);
+                    for (d, s) in f.data.iter_mut().zip(planes) {
+                        if d.len() == s.len() {
+                            d.copy_from_slice(s);
+                        }
+                    }
                 }
                 l.unlock();
             }

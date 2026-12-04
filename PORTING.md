@@ -18,7 +18,7 @@
 | obs-source.c（プッシュ・トゥ・トーク/ミュート） | `obsr-core/hotkey.rs` | ✅ | 遅延（ms）も移植 |
 | obs-source-deinterlace.c | `compositor.rs` | 🟡 | 破棄/レトロ/ブレンド/線形（Yadif は線形補間で近似）、フィールド順 |
 | obs-source-transition.c | `obsr-core/transition.rs`, `engine.rs` | 🟡 | **省メモリ**: 両シーンを中間テクスチャなしで直接描画 |
-| obs-video.c（描画ループ・NV12変換・ダウンロード） | `obsr-win/compositor.rs`, `engine.rs` | ✅ | **省メモリ**: ステージング面は録画/配信中のみ |
+| obs-video.c（描画ループ・色変換・ダウンロード・obs_reset_video） | `obsr-win/compositor.rs`, `engine.rs`, `obsr-core/color.rs` | ✅ | NV12/I420/I444/P010/I010/P216/P416/BGRA、sRGB/601/709/Rec.2100 PQ・HLG、リミテッド/フル、SDRホワイト・HDRピーク。HDR時はキャンバスを RGBA16F（線形 scRGB）。出力停止中は設定を即時反映。**省メモリ**: ステージング面は録画/配信中のみ |
 | obs-video-gpu-encode.c（テクスチャエンコード） | — | ⬜ | フェーズ2でNVENC直結にする |
 | obs-data.c / シーンコレクションJSON | `obsr-core/collection.rs` | ✅ | OBSのJSONをそのまま読み書き。未知のキーも保持 |
 | util/config-file.c（basic.ini） | `obsr-core/profile.rs` | 🟡 | 出力/映像/音声の主要キー |

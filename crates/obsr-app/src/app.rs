@@ -3179,20 +3179,39 @@ impl App {
                         }
                         6 => {
                             ui.label("色フォーマット");
+                            const FORMATS: [(&str, &str); 8] = [
+                                ("NV12", "NV12 (8-bit, 4:2:0, 2 プレーン)"),
+                                ("I420", "I420 (8-bit, 4:2:0, 3 プレーン)"),
+                                ("I444", "I444 (8-bit, 4:4:4, 3 プレーン)"),
+                                ("P010", "P010 (10-bit, 4:2:0, 2 プレーン)"),
+                                ("I010", "I010 (10-bit, 4:2:0, 3 プレーン)"),
+                                ("P216", "P216 (16-bit, 4:2:2, 2 プレーン)"),
+                                ("P416", "P416 (16-bit, 4:4:4, 2 プレーン)"),
+                                ("BGRA", "BGRA (8-bit)"),
+                            ];
+                            let cur = FORMATS.iter().find(|(k, _)| *k == p.color_format).map(|(_, l)| *l).unwrap_or("NV12");
                             egui::ComboBox::from_id_salt("cf")
-                                .selected_text(p.color_format.clone())
+                                .selected_text(cur)
                                 .show_ui(ui, |ui| {
-                                    for f in ["NV12", "I420", "I444", "P010", "BGRA"] {
-                                        ui.selectable_value(&mut p.color_format, f.to_string(), f);
+                                    for (k, l) in FORMATS {
+                                        ui.selectable_value(&mut p.color_format, k.to_string(), l);
                                     }
                                 });
                             ui.end_row();
                             ui.label("色空間");
+                            const SPACES: [(&str, &str); 5] = [
+                                ("sRGB", "sRGB"),
+                                ("601", "Rec. 601"),
+                                ("709", "Rec. 709"),
+                                ("2100PQ", "Rec. 2100 (PQ)"),
+                                ("2100HLG", "Rec. 2100 (HLG)"),
+                            ];
+                            let cur = SPACES.iter().find(|(k, _)| *k == p.color_space).map(|(_, l)| *l).unwrap_or("Rec. 709");
                             egui::ComboBox::from_id_salt("cs")
-                                .selected_text(p.color_space.clone())
+                                .selected_text(cur)
                                 .show_ui(ui, |ui| {
-                                    for f in ["sRGB", "601", "709"] {
-                                        ui.selectable_value(&mut p.color_space, f.to_string(), f);
+                                    for (k, l) in SPACES {
+                                        ui.selectable_value(&mut p.color_space, k.to_string(), l);
                                     }
                                 });
                             ui.end_row();
@@ -3204,6 +3223,30 @@ impl App {
                                     ui.selectable_value(&mut p.color_range, "Full".to_string(), "フル");
                                 });
                             ui.end_row();
+                            ui.label("SDR ホワイトレベル");
+                            ui.add(egui::DragValue::new(&mut p.sdr_white_level).range(80..=480).suffix(" nits"));
+                            ui.end_row();
+                            ui.label("HDR 公称ピークレベル");
+                            ui.add(egui::DragValue::new(&mut p.hdr_nominal_peak).range(400..=10000).suffix(" nits"));
+                            ui.end_row();
+                            {
+                                let hdr = p.color_space.starts_with("2100");
+                                let wide = matches!(p.color_format.as_str(), "P010" | "I010" | "P216" | "P416");
+                                let warn = if hdr && !wide {
+                                    Some("Rec. 2100 には 10-bit 以上の色フォーマット（P010 など）が必要です。")
+                                } else if !hdr && wide {
+                                    Some("SDR で 10-bit を使う場合、HEVC / AV1 エンコーダーが必要です。")
+                                } else if hdr {
+                                    Some("HDR 出力は HEVC / AV1 エンコーダーでのみ録画・配信できます。")
+                                } else {
+                                    None
+                                };
+                                if let Some(w) = warn {
+                                    ui.label("");
+                                    ui.colored_label(Color32::YELLOW, w);
+                                    ui.end_row();
+                                }
+                            }
                             ui.label("縮小フィルタ");
                             egui::ComboBox::from_id_salt("st")
                                 .selected_text(p.scale_type.clone())
@@ -3446,7 +3489,7 @@ impl App {
                                 });
                             ui.end_row();
                             ui.label("");
-                            ui.label("※ 映像設定の変更は再起動後に反映されます");
+                            ui.label("※ 映像設定は出力中でなければすぐに反映されます（出力中は再起動後）");
                             ui.end_row();
                         }
                     });
@@ -3461,15 +3504,33 @@ impl App {
                 });
             });
         if apply {
-            // output settings apply now; video settings on restart
+            // OBS: video settings reset the video right away when no output
+            // is active (obs_reset_video); otherwise on restart
             let cur = self.engine.shared.profile.lock().clone();
             let mut live = d.profile.clone();
-            live.base_width = cur.base_width;
-            live.base_height = cur.base_height;
-            live.output_width = cur.output_width;
-            live.output_height = cur.output_height;
-            live.fps_num = cur.fps_num;
-            live.fps_den = cur.fps_den;
+            let idle = ![
+                OutputKind::Streaming,
+                OutputKind::Recording,
+                OutputKind::ReplayBuffer,
+            ]
+            .iter()
+            .any(|k| self.engine.is_active(*k))
+                && !self.engine.virtualcam_active();
+            if !idle {
+                live.color_format = cur.color_format.clone();
+                live.color_space = cur.color_space.clone();
+                live.color_range = cur.color_range.clone();
+                live.sdr_white_level = cur.sdr_white_level;
+                live.hdr_nominal_peak = cur.hdr_nominal_peak;
+            }
+            if !idle {
+                live.base_width = cur.base_width;
+                live.base_height = cur.base_height;
+                live.output_width = cur.output_width;
+                live.output_height = cur.output_height;
+                live.fps_num = cur.fps_num;
+                live.fps_den = cur.fps_den;
+            }
             *self.engine.shared.encoder.lock() = d.encoder;
             live.sample_rate = cur.sample_rate;
             live.channels = cur.channels;

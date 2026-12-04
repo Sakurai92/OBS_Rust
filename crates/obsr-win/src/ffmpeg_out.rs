@@ -150,9 +150,31 @@ pub struct OutputConfig {
     pub encoder: VideoEncoder,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
+    /// Raw frame format and color description (obs_video_info).
+    pub color: obsr_core::color::VideoColor,
 }
 
 impl OutputConfig {
+    /// Encoder / format checks done by OBS before starting an output
+    /// (obs-x264 and the H.264 NVENC/QSV/AMF encoders reject 10-bit and
+    /// Rec. 2100 video).
+    pub fn validate(&self) -> Result<(), String> {
+        let h264 = matches!(
+            self.encoder,
+            VideoEncoder::NvencH264
+                | VideoEncoder::QsvH264
+                | VideoEncoder::AmfH264
+                | VideoEncoder::X264
+        );
+        if h264 && (self.color.format.bits() > 8 || self.color.hdr()) {
+            return Err(
+                "選択されたエンコーダーは 10 bit / HDR に対応していません。HEVC か AV1 のエンコーダーを使用してください。"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn args(&self, audio_port: u16) -> Vec<String> {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
         let gop = (2 * self.fps_num / self.fps_den.max(1)).max(1).to_string();
@@ -193,7 +215,15 @@ impl OutputConfig {
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "nv12",
+                self.color.format.ffmpeg_pix_fmt(),
+                "-color_range",
+                if self.color.full_range { "pc" } else { "tv" },
+                "-color_primaries",
+                self.color.space.ffmpeg_tags().0,
+                "-color_trc",
+                self.color.space.ffmpeg_tags().1,
+                "-colorspace",
+                self.color.space.ffmpeg_tags().2,
                 "-video_size",
                 &format!("{}x{}", self.width, self.height),
                 "-framerate",
@@ -239,11 +269,42 @@ impl OutputConfig {
             ],
             VideoEncoder::QsvH264 => vec!["-c:v", "h264_qsv", "-preset", "medium"],
             VideoEncoder::AmfH264 => vec!["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cbr"],
-            VideoEncoder::X264 => vec![
-                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            ],
+            VideoEncoder::X264 => vec!["-c:v", "libx264", "-preset", "veryfast"],
         };
         a.extend(enc.iter().map(|s| s.to_string()));
+        {
+            use obsr_core::video_io::VideoFormat as F;
+            let f = self.color.format;
+            // encoder input format: 4:4:4 stays 4:4:4, RGB goes to 4:2:0
+            let pix = match (self.encoder, f) {
+                (_, F::Bgra) => Some("yuv420p"),
+                (VideoEncoder::X264, F::Nv12 | F::I420) => Some("yuv420p"),
+                (VideoEncoder::X264, F::I444) => Some("yuv444p"),
+                (VideoEncoder::NvencHevc | VideoEncoder::NvencAv1, F::I010) => Some("p010le"),
+                _ => None,
+            };
+            if let Some(px) = pix {
+                a.extend(["-pix_fmt".to_string(), px.to_string()]);
+            }
+            if f.bits() > 8 && self.encoder == VideoEncoder::NvencHevc {
+                a.extend(["-profile:v".to_string(), "main10".to_string()]);
+            }
+            let (pri, trc, spc) = self.color.space.ffmpeg_tags();
+            a.extend(
+                [
+                    "-color_range",
+                    if self.color.full_range { "pc" } else { "tv" },
+                    "-color_primaries",
+                    pri,
+                    "-color_trc",
+                    trc,
+                    "-colorspace",
+                    spc,
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        }
         a.extend(
             [
                 "-b:v",
@@ -786,6 +847,7 @@ mod tests {
             encoder: VideoEncoder::NvencH264,
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
+            color: Default::default(),
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -821,6 +883,7 @@ mod tests {
             encoder: VideoEncoder::X264,
             video_bitrate_kbps: 500,
             audio_bitrate_kbps: 128,
+            color: Default::default(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -884,6 +947,7 @@ mod delay_tests {
                 encoder: VideoEncoder::X264,
                 video_bitrate_kbps: 300,
                 audio_bitrate_kbps: 96,
+                color: Default::default(),
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];
