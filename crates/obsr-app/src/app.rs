@@ -183,6 +183,8 @@ struct App {
     /// Open projector windows (OBSProjector): true = program, false = preview.
     projectors: Vec<(u64, bool)>,
     src_proj: frontend::SourceProjectors,
+    /// properties dialog: source name and its settings when opened (キャンセル)
+    props_orig: Option<(String, serde_json::Map<String, serde_json::Value>)>,
     ws_cfg: obsr_win::websocket::Config,
     ws_server: Option<obsr_win::websocket::Server>,
     ws_dialog: bool,
@@ -271,6 +273,7 @@ impl App {
             transform_edit: None,
             projectors: Vec::new(),
             src_proj: Default::default(),
+            props_orig: None,
             ws_cfg: obsr_win::websocket::Config::default(),
             ws_server: None,
             ws_dialog: false,
@@ -3590,8 +3593,34 @@ impl App {
             return;
         };
         let mut s = src.settings.clone();
+        // OBS: the dialog edits live and "キャンセル" restores the settings
+        // the source had when the dialog opened
+        if self.props_orig.as_ref().map(|o| &o.0) != Some(&name) {
+            if let Some((old, _)) = self.props_orig.take() {
+                self.release_source_view(&old);
+            }
+            self.props_orig = Some((name.clone(), src.settings.clone()));
+        }
+        let preview = if src.has_video() {
+            self.source_view_tex(ctx, &name)
+        } else {
+            None
+        };
         let mut open = true;
+        let mut action = 0u8; // 1 ok, 2 cancel, 3 defaults
         egui::Window::new(format!("'{}' のプロパティ", name)).open(&mut open).default_width(420.0).show(ctx, |ui| {
+            if let Some((t, sz)) = preview {
+                let w = ui.available_width().min(560.0);
+                let h = (w * sz.y / sz.x.max(1.0)).min(260.0);
+                let w = h * sz.x / sz.y.max(1.0);
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new((t, egui::vec2(w, h))));
+                });
+                ui.separator();
+            }
+            {
+                {
+                    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
             match src.id.as_str() {
                 "monitor_capture" => {
                     let cur = s.get("monitor_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -4155,7 +4184,36 @@ impl App {
                     }
                 });
             }
+                    });
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("既定値").clicked() {
+                    action = 3;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("キャンセル").clicked() {
+                        action = 2;
+                    }
+                    if ui.button("OK").clicked() {
+                        action = 1;
+                    }
+                });
+            });
         });
+        match action {
+            2 => {
+                // キャンセル: back to the settings at open time
+                if let Some((_, orig)) = self.props_orig.take() {
+                    s = orig;
+                }
+                open = false;
+            }
+            3 => s = self.default_source_settings(&src.id),
+            1 => open = false,
+            _ => {}
+        }
         if s != src.settings {
             self.with_coll(|c| {
                 if let Some(x) = c.source_mut(&name) {
@@ -4165,7 +4223,39 @@ impl App {
         }
         if !open {
             self.props = None;
+            self.props_orig = None;
+            self.release_source_view(&name);
         }
+    }
+
+    /// Settings a new source of this type starts with ("既定値").
+    fn default_source_settings(&mut self, id: &str) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = self.script_source_defaults(id).unwrap_or_default();
+        let (cw, ch) = {
+            let p = self.engine.shared.profile.lock();
+            (p.base_width, p.base_height)
+        };
+        match id {
+            "wasapi_input_capture" | "wasapi_output_capture" => {
+                m.insert("device_id".into(), "default".into());
+            }
+            "color_source_v3" => {
+                m.insert("color".into(), (0xFFD1D1D1u32 as i64).into());
+                m.insert("width".into(), (cw as i64).into());
+                m.insert("height".into(), (ch as i64).into());
+            }
+            "monitor_capture" => {
+                m.insert("capture_cursor".into(), true.into());
+            }
+            "browser_source" => {
+                m.insert("url".into(), "https://obsproject.com/browser-source".into());
+                m.insert("width".into(), 800.into());
+                m.insert("height".into(), 600.into());
+                m.insert("css".into(), obsr_win::browser::DEFAULT_CSS.into());
+            }
+            _ => {}
+        }
+        m
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {

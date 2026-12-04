@@ -129,6 +129,45 @@ impl App {
         id
     }
 
+    /// Texture of a source view (rendered by the engine while requested).
+    pub(super) fn source_view_tex(&mut self, ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui::Vec2)> {
+        let f = {
+            let mut v = self.engine.shared.source_views.lock();
+            let f = v.entry(name.to_string()).or_default();
+            if f.width == 0 {
+                return None;
+            }
+            if self.src_proj.tex.get(name).map(|t| t.0) == Some(f.serial) {
+                None
+            } else {
+                Some(f.clone())
+            }
+        };
+        if let Some(f) = f {
+            let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+            match self.src_proj.tex.get_mut(name) {
+                Some((s, t)) => {
+                    t.set(img, egui::TextureOptions::LINEAR);
+                    *s = f.serial;
+                }
+                None => {
+                    let t = ctx.load_texture(format!("srcproj:{name}"), img, egui::TextureOptions::LINEAR);
+                    self.src_proj.tex.insert(name.to_string(), (f.serial, t));
+                }
+            }
+        }
+        self.src_proj.tex.get(name).map(|t| (t.1.id(), t.1.size_vec2()))
+    }
+
+    /// Drop a source view no projector / dialog uses any more.
+    pub(super) fn release_source_view(&mut self, name: &str) {
+        if self.src_proj.open.iter().any(|(_, n)| n == name) {
+            return;
+        }
+        self.engine.shared.source_views.lock().remove(name);
+        self.src_proj.tex.remove(name);
+    }
+
     /// Fullscreen source/scene projector on a monitor.
     pub(super) fn open_source_projector_fullscreen(&mut self, name: &str, m: super::view::MonRect) {
         let id = self.open_source_projector(name);
@@ -217,7 +256,8 @@ impl App {
         }
         if !closed.is_empty() {
             self.src_proj.open.retain(|(i, _)| !closed.contains(i));
-            let still: Vec<String> = self.src_proj.open.iter().map(|(_, n)| n.clone()).collect();
+            let mut still: Vec<String> = self.src_proj.open.iter().map(|(_, n)| n.clone()).collect();
+            still.extend(self.props.clone()); // properties preview
             self.engine
                 .shared
                 .source_views
