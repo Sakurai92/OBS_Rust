@@ -97,3 +97,14 @@
 3. Qt の代わりに egui（即時モードで部品オブジェクトを持たない）
 4. フェーズ2: NVENC にGPUテクスチャを直接渡し、CPUへの読み戻しをなくす
 | 統計ウィンドウ / ログファイル / クラッシュレポート / Tバー | ✅ |
+
+## In-process encode / decode (2026-12)
+- Encoders: NVENC/QSV/AMF H.264 (8-bit NV12) run as hardware Media Foundation
+  MFTs inside the process (`mf_encode.rs`, `native_out.rs`); AAC via the MS AAC MFT.
+  FLV mux (`obsr-core/flv.rs`, flv-mux.c) → own RTMP client for streams,
+  ffmpeg `-c copy` mux process for recordings (obs-ffmpeg-mux). Others still
+  encode in ffmpeg.exe. `OBSR_FFMPEG_ENCODE` forces the ffmpeg path.
+- Media source: local files decode in-process via the MF source reader
+  (`mf_media.rs`), real-time paced with looping. Network input, speed ≠ 100 %,
+  deinterlacing and MF-unsupported files fall back to ffmpeg.exe
+  (`OBSR_FFMPEG_DECODE` forces it).
