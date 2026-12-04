@@ -34,7 +34,7 @@ cbuffer Item : register(b0) {
     float4 lumap;    // luma wipe: enabled, time, softness, invert
     float4 maskp;    // mask: enabled, kind (0 alpha / 1 color), clut enabled, clut amount
     float4 maskc;    // mask color (color mask) rgba
-    float4 misc;     // x: force opaque, y: deinterlace mode, z: field (0 top / 1 bottom), w: HDR canvas multiplier
+    float4 misc;     // x: 1 force opaque / 2 premultiplied, y: deinterlace mode, z: field (0 top / 1 bottom), w: HDR canvas multiplier
     float4 hdr0;     // x: HDR (scRGB) source, y: tonemap 0 default / 1 Reinhard / 2 maxRGB, z: SDR white / 80, w: input max / 80
     float4 hdr1;     // x: output max / 80, y: HDR canvas
 };
@@ -230,7 +230,9 @@ float4 ps_item(VOut i) : SV_Target {
         uv = uvrect.xy + frac((uv - uvrect.xy) / size + scroll.xy) * size;
     }
     float4 c = textured ? (misc.y > 0.5 ? deint(uv) : tex.Sample(samp, uv)) : color;
-    if (textured && misc.x > 0.5)
+    if (textured && misc.x > 1.5)
+        c.rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; // premultiplied layer
+    else if (textured && misc.x > 0.5)
         c.a = 1.0;
     if (fx1.w > 0.5)
         c = apply_fx(c, uv, textured);
@@ -365,6 +367,18 @@ pub struct DrawItem<'a> {
     pub mask: Option<(&'a ID3D11Texture2D, u8, [f32; 4])>,
     /// Apply LUT: (texture, amount).
     pub clut: Option<(&'a ID3D11Texture2D, f32)>,
+    /// Transition layer slot (0 = drawn straight onto the canvas).
+    pub layer: u8,
+    /// Texture holds premultiplied alpha (a rendered scene layer).
+    pub premultiplied: bool,
+}
+
+/// How a transition layer texture is drawn onto the canvas.
+pub struct LayerSpec<'a> {
+    pub slot: u8,
+    pub transform: Affine2,
+    pub opacity: f32,
+    pub luma: Option<(&'a ID3D11Texture2D, f32, f32, bool)>,
 }
 
 struct Target {
@@ -467,6 +481,8 @@ pub struct Compositor {
     thumb_stage: Option<ID3D11Texture2D>,
     /// filter pass targets by (source, pass index); dropped when unused
     pass_rts: HashMap<(String, usize), (Target, bool)>,
+    /// transition layers (one texture per scene being transitioned)
+    layer_rts: Vec<Option<Target>>,
 }
 
 impl Compositor {
@@ -598,6 +614,7 @@ impl Compositor {
             canvas,
             output,
             canvas_rt: Target::new(dev, canvas.0, canvas.1, canvas_fmt)?,
+            layer_rts: Vec::new(),
             out_planes,
             prev_frames: HashMap::new(),
             yadif_keys: Default::default(),
@@ -659,13 +676,76 @@ impl Compositor {
 
     /// render_main_texture: draw scene items bottom-to-top onto the canvas.
     pub fn render_scene(&mut self, items: &[DrawItem]) -> Result<()> {
+        self.render_scene_layers(items, &[])
+    }
+
+    /// Transitions (obs-transition.c): each scene is rendered into its own
+    /// texture (layer slot), then the textures are combined on the canvas.
+    /// Items with `layer` 0 are drawn on top afterwards.
+    pub fn render_scene_layers(&mut self, items: &[DrawItem], layers: &[LayerSpec]) -> Result<()> {
         for v in self.pass_rts.values_mut() {
             v.1 = false;
         }
         let ctx = self.dev.context.clone();
+        let fmt = crate::d3d::texture_size(&self.canvas_rt.tex).2;
+        let mut layer_tex = Vec::new();
+        for spec in layers {
+            let slot = spec.slot as usize;
+            if self.layer_rts.len() <= slot {
+                self.layer_rts.resize_with(slot + 1, || None);
+            }
+            if self.layer_rts[slot].is_none() {
+                self.layer_rts[slot] =
+                    Some(Target::new(&self.dev, self.canvas.0, self.canvas.1, fmt)?);
+            }
+            let rtv = self.layer_rts[slot].as_ref().unwrap().rtv.clone();
+            unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]) };
+            self.draw_list(&rtv, items.iter().filter(|i| i.layer == spec.slot))?;
+            layer_tex.push(self.layer_rts[slot].as_ref().unwrap().tex.clone());
+        }
+        if layers.is_empty() {
+            self.layer_rts.clear(); // MEMORY: only kept while transitioning
+        }
         let rtv = self.canvas_rt.rtv.clone();
         unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
         self.begin_items(&rtv, self.canvas);
+        for (spec, tex) in layers.iter().zip(&layer_tex) {
+            let item = DrawItem {
+                source: DrawSource::Texture {
+                    texture: tex,
+                    width: self.canvas.0,
+                    height: self.canvas.1,
+                },
+                transform: spec.transform,
+                crop: Crop::default(),
+                filter: ScaleFilter::Bilinear,
+                blend: BlendType::Normal,
+                opacity: spec.opacity,
+                deinterlace: None,
+                passes: Vec::new(),
+                key: "",
+                effect: None,
+                time: 0.0,
+                luma: spec.luma,
+                mask: None,
+                clut: None,
+                layer: 0,
+                premultiplied: true,
+            };
+            self.draw_item(&item, self.canvas, None)?;
+        }
+        self.draw_list(&rtv, items.iter().filter(|i| i.layer == 0))?;
+        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None])) };
+        self.pass_rts.retain(|_, v| v.1); // MEMORY: free textures of removed sources
+        Ok(())
+    }
+
+    fn draw_list<'b, 'a: 'b>(
+        &mut self,
+        rtv: &ID3D11RenderTargetView,
+        items: impl Iterator<Item = &'b DrawItem<'a>>,
+    ) -> Result<()> {
+        self.begin_items(rtv, self.canvas);
         for it in items {
             if !it.passes.is_empty() {
                 if let DrawSource::Texture {
@@ -675,7 +755,7 @@ impl Compositor {
                 } = &it.source
                 {
                     let out = self.run_passes(it, texture, *width, *height)?;
-                    self.begin_items(&rtv, self.canvas);
+                    self.begin_items(rtv, self.canvas);
                     let item = DrawItem {
                         source: DrawSource::Texture {
                             texture: &out,
@@ -694,8 +774,6 @@ impl Compositor {
             }
             self.draw_item(it, self.canvas, None)?;
         }
-        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None])) };
-        self.pass_rts.retain(|_, v| v.1); // MEMORY: free textures of removed sources
         Ok(())
     }
 
@@ -770,6 +848,8 @@ impl Compositor {
                 mask: p.mask,
                 clut: p.clut,
                 deinterlace: if i == 0 { it.deinterlace } else { None },
+                layer: 0,
+                premultiplied: false,
             };
             let nb = self.no_blend.clone();
             self.draw_item(&item, (w, h), Some(nb))?;
@@ -881,6 +961,11 @@ impl Compositor {
             cbd.luma = e.luma;
             let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
             cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
+        }
+        if it.premultiplied {
+            cbd.misc[0] = 2.0;
+            cbd.misc[3] = 0.0;
+            cbd.hdr0[0] = 0.0;
         }
         let luma_srv = match it.luma {
             Some((lt, time, soft, inv)) => {
@@ -1168,6 +1253,70 @@ mod tests {
     use super::*;
 
     /// GPU smoke test: compile shaders, draw a red item over half the canvas,
+    /// Transition layers: each scene into its own texture, crossfaded;
+    /// a half-transparent item keeps its colour through the layer.
+    #[test]
+    fn transition_layers_crossfade() {
+        let Ok(dev) = Device::new() else {
+            return;
+        };
+        let mut comp = Compositor::new(&dev, (64, 32), (64, 32)).expect("shaders compile");
+        let mk = |rgba: [f32; 4], layer: u8| DrawItem {
+            source: DrawSource::Color {
+                rgba,
+                width: 64,
+                height: 32,
+            },
+            deinterlace: None,
+            passes: Vec::new(),
+            key: "t",
+            transform: Affine2::IDENTITY,
+            crop: Crop::default(),
+            filter: ScaleFilter::Disable,
+            blend: BlendType::Normal,
+            opacity: 1.0,
+            effect: None,
+            time: 0.0,
+            luma: None,
+            mask: None,
+            clut: None,
+            layer,
+            premultiplied: false,
+        };
+        let items = [mk([1.0, 0.0, 0.0, 1.0], 1), mk([0.0, 0.0, 1.0, 0.5], 2)];
+        let spec = |slot, opacity| LayerSpec {
+            slot,
+            transform: Affine2::IDENTITY,
+            opacity,
+            luma: None,
+        };
+        // "from" fully shown under a half-transparent blue "to" layer
+        comp.render_scene_layers(&items, &[spec(1, 1.0), spec(2, 1.0)])
+            .unwrap();
+        let (_, _, px) = comp.preview(64).unwrap();
+        assert!(
+            (px[0] as i32 - 128).abs() <= 6 && (px[2] as i32 - 128).abs() <= 6,
+            "{:?}",
+            &px[..4]
+        );
+        // only the blue layer at full opacity over black: blue at half
+        comp.render_scene_layers(&items, &[spec(2, 1.0)]).unwrap();
+        let (_, _, px) = comp.preview(64).unwrap();
+        assert!(
+            px[0] < 6 && (px[2] as i32 - 128).abs() <= 6,
+            "{:?}",
+            &px[..4]
+        );
+        // fade: red layer at 50% over black
+        comp.render_scene_layers(&items, &[spec(1, 0.5)]).unwrap();
+        let (_, _, px) = comp.preview(64).unwrap();
+        assert!(
+            (px[0] as i32 - 128).abs() <= 6 && px[2] < 6,
+            "{:?}",
+            &px[..4]
+        );
+    }
+
     /// convert to NV12 and read it back. Skipped when no D3D11 device exists.
     #[test]
     fn renders_and_converts() {
@@ -1199,6 +1348,8 @@ mod tests {
             luma: None,
             mask: None,
             clut: None,
+            layer: 0,
+            premultiplied: false,
         };
         let mut got = None;
         for _ in 0..2 {
@@ -1276,6 +1427,8 @@ mod tests {
             luma: None,
             mask: None,
             clut: None,
+            layer: 0,
+            premultiplied: false,
         };
         comp.render_scene(std::slice::from_ref(&item)).unwrap();
         let (_, _, rgba) = comp.preview(16).unwrap();
@@ -1315,6 +1468,8 @@ mod tests {
             luma: None,
             mask: None,
             clut: None,
+            layer: 0,
+            premultiplied: false,
         };
         let mut got = None;
         for _ in 0..2 {
@@ -1384,6 +1539,8 @@ mod tests {
             luma: None,
             mask: None,
             clut: None,
+            layer: 0,
+            premultiplied: false,
         };
         comp.render_scene(std::slice::from_ref(&item)).unwrap();
         let (_, _, rgba) = comp.preview(16).unwrap();

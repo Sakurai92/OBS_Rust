@@ -813,6 +813,8 @@ struct Flat {
     luma: Option<(f32, f32, bool)>,
     /// deinterlace (mode, bottom field first)
     deint: Option<(u8, bool)>,
+    /// transition layer slot (0 = straight onto the canvas)
+    layer: u8,
 }
 
 /// Color from OBS' 0xAABBGGRR integer.
@@ -1017,6 +1019,7 @@ fn flatten(
                                 .and_then(|v| v.as_i64());
                             (m as u8, order == Some(1))
                         }),
+                    layer: 0,
                 });
             }
         }
@@ -1098,6 +1101,7 @@ fn to_items<'a>(
                     .collect(),
                 key: &f.source,
                 deinterlace: f.deint,
+                layer: f.layer,
                 time,
                 luma: match (f.luma, luma_tex) {
                     (Some((t, s, i)), Some(lt)) => Some((lt, t, s, i)),
@@ -1113,6 +1117,7 @@ fn to_items<'a>(
                     .as_ref()
                     .and_then(|e| e.clut.as_ref())
                     .and_then(|(p, a)| get(p).map(|t| (t, *a))),
+                premultiplied: false,
             };
             // slideshow transition: draw the previous image too
             let Some((pt, pw, ph, p, kind)) = slide.get(&f.source) else {
@@ -1669,6 +1674,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             sizes.insert(k.clone(), (*w, *h));
         }
         let mut flat = Vec::new();
+        let mut layers: Vec<(u8, Affine2, f32, Option<(f32, f32, bool)>)> = Vec::new();
         {
             let mut c = shared.collection.lock();
             let program = c.current_program_scene.clone();
@@ -1743,24 +1749,29 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 }
                 let (from, to) = (t.from.clone(), t.to.clone());
                 let fr = t.kind.frame(p.min(1.0), canvas.0 as f32, canvas.1 as f32);
-                for (is_to, pl) in fr.layers {
+                // each scene into its own texture, combined by the transition
+                for (k, (is_to, pl)) in fr.layers.into_iter().enumerate() {
                     let scene = if is_to { &to } else { &from };
                     let first = flat.len();
                     flatten(
                         &mut c,
                         scene,
-                        pl.transform,
-                        pl.opacity,
+                        Affine2::IDENTITY,
+                        1.0,
                         &sizes,
                         canvas,
                         0,
                         &mut flat,
                     );
-                    if let (Some(time), Some((soft, inv))) = (pl.luma, luma_params) {
-                        for f in &mut flat[first..] {
-                            f.luma = Some((time, soft, inv));
-                        }
+                    let slot = k as u8 + 1;
+                    for f in &mut flat[first..] {
+                        f.layer = slot;
                     }
+                    let luma = match (pl.luma, luma_params) {
+                        (Some(time), Some((soft, inv))) => Some((time, soft, inv)),
+                        _ => None,
+                    };
+                    layers.push((slot, pl.transform, pl.opacity, luma));
                 }
                 if let Some((_, _, Some((tx, w, h)), _)) = &stinger {
                     image_frames.insert("\u{1}stinger".into(), (tx.clone(), *w, *h));
@@ -1784,6 +1795,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         passes: Vec::new(),
                         luma: None,
                         deint: None,
+                        layer: 0,
                     });
                 }
                 if let Some(col) = fr.overlay {
@@ -1801,6 +1813,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         passes: Vec::new(),
                         luma: None,
                         deint: None,
+                        layer: 0,
                     });
                 }
             }
@@ -2022,7 +2035,22 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             &aux_tex,
             &slide_fx,
         );
-        comp.render_scene(&items)?;
+        let lt = luma_tex.as_ref().map(|(_, t)| t);
+        let specs: Vec<crate::compositor::LayerSpec> = layers
+            .iter()
+            .map(
+                |&(slot, transform, opacity, l)| crate::compositor::LayerSpec {
+                    slot,
+                    transform,
+                    opacity,
+                    luma: match (l, lt) {
+                        (Some((t, s, i)), Some(x)) => Some((x, t, s, i)),
+                        _ => None,
+                    },
+                },
+            )
+            .collect();
+        comp.render_scene_layers(&items, &specs)?;
         drop(items);
         let live: Vec<_> = frames.values().map(|(t, _, _)| t.clone()).collect();
         comp.trim_cache(&live);
