@@ -941,6 +941,16 @@ impl App {
                     self.toggle_output(OutputKind::ReplayBuffer)
                 }
                 "ReplayBuffer.Save" => self.save_replay(),
+                "OBSBasic.Screenshot" => {
+                    let p = self.engine.save_screenshot(None);
+                    self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
+                }
+                "OBSBasic.SelectedSourceScreenshot" => {
+                    if let Some(n) = self.selected_source_name() {
+                        let p = self.engine.save_screenshot(Some(n));
+                        self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
+                    }
+                }
                 "OBSBasic.Transition" if self.studio() => {
                     let ps = self.engine.shared.collection.lock().current_scene.clone();
                     self.engine.transition_to(&ps);
@@ -1669,22 +1679,7 @@ impl App {
                     {
                         self.engine.transition_to(name);
                     }
-                    r.context_menu(|ui| {
-                        if ui.button("フィルタ").clicked() {
-                            if let Some(n) = self.selected_source_name() {
-                                self.filters_for = Some((n, 0));
-                            }
-                            ui.close();
-                        }
-                        if ui.button("名前を変更").clicked() {
-                            self.rename = Some((name.clone(), name.clone()));
-                            ui.close();
-                        }
-                        if ui.button("削除").clicked() {
-                            self.remove_scene(name);
-                            ui.close();
-                        }
-                    });
+                    r.context_menu(|ui| self.scene_menu(ui, name));
                 }
             });
         ui.horizontal(|ui| {
@@ -1710,6 +1705,171 @@ impl App {
                 self.with_coll(|c| move_in(&mut c.scene_order, &current, 1));
             }
         });
+    }
+
+    /// Scene list context menu (OBSBasic::on_scenes_customContextMenuRequested).
+    fn scene_menu(&mut self, ui: &mut egui::Ui, name: &str) {
+        if ui.button("複製").clicked() {
+            let n = self.unique_name(name);
+            let src = name.to_string();
+            self.with_coll(|c| {
+                c.add_scene(&n);
+                let items = c.scene(&src).map(|s| s.items.clone()).unwrap_or_default();
+                let settings = c.source(&src).map(|s| (s.filters.clone(), s.extra.clone()));
+                if let Some(sc) = c.scene_mut(&n) {
+                    sc.items = items;
+                }
+                if let (Some((f, e)), Some(dst)) = (settings, c.source_mut(&n)) {
+                    dst.filters = f;
+                    dst.extra = e;
+                }
+            });
+            ui.close();
+        }
+        if ui.button("名前を変更").clicked() {
+            self.rename = Some((name.to_string(), name.to_string()));
+            ui.close();
+        }
+        if ui.button("削除").clicked() {
+            self.remove_scene(name);
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("順序", |ui| {
+            let n = name.to_string();
+            for (l, d) in [
+                ("上へ", -1),
+                ("下へ", 1),
+                ("最上部へ", -10000),
+                ("最下部へ", 10000),
+            ] {
+                if ui.button(l).clicked() {
+                    self.with_coll(|c| move_in(&mut c.scene_order, &n, d));
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        if ui.button("ウィンドウプロジェクター (シーン)").clicked() {
+            self.open_source_projector(name);
+            ui.close();
+        }
+        if ui.button("スクリーンショット (シーン)").clicked() {
+            let p = self.engine.save_screenshot(Some(name.to_string()));
+            self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("フィルタ").clicked() {
+            self.filters_for = Some((name.to_string(), 0));
+            ui.close();
+        }
+        ui.separator();
+        // per-scene transition override (OBSBasic::CreatePerSceneTransitionMenu)
+        let (cur, dur, list) = {
+            let c = self.engine.shared.collection.lock();
+            let ps = c
+                .source(name)
+                .and_then(|s| s.extra.get("private_settings"))
+                .cloned();
+            let cur = ps
+                .as_ref()
+                .and_then(|p| p.get("transition"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dur = ps
+                .as_ref()
+                .and_then(|p| p.get("transition_duration"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(300);
+            let mut list = vec!["Fade".to_string(), "Cut".to_string()];
+            list.extend(
+                c.transitions
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .filter(|n| n != "Fade" && n != "Cut"),
+            );
+            (cur, dur, list)
+        };
+        let set = |app: &mut Self, t: Option<String>, d: Option<i64>| {
+            let n = name.to_string();
+            app.with_coll(|c| {
+                if let Some(s) = c.source_mut(&n) {
+                    let ps = s
+                        .extra
+                        .entry("private_settings")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !ps.is_object() {
+                        *ps = serde_json::json!({});
+                    }
+                    let m = ps.as_object_mut().unwrap();
+                    match &t {
+                        Some(t) if t.is_empty() => {
+                            m.remove("transition");
+                        }
+                        Some(t) => {
+                            m.insert("transition".into(), t.clone().into());
+                        }
+                        None => {}
+                    }
+                    if let Some(d) = d {
+                        m.insert("transition_duration".into(), d.into());
+                    }
+                }
+            });
+        };
+        ui.menu_button("トランジションの上書き", |ui| {
+            if ui.radio(cur.is_empty(), "なし").clicked() {
+                set(self, Some(String::new()), None);
+                ui.close();
+            }
+            for t in &list {
+                let label = match t.as_str() {
+                    "Fade" => "フェード",
+                    "Cut" => "カット",
+                    t => t,
+                };
+                if ui.radio(cur == *t, label).clicked() {
+                    set(self, Some(t.clone()), None);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let mut d = dur;
+            ui.horizontal(|ui| {
+                ui.label("期間");
+                if ui
+                    .add(egui::DragValue::new(&mut d).range(50..=20000).suffix(" ms"))
+                    .changed()
+                {
+                    set(self, None, Some(d));
+                }
+            });
+        });
+        // OBS: "Show in Multiview" (private setting show_in_multiview)
+        let mut mv = {
+            let c = self.engine.shared.collection.lock();
+            c.source(name)
+                .and_then(|s| s.extra.get("private_settings"))
+                .and_then(|p| p.get("show_in_multiview"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        };
+        if ui.checkbox(&mut mv, "マルチビューに表示").changed() {
+            let n = name.to_string();
+            self.with_coll(|c| {
+                if let Some(s) = c.source_mut(&n) {
+                    let ps = s
+                        .extra
+                        .entry("private_settings")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(m) = ps.as_object_mut() {
+                        m.insert("show_in_multiview".into(), mv.into());
+                    }
+                }
+            });
+        }
     }
 
     fn remove_scene(&mut self, name: &str) {
@@ -2192,6 +2352,18 @@ impl App {
             });
             self.selected_item = None;
             ui.close();
+        }
+        ui.separator();
+        if let Some(n) = self.selected_source_name() {
+            if ui.button("ウィンドウプロジェクター (ソース)").clicked() {
+                self.open_source_projector(&n);
+                ui.close();
+            }
+            if ui.button("スクリーンショット (ソース)").clicked() {
+                let p = self.engine.save_screenshot(Some(n));
+                self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
+                ui.close();
+            }
         }
     }
 
@@ -3684,10 +3856,11 @@ fn channel_label(c: usize) -> &'static str {
     }
 }
 
-fn move_in(v: &mut [String], name: &str, delta: i32) {
+fn move_in(v: &mut Vec<String>, name: &str, delta: i32) {
     if let Some(i) = v.iter().position(|x| x == name) {
         let j = (i as i32 + delta).clamp(0, v.len() as i32 - 1) as usize;
-        v.swap(i, j);
+        let x = v.remove(i);
+        v.insert(j, x);
     }
 }
 

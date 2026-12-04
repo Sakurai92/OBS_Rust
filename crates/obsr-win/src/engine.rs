@@ -570,6 +570,57 @@ impl EngineHandle {
         })
     }
 
+    /// OBSBasic::Screenshot: a PNG of a source (or the program scene) in the
+    /// recording folder, "Screenshot %CCYY-%MM-%DD %hh-%mm-%ss.png".
+    pub fn save_screenshot(&self, source: Option<String>) -> PathBuf {
+        let p = self.shared.profile.lock().clone();
+        let dir = if p.rec_path.is_empty() {
+            default_video_dir()
+        } else {
+            PathBuf::from(&p.rec_path)
+        };
+        let base = obsr_core::profile::format_filename(
+            "Screenshot %CCYY-%MM-%DD %hh-%mm-%ss",
+            local_datetime(),
+            true,
+            0.0,
+            (p.base_width, p.base_height),
+            (p.output_width, p.output_height),
+        );
+        let mut path = dir.join(format!("{base}.png"));
+        let mut n = 2;
+        while path.exists() && !p.overwrite_if_exists {
+            path = dir.join(format!("{base} ({n}).png"));
+            n += 1;
+        }
+        let name =
+            source.unwrap_or_else(|| self.shared.collection.lock().current_program_scene.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.shared
+            .shot_reqs
+            .lock()
+            .push(ShotReq { source: name, tx });
+        let out = path.clone();
+        std::thread::spawn(move || {
+            let Ok(Some((sw, sh, w, h, rgba))) = rx.recv_timeout(std::time::Duration::from_secs(5))
+            else {
+                log::warn!("screenshot: render failed");
+                return;
+            };
+            let (w, h, rgba) = crate::shot::resize_rgba(&rgba, w, h, sw, sh);
+            match crate::shot::encode(&rgba, w, h, "png", -1) {
+                Ok(b) => {
+                    let _ = std::fs::create_dir_all(out.parent().unwrap_or(&out));
+                    if let Err(e) = std::fs::write(&out, b) {
+                        log::warn!("screenshot: {e}");
+                    }
+                }
+                Err(e) => log::warn!("screenshot: {e}"),
+            }
+        });
+        path
+    }
+
     /// File of the running recording.
     pub fn recording_path(&self) -> Option<PathBuf> {
         self.shared
@@ -776,6 +827,21 @@ fn obs_color(v: i64) -> [f32; 4] {
 }
 
 /// Update transforms and flatten a scene, recursing into nested scenes.
+/// Scenes shown in the multiview (private setting show_in_multiview).
+pub fn multiview_scenes(c: &SceneCollection) -> Vec<String> {
+    c.scene_order
+        .iter()
+        .filter(|n| {
+            c.source(n)
+                .and_then(|s| s.extra.get("private_settings"))
+                .and_then(|p| p.get("show_in_multiview"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Flatten one source stretched over the whole canvas; returns its own size.
 fn flatten_source(
     c: &mut SceneCollection,
@@ -2055,7 +2121,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 let mut pf = Vec::new();
                 let scene = {
                     let mut c = shared.collection.lock();
-                    let order = c.scene_order.clone();
+                    let order = multiview_scenes(&c);
                     if order.is_empty() {
                         None
                     } else {
@@ -2080,7 +2146,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     drop(items);
                     let (w, h, rgba) = comp.thumbnail(320)?;
                     let mut mv = shared.multiview.lock();
-                    let order = shared.collection.lock().scene_order.clone();
+                    let order = multiview_scenes(&shared.collection.lock());
                     mv.retain(|k, _| order.contains(k));
                     mv.insert(
                         s,

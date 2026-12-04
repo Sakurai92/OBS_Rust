@@ -71,7 +71,7 @@ impl App {
         let (order, cur_prev, cur_prog) = {
             let c = self.engine.shared.collection.lock();
             (
-                c.scene_order.clone(),
+                obsr_win::engine::multiview_scenes(&c),
                 c.current_scene.clone(),
                 c.current_program_scene.clone(),
             )
