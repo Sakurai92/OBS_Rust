@@ -4259,6 +4259,111 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
             100,
         );
     }
+    let bget = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| {
+        s.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
+    };
+    let mut g = bget(s, "gradient", false);
+    if ui.checkbox(&mut g, "グラデーション").changed() {
+        s.insert("gradient".into(), g.into());
+    }
+    if g {
+        color_row(
+            ui,
+            s,
+            "gradient_color",
+            "gradient_opacity",
+            "グラデーションの色",
+            0xFFFFFF,
+            100,
+        );
+        let mut dir = s
+            .get("gradient_dir")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(90.0);
+        if ui
+            .add(egui::Slider::new(&mut dir, 0.0..=360.0).text("グラデーションの方向"))
+            .changed()
+        {
+            s.insert("gradient_dir".into(), dir.into());
+        }
+    }
+    let mut va = s
+        .get("valign")
+        .and_then(|v| v.as_str())
+        .unwrap_or("top")
+        .to_string();
+    egui::ComboBox::from_label("垂直方向の配置")
+        .selected_text(match va.as_str() {
+            "center" => "中央",
+            "bottom" => "下",
+            _ => "上",
+        })
+        .show_ui(ui, |ui| {
+            for (v, l) in [("top", "上"), ("center", "中央"), ("bottom", "下")] {
+                if ui.selectable_label(va == v, l).clicked() {
+                    va = v.into();
+                    s.insert("valign".into(), v.into());
+                }
+            }
+        });
+    let tr = s.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
+    let trs = ["なし", "大文字", "小文字", "先頭を大文字"];
+    egui::ComboBox::from_label("テキストの変換")
+        .selected_text(trs[tr.clamp(0, 3) as usize])
+        .show_ui(ui, |ui| {
+            for (i, l) in trs.iter().enumerate() {
+                if ui.selectable_label(tr == i as i64, *l).clicked() {
+                    s.insert("transform".into(), (i as i64).into());
+                }
+            }
+        });
+    for (k, l, d) in [
+        ("vertical", "縦書き", false),
+        ("antialiasing", "アンチエイリアス", true),
+    ] {
+        let mut v = bget(s, k, d);
+        if ui.checkbox(&mut v, l).changed() {
+            s.insert(k.into(), v.into());
+        }
+    }
+    let mut cl = bget(s, "chatlog", false);
+    if ui.checkbox(&mut cl, "チャットログモード").changed() {
+        s.insert("chatlog".into(), cl.into());
+    }
+    if cl {
+        let mut n = s.get("chatlog_lines").and_then(|v| v.as_i64()).unwrap_or(6);
+        if ui
+            .add(egui::Slider::new(&mut n, 1..=1000).text("チャットの行数制限"))
+            .changed()
+        {
+            s.insert("chatlog_lines".into(), n.into());
+        }
+    }
+    let mut ext = bget(s, "extents", false);
+    if ui
+        .checkbox(&mut ext, "テキスト領域のサイズを指定")
+        .changed()
+    {
+        s.insert("extents".into(), ext.into());
+    }
+    if ext {
+        for (k, l) in [("extents_cx", "幅"), ("extents_cy", "高さ")] {
+            let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(100);
+            ui.horizontal(|ui| {
+                ui.label(l);
+                if ui
+                    .add(egui::DragValue::new(&mut v).range(1..=8192))
+                    .changed()
+                {
+                    s.insert(k.into(), v.into());
+                }
+            });
+        }
+        let mut w = bget(s, "extents_wrap", true);
+        if ui.checkbox(&mut w, "折り返し").changed() {
+            s.insert("extents_wrap".into(), w.into());
+        }
+    }
 }
 
 /// Settings > Hotkeys (OBSBasicSettings::LoadHotkeySettings): frontend
