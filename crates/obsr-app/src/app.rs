@@ -3205,12 +3205,49 @@ impl App {
         });
         // OBS order: virtual camera, studio mode, settings, exit
         let vc = self.engine.virtualcam_active();
-        if ui
-            .add_sized([w, 26.0], egui::Button::new(if vc { "仮想カメラ停止" } else { "仮想カメラ開始" }).selected(vc))
-            .clicked()
-        {
-            self.toggle_vcam();
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized([w - 30.0, 26.0], egui::Button::new(if vc { "仮想カメラ停止" } else { "仮想カメラ開始" }).selected(vc))
+                .clicked()
+            {
+                self.toggle_vcam();
+            }
+            ui.menu_button("⚙", |ui| {
+                ui.label("出力の種類");
+                let (scenes, inputs): (Vec<String>, Vec<String>) = {
+                    let c = self.engine.shared.collection.lock();
+                    (
+                        c.scenes.iter().map(|s| s.name.clone()).collect(),
+                        c.sources
+                            .iter()
+                            .filter(|s| s.kind == SourceKind::Input)
+                            .map(|s| s.name.clone())
+                            .collect(),
+                    )
+                };
+                let mut sel = obsr_win::engine::VCAM_SOURCE.lock();
+                if ui.radio(sel.is_none(), "番組").clicked() {
+                    *sel = None;
+                }
+                if ui.radio(sel.as_deref() == Some("\u{1}preview"), "プレビュー").clicked() {
+                    *sel = Some("\u{1}preview".into());
+                }
+                ui.menu_button("シーン", |ui| {
+                    for n in &scenes {
+                        if ui.radio(sel.as_deref() == Some(n.as_str()), n).clicked() {
+                            *sel = Some(n.clone());
+                        }
+                    }
+                });
+                ui.menu_button("ソース", |ui| {
+                    for n in &inputs {
+                        if ui.radio(sel.as_deref() == Some(n.as_str()), n).clicked() {
+                            *sel = Some(n.clone());
+                        }
+                    }
+                });
+            });
+        });
         let studio = self.studio();
         if ui
             .add_sized([w, 26.0], egui::Button::new("スタジオモード").selected(studio))

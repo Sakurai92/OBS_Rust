@@ -80,6 +80,10 @@ pub struct ScriptFrame {
     pub serial: u64,
 }
 
+/// Virtual camera output type (OBS 30 vcam config): None = program,
+/// Some("\u{1}preview") = preview scene, Some(name) = that scene / source.
+pub static VCAM_SOURCE: Mutex<Option<String>> = Mutex::new(None);
+
 pub struct Shared {
     /// script-defined sources: name -> latest frame (filled by the frontend)
     pub script_frames: Mutex<HashMap<String, ScriptFrame>>,
@@ -475,6 +479,9 @@ impl EngineHandle {
         let id = video.connect(
             1,
             Box::new(move |f| {
+                if VCAM_SOURCE.lock().is_some() {
+                    return; // fed by the render thread instead
+                }
                 if info.format == obsr_core::VideoFormat::Nv12 {
                     v2.write(&f.data, &f.linesize, f.timestamp)
                 } else {
@@ -2332,6 +2339,40 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                             }
                         }
                     }
+                }
+            }
+            // virtual camera fed from the preview / a scene / a source
+            let vsel = VCAM_SOURCE.lock().clone();
+            let vcam = shared.virtualcam.lock().as_ref().map(|v| v.1.clone());
+            if let (Some(sel), Some(vc)) = (vsel, vcam) {
+                let name = if sel == "\u{1}preview" {
+                    shared.collection.lock().current_scene.clone()
+                } else {
+                    sel
+                };
+                let mut pf = Vec::new();
+                let size = {
+                    let mut c = shared.collection.lock();
+                    flatten_source(&mut c, &name, &sizes, canvas, &mut pf)
+                };
+                if size.is_some() {
+                    let items = to_items(&pf, &frames, &image_frames, None, &aux_tex, &slide_fx);
+                    comp.render_scene(&items)?;
+                    drop(items);
+                    let (w, h, mut rgba) = comp.preview(canvas.0)?;
+                    let (ow, oh) = {
+                        let p = shared.profile.lock();
+                        (p.output_width.max(2), p.output_height.max(2))
+                    };
+                    if (w, h) != (ow, oh) {
+                        rgba = crate::shot::resize_rgba(&rgba, w, h, ow, oh).2;
+                    }
+                    for px in rgba.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    let nv = obsr_core::color::to_nv12(obsr_core::VideoFormat::Bgra, ow, oh, &[rgba]);
+                    let ls = [ow, ow.div_ceil(2) * 2];
+                    vc.write(&nv, &ls, now_ns());
                 }
             }
             // studio mode: render the preview scene into the (already
