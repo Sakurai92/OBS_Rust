@@ -17,6 +17,7 @@ pub mod math;
 pub mod noise_suppress;
 pub mod profile;
 pub mod python;
+pub mod rtmp;
 pub mod scene;
 pub mod scripting;
 pub mod scripting_api;

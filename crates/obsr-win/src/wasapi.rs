@@ -30,6 +30,19 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
+/// Capture endpoint for a DirectShow audio device name (win-dshow audio).
+/// DirectShow names are the endpoint friendly name, cut to 31 characters.
+pub fn endpoint_for_dshow_name(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let list = devices(false);
+    list.iter()
+        .find(|d| d.name == name)
+        .or_else(|| list.iter().find(|d| d.name.starts_with(name)))
+        .map(|d| d.id.clone())
+}
+
 /// List active devices. `output = true` lists render devices (for loopback capture).
 pub fn devices(output: bool) -> Vec<AudioDevice> {
     let mut list = Vec::new();

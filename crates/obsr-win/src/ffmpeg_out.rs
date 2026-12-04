@@ -391,6 +391,14 @@ impl OutputConfig {
                 }
                 a.push(url.clone());
             }
+            Target::Stream { url } if url.starts_with("rtmp://") => {
+                // FLV to our RTMP client (rtmp-stream.c: send queue + frame drops)
+                a.extend(
+                    ["-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"]
+                        .iter()
+                        .map(|s| s.to_string()),
+                );
+            }
             Target::Stream { url } => {
                 let fmt = if url.starts_with("srt://") || url.starts_with("udp://") {
                     "mpegts"
@@ -439,6 +447,8 @@ pub struct FfmpegOutput {
     pub bytes_written: AtomicU64,
     /// ffmpeg -progress values (output side)
     pub progress: Arc<Progress>,
+    /// own RTMP client (rtmp:// streams): bytes sent, dropped frames
+    pub rtmp: Option<Arc<obsr_core::rtmp::Stats>>,
 }
 
 /// Output statistics reported by ffmpeg (-progress).
@@ -484,9 +494,13 @@ impl FfmpegOutput {
             Target::DelayedStream { url, delay_sec } => Some((url.clone(), *delay_sec)),
             _ => None,
         };
+        let rtmp_url = match &cfg.target {
+            Target::Stream { url } if url.starts_with("rtmp://") => Some(url.clone()),
+            _ => None,
+        };
         cmd.args(cfg.args(port))
             .stdin(Stdio::piped())
-            .stdout(if delayed.is_some() {
+            .stdout(if delayed.is_some() || rtmp_url.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -526,6 +540,21 @@ impl FfmpegOutput {
         if let (Some((url, delay)), Some(out)) = (delayed, child.stdout.take()) {
             spawn_delay_relay(&cfg.ffmpeg, url, delay, out)?;
         }
+        let rtmp = match (rtmp_url, child.stdout.take()) {
+            (Some(url), Some(out)) => {
+                let st = Arc::new(obsr_core::rtmp::Stats::default());
+                let st2 = st.clone();
+                std::thread::Builder::new()
+                    .name("rtmp-stream".into())
+                    .spawn(move || {
+                        if let Err(e) = obsr_core::rtmp::Publisher::run(&url, out, st2) {
+                            log::warn!("rtmp: {e}");
+                        }
+                    })?;
+                Some(st)
+            }
+            _ => None,
+        };
         let stdin = child.stdin.take();
         // ffmpeg connects to the audio socket as its first input.
         listener.set_nonblocking(true)?;
@@ -558,6 +587,7 @@ impl FfmpegOutput {
             paused: AtomicBool::new(false),
             frames_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
+            rtmp,
             progress,
         }))
     }
@@ -571,6 +601,11 @@ impl FfmpegOutput {
 
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+            || self
+                .rtmp
+                .as_ref()
+                .map(|r| r.failed.load(Ordering::Relaxed))
+                .unwrap_or(false)
     }
 
     /// Write one NV12 frame (planes tightly packed).
@@ -852,7 +887,8 @@ mod tests {
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
         assert!(a.contains("-g 120"));
-        assert!(a.ends_with("-f flv rtmp://live.twitch.tv/app/KEY"));
+        // rtmp:// goes through the built-in RTMP client as FLV on stdout
+        assert!(a.ends_with("-f flv -flvflags no_duration_filesize pipe:1"));
         assert_eq!(
             VideoEncoder::from_obs_id("obs_nvenc_hevc_tex"),
             VideoEncoder::NvencHevc

@@ -44,7 +44,7 @@
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
 | 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
-| win-dshow: 映像キャプチャデバイス | 🟡 | 映像はプロセス内（Media Foundation ソースリーダー、解像度・FPS 指定対応）。デバイスの音声は ffmpeg の dshow 入力経由 |
+| win-dshow: 映像キャプチャデバイス | 🟡 | 映像はプロセス内（Media Foundation、解像度・FPS 指定対応）。デバイスの音声も WASAPI でプロセス内（見つからない場合のみ ffmpeg） |
 | win-asio | ⬜ | |
 | image-source: 画像 / スライドショー / 色ソース | ✅ | WIC。GIFアニメ・スライドショー切替効果あり |
 | obs-text（GDI+テキスト） | 🟡 | GDIで描画。主要プロパティ（フォント/色/外枠/背景/ファイル読込） |
@@ -53,7 +53,7 @@
 | obs-ffmpeg: リプレイバッファ | 🟡 | segment muxer でディスク上に保持 |
 | 配信遅延（obs-output-delay） | 🟡 | MPEG-TS リレー |
 | obs-nvenc / qsv11 / AMF / x264 | 🟡 | ffmpeg のエンコーダで代替（テクスチャ直接エンコードなし） |
-| obs-outputs: RTMP/RTMPS / SRT | 🟡 | ffmpeg 経由 |
+| obs-outputs: RTMP/RTMPS / SRT | 🟡 | RTMP は自前クライアント（rtmp-stream.c 相当: 接続・publish・送信キュー・700ms/900ms のフレームドロップ・送信バイト数）。RTMPS/SRT は ffmpeg 経由 |
 | obs-webrtc（WHIP） | 🟡 | ffmpeg 8+ の `whip` muxer（Opus、Bフレームなし）。Bearer トークン対応 |
 | rtmp-services（サービス一覧） | ✅ | OBSの services.json を読込（サービス/サーバー選択）。カスタム/WHIP も可 |
 | obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | 本家同様フィルタ1つにつき1パス（各フィルタが自前のテクスチャへ描画） |

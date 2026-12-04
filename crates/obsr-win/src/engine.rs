@@ -316,8 +316,17 @@ impl EngineHandle {
         use std::sync::atomic::Ordering::Relaxed;
         self.shared.outputs.lock().get(&kind).map(|o| {
             (
-                o.out.progress.total_size.load(Relaxed),
-                o.out.progress.drop_frames.load(Relaxed),
+                o.out
+                    .rtmp
+                    .as_ref()
+                    .map(|r| r.bytes_sent.load(Relaxed))
+                    .unwrap_or_else(|| o.out.progress.total_size.load(Relaxed)),
+                o.out.progress.drop_frames.load(Relaxed)
+                    + o.out
+                        .rtmp
+                        .as_ref()
+                        .map(|r| r.dropped_frames.load(Relaxed))
+                        .unwrap_or(0),
                 o.out.frames_written.load(Relaxed),
             )
         })
@@ -1915,6 +1924,28 @@ fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
     out
 }
 
+/// Endpoint for a video capture device's audio (cached; enumeration is slow).
+fn dshow_endpoint(s: &obsr_core::Source) -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, Option<String>)>>> =
+        OnceLock::new();
+    let dev = s.setting_str("audio_device_id").unwrap_or("");
+    let name = dev.split(':').next().unwrap_or("").to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((t, v)) = c.lock().get(&name) {
+        if t.elapsed().as_secs() < 10 {
+            return v.clone();
+        }
+    }
+    let v = crate::wasapi::endpoint_for_dshow_name(&name);
+    c.lock()
+        .insert(name, (std::time::Instant::now(), v.clone()));
+    v
+}
+
 fn audio_thread(shared: &Arc<Shared>) {
     crate::wasapi::com_init();
     let p = shared.profile.lock().clone();
@@ -1954,7 +1985,10 @@ fn audio_thread(shared: &Arc<Shared>) {
                 .filter_map(|s| {
                     match s.id.as_str() {
                         "ffmpeg_source" => crate::ffmpeg_in::input_args(&s.id, &s.settings),
-                        "dshow_input" => crate::ffmpeg_in::dshow_audio_args(&s.settings),
+                        // in-process through WASAPI when the endpoint is found
+                        "dshow_input" if dshow_endpoint(s).is_none() => {
+                            crate::ffmpeg_in::dshow_audio_args(&s.settings)
+                        }
                         _ => None,
                     }
                     .map(|a| (s.name.clone(), a))
@@ -1997,14 +2031,21 @@ fn audio_thread(shared: &Arc<Shared>) {
                     continue;
                 }
                 let process = s.id == "wasapi_process_output_capture" || browser;
+                let dshow = if s.id == "dshow_input" {
+                    dshow_endpoint(s)
+                } else {
+                    None
+                };
                 let device = if process {
                     s.setting_str("window").unwrap_or("").to_string()
+                } else if let Some(ep) = &dshow {
+                    ep.clone()
                 } else {
                     s.setting_str("device_id").unwrap_or("default").to_string()
                 };
-                let loopback = s.id != "wasapi_input_capture";
+                let loopback = s.id != "wasapi_input_capture" && dshow.is_none();
                 let key = format!("{}|{}", s.id, device);
-                if (s.id.starts_with("wasapi_") || browser)
+                if (s.id.starts_with("wasapi_") || browser || dshow.is_some())
                     && caps.get(&s.name).map(|(k, _)| k != &key).unwrap_or(true)
                 {
                     let sh = shared.clone();
