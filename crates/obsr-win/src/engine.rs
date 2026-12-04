@@ -107,6 +107,8 @@ pub struct Shared {
     pub browser_input: Mutex<Vec<(String, crate::browser::Cmd)>>,
     /// reroute_audio browser sources: source -> WebView2 browser process id.
     pub browser_pids: Mutex<HashMap<String, u32>>,
+    /// media source controls (in-process decoded files), by source name
+    pub media: Mutex<HashMap<String, Arc<crate::mf_media::MediaCtl>>>,
 }
 
 pub struct Engine {
@@ -115,6 +117,29 @@ pub struct Engine {
 }
 
 /// Cloneable control handle (used by the UI and obs-websocket).
+impl Shared {
+    /// Control block for a media source; a fresh one while no reader uses it.
+    pub fn media_ctl(&self, name: &str) -> Arc<crate::mf_media::MediaCtl> {
+        let mut m = self.media.lock();
+        match m.get(name) {
+            Some(c) if Arc::strong_count(c) > 1 => c.clone(),
+            _ => {
+                let c = crate::mf_media::MediaCtl::new();
+                m.insert(name.to_string(), c.clone());
+                c
+            }
+        }
+    }
+    /// Control block of a running media source.
+    pub fn media(&self, name: &str) -> Option<Arc<crate::mf_media::MediaCtl>> {
+        self.media
+            .lock()
+            .get(name)
+            .filter(|c| Arc::strong_count(c) > 1)
+            .cloned()
+    }
+}
+
 #[derive(Clone)]
 pub struct EngineHandle {
     pub shared: Arc<Shared>,
@@ -155,6 +180,7 @@ impl Engine {
             browser_frames: Mutex::new(HashMap::new()),
             browser_input: Mutex::new(Vec::new()),
             browser_pids: Mutex::new(HashMap::new()),
+            media: Mutex::new(HashMap::new()),
         });
         let s1 = shared.clone();
         let s2 = shared.clone();
@@ -1309,27 +1335,29 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     if !media.contains_key(name)
                         && args.first().map(|a| a.as_str()) == Some(crate::mf_media::MEDIA_MARK)
                     {
-                        let dec =
-                            match crate::mf_media::MfMediaVideo::start(&args[1], args[2] == "true")
-                            {
-                                Ok(v) => Some(crate::mf_capture::VideoIn::Media(v)),
-                                Err(e) => {
-                                    log::info!("media {name}: MF cannot open ({e}), using ffmpeg");
-                                    let src = {
-                                        let c = shared.collection.lock();
-                                        c.source(name).map(|s| (s.id.clone(), s.settings.clone()))
-                                    };
-                                    src.and_then(|(id, st)| crate::ffmpeg_in::input_args(&id, &st))
-                                        .and_then(|input| {
-                                            crate::ffmpeg_in::FfmpegVideoIn::start(
-                                                &find_ffmpeg(),
-                                                &input,
-                                            )
-                                            .ok()
-                                        })
-                                        .map(crate::mf_capture::VideoIn::Ff)
-                                }
-                            };
+                        let dec = match crate::mf_media::MfMediaVideo::start(
+                            &args[1],
+                            args[2] == "true",
+                            shared.media_ctl(name),
+                        ) {
+                            Ok(v) => Some(crate::mf_capture::VideoIn::Media(v)),
+                            Err(e) => {
+                                log::info!("media {name}: MF cannot open ({e}), using ffmpeg");
+                                let src = {
+                                    let c = shared.collection.lock();
+                                    c.source(name).map(|s| (s.id.clone(), s.settings.clone()))
+                                };
+                                src.and_then(|(id, st)| crate::ffmpeg_in::input_args(&id, &st))
+                                    .and_then(|input| {
+                                        crate::ffmpeg_in::FfmpegVideoIn::start(
+                                            &find_ffmpeg(),
+                                            &input,
+                                        )
+                                        .ok()
+                                    })
+                                    .map(crate::mf_capture::VideoIn::Ff)
+                            }
+                        };
                         if let Some(d) = dec {
                             media.insert(name.clone(), (args.join("\u{1}"), d, None, 0));
                         }
@@ -2068,6 +2096,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                         looping,
                         rate,
                         p.channels,
+                        shared.media_ctl(name),
                         Box::new(push.clone()),
                     ) {
                         Ok(a) => {

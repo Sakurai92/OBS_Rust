@@ -259,6 +259,74 @@ impl Backend for EngineHandle {
                     .collect();
                 Ok(json!({"inputs": inputs}))
             }
+            "GetMediaInputStatus"
+            | "SetMediaInputCursor"
+            | "OffsetMediaInputCursor"
+            | "TriggerMediaInputAction" => {
+                let name = need_str(d, "inputName")?;
+                let exists = {
+                    let mut c = self.shared.collection.lock();
+                    with_input(&mut c, name, |s| s.id == "ffmpeg_source")
+                };
+                match exists {
+                    None => return Err(not_found("Input")),
+                    Some(false) => {
+                        return Err((
+                            status::INVALID_INPUT_KIND,
+                            "The specified input does not support media.".into(),
+                        ))
+                    }
+                    Some(true) => {}
+                }
+                let ctl = self.shared.media(name);
+                match rt {
+                    "GetMediaInputStatus" => Ok(match ctl {
+                        Some(c) => {
+                            let st = c.state();
+                            let playing = !matches!(
+                                st,
+                                crate::mf_media::state::NONE | crate::mf_media::state::ERROR
+                            );
+                            json!({
+                                "mediaState": crate::mf_media::state::ws_name(st),
+                                "mediaDuration": playing.then(|| c.duration_ms.load(Ordering::Relaxed)),
+                                "mediaCursor": playing.then(|| c.cursor_ms.load(Ordering::Relaxed)),
+                            })
+                        }
+                        None => {
+                            json!({"mediaState": "OBS_MEDIA_STATE_NONE", "mediaDuration": null, "mediaCursor": null})
+                        }
+                    }),
+                    "SetMediaInputCursor" | "OffsetMediaInputCursor" => {
+                        let c = ctl.ok_or((
+                            status::INVALID_RESOURCE_STATE,
+                            "The media input must be playing or paused.".into(),
+                        ))?;
+                        let ms = if rt == "SetMediaInputCursor" {
+                            need(d, "mediaCursor")?.as_f64().unwrap_or(0.0) as i64
+                        } else {
+                            c.cursor_ms.load(Ordering::Relaxed)
+                                + need(d, "mediaCursorOffset")?.as_f64().unwrap_or(0.0) as i64
+                        };
+                        c.seek(ms);
+                        Ok(Value::Null)
+                    }
+                    _ => {
+                        let a = need_str(d, "mediaAction")?;
+                        let c = ctl.ok_or((
+                            status::INVALID_RESOURCE_STATE,
+                            "The media input is not active.".into(),
+                        ))?;
+                        if !c.action(a) {
+                            return Err((
+                                status::INVALID_REQUEST_FIELD,
+                                "Unknown mediaAction".into(),
+                            ));
+                        }
+                        Ok(Value::Null)
+                    }
+                }
+            }
             "GetInputMute" | "SetInputMute" | "ToggleInputMute" | "GetInputVolume"
             | "SetInputVolume" | "GetInputSettings" | "SetInputSettings" => {
                 let name = need_str(d, "inputName")?.to_string();

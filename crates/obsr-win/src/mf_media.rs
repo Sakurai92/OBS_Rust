@@ -4,13 +4,137 @@
 
 use crate::ffmpeg_in::VideoFrame;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{GUID, HSTRING, PROPVARIANT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+/// obs_media_state values.
+pub mod state {
+    pub const NONE: u8 = 0;
+    pub const PLAYING: u8 = 1;
+    pub const OPENING: u8 = 2;
+    pub const PAUSED: u8 = 4;
+    pub const STOPPED: u8 = 5;
+    pub const ENDED: u8 = 6;
+    pub const ERROR: u8 = 7;
+    pub fn ws_name(s: u8) -> &'static str {
+        match s {
+            PLAYING => "OBS_MEDIA_STATE_PLAYING",
+            OPENING => "OBS_MEDIA_STATE_OPENING",
+            PAUSED => "OBS_MEDIA_STATE_PAUSED",
+            STOPPED => "OBS_MEDIA_STATE_STOPPED",
+            ENDED => "OBS_MEDIA_STATE_ENDED",
+            ERROR => "OBS_MEDIA_STATE_ERROR",
+            _ => "OBS_MEDIA_STATE_NONE",
+        }
+    }
+}
+
+/// Media controls shared by a source's video and audio readers
+/// (obs_source_media_play_pause / stop / restart / set_time).
+#[derive(Default)]
+pub struct MediaCtl {
+    pub state: AtomicU8,
+    seek_gen: AtomicU64,
+    seek_ms: AtomicI64,
+    pub cursor_ms: AtomicI64,
+    pub duration_ms: AtomicI64,
+}
+
+impl MediaCtl {
+    pub fn new() -> Arc<Self> {
+        let c = Self::default();
+        c.state.store(state::PLAYING, Ordering::Relaxed);
+        Arc::new(c)
+    }
+    pub fn state(&self) -> u8 {
+        self.state.load(Ordering::Relaxed)
+    }
+    pub fn seek(&self, ms: i64) {
+        let d = self.duration_ms.load(Ordering::Relaxed);
+        let ms = if d > 0 { ms.clamp(0, d) } else { ms.max(0) };
+        self.seek_ms.store(ms, Ordering::Relaxed);
+        self.cursor_ms.store(ms, Ordering::Relaxed);
+        self.seek_gen.fetch_add(1, Ordering::Relaxed);
+        if matches!(self.state(), state::ENDED | state::STOPPED) {
+            self.state.store(state::PLAYING, Ordering::Relaxed);
+        }
+    }
+    pub fn play_pause(&self, pause: bool) {
+        match (self.state(), pause) {
+            (state::ENDED | state::STOPPED, false) => self.restart(),
+            (state::PLAYING, true) => self.state.store(state::PAUSED, Ordering::Relaxed),
+            (state::PAUSED, false) => self.state.store(state::PLAYING, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+    pub fn restart(&self) {
+        self.state.store(state::PLAYING, Ordering::Relaxed);
+        self.seek(0);
+    }
+    pub fn stop(&self) {
+        self.state.store(state::STOPPED, Ordering::Relaxed);
+        self.seek_ms.store(0, Ordering::Relaxed);
+        self.cursor_ms.store(0, Ordering::Relaxed);
+        self.seek_gen.fetch_add(1, Ordering::Relaxed);
+    }
+    /// obs-websocket OBS_WEBSOCKET_MEDIA_INPUT_ACTION_*
+    pub fn action(&self, a: &str) -> bool {
+        match a.trim_start_matches("OBS_WEBSOCKET_MEDIA_INPUT_ACTION_") {
+            "PLAY" => self.play_pause(false),
+            "PAUSE" => self.play_pause(true),
+            "STOP" => self.stop(),
+            "RESTART" => self.restart(),
+            "NONE" | "NEXT" | "PREVIOUS" => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Per-reader view of the controls: applies seeks and waits while paused.
+struct Follow {
+    ctl: Arc<MediaCtl>,
+    gen: u64,
+}
+
+impl Follow {
+    fn new(ctl: Arc<MediaCtl>) -> Self {
+        let gen = ctl.seek_gen.load(Ordering::Relaxed);
+        Self { ctl, gen }
+    }
+    fn seeked(&self) -> bool {
+        self.ctl.seek_gen.load(Ordering::Relaxed) != self.gen
+    }
+    /// Before each read. Returns false when the reader should exit.
+    fn sync(&mut self, r: &IMFSourceReader, pace: &mut Pace, stop: &AtomicBool) -> bool {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if self.seeked() {
+                self.gen = self.ctl.seek_gen.load(Ordering::Relaxed);
+                let ms = self.ctl.seek_ms.load(Ordering::Relaxed);
+                if seek_to(r, ms * 10_000).is_err() {
+                    return false;
+                }
+                pace.reset(ms * 10_000);
+            }
+            match self.ctl.state() {
+                state::PAUSED | state::STOPPED | state::ENDED => {
+                    let t0 = Instant::now();
+                    std::thread::sleep(Duration::from_millis(10));
+                    pace.start += t0.elapsed();
+                }
+                _ => return true,
+            }
+        }
+    }
+}
 
 /// Marker arg for the engine's restart key.
 pub const MEDIA_MARK: &str = "\u{3}mfmedia";
@@ -65,8 +189,22 @@ fn open(path: &str, video: bool) -> windows::core::Result<IMFSourceReader> {
     }
 }
 
+fn seek_to(r: &IMFSourceReader, t100: i64) -> windows::core::Result<()> {
+    unsafe { r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(t100)) }
+}
+
 fn rewind(r: &IMFSourceReader) -> windows::core::Result<()> {
-    unsafe { r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0i64)) }
+    seek_to(r, 0)
+}
+
+fn duration_ms(r: &IMFSourceReader) -> i64 {
+    unsafe {
+        r.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|v| u64::try_from(&v).ok())
+            .map(|d| (d / 10_000) as i64)
+            .unwrap_or(0)
+    }
 }
 
 /// Real-time pacing shared by video and audio: sample time (100 ns, with
@@ -92,6 +230,12 @@ impl Pace {
     }
     fn looped(&mut self) {
         self.offset = self.last_end;
+    }
+    /// After a seek to `pos` (100 ns): that position plays now.
+    fn reset(&mut self, pos: i64) {
+        self.start = Instant::now();
+        self.offset = -pos;
+        self.last_end = 0;
     }
     fn wait(&self, t: i64, stop: &AtomicBool) {
         let due = self.start + Duration::from_nanos(t.max(0) as u64 * 100);
@@ -139,7 +283,7 @@ pub struct MfMediaVideo {
 }
 
 impl MfMediaVideo {
-    pub fn start(path: &str, looping: bool) -> Result<Self, String> {
+    pub fn start(path: &str, looping: bool, ctl: Arc<MediaCtl>) -> Result<Self, String> {
         let frame = Arc::new(Mutex::new(None));
         let serial = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -169,7 +313,9 @@ impl MfMediaVideo {
                     return;
                 }
             };
-            if let Err(e) = video_loop(&r, looping, &f2, &s2, &st2) {
+            ctl.duration_ms.store(duration_ms(&r), Ordering::Relaxed);
+            if let Err(e) = video_loop(&r, looping, &f2, &s2, &st2, Follow::new(ctl.clone())) {
+                ctl.state.store(state::ERROR, Ordering::Relaxed);
                 log::warn!("media '{p}': {e}");
             }
             d2.store(true, Ordering::Relaxed);
@@ -204,11 +350,12 @@ fn video_loop(
     frame: &Mutex<Option<VideoFrame>>,
     serial: &AtomicU64,
     stop: &AtomicBool,
+    mut follow: Follow,
 ) -> windows::core::Result<()> {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut cur = unsafe { r.GetCurrentMediaType(stream)? };
     let mut pace = Pace::new();
-    while !stop.load(Ordering::Relaxed) {
+    while follow.sync(r, &mut pace, stop) {
         let mut flags = 0u32;
         let mut sample = None;
         unsafe { r.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))? };
@@ -226,6 +373,10 @@ fn video_loop(
             let t = pace.at(pts, dur);
             let bgra = crate::mf_capture::sample_bgra(&s, &cur, w, h)?;
             pace.wait(t, stop);
+            if follow.seeked() {
+                continue; // stale frame from before a seek
+            }
+            follow.ctl.cursor_ms.store(pts / 10_000, Ordering::Relaxed);
             *frame.lock() = Some(VideoFrame {
                 width: w,
                 height: h,
@@ -235,7 +386,14 @@ fn video_loop(
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             if !looping {
-                break;
+                // keep the reader for restart / seek (OBS_MEDIA_STATE_ENDED)
+                let _ = follow.ctl.state.compare_exchange(
+                    state::PLAYING,
+                    state::ENDED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                continue;
             }
             rewind(r)?;
             pace.looped();
@@ -254,6 +412,7 @@ impl MfMediaAudio {
         looping: bool,
         rate: u32,
         channels: usize,
+        ctl: Arc<MediaCtl>,
         mut sink: Box<dyn FnMut(u64, &[&[f32]]) + Send>,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -296,8 +455,18 @@ impl MfMediaAudio {
                 }
             };
             let mut pace = Pace::new();
+            let mut follow = Follow::new(ctl);
             let mut planes: Vec<Vec<f32>> = vec![Vec::new(); channels];
-            while !st.load(Ordering::Relaxed) {
+            let mut at_end = false;
+            while follow.sync(&r, &mut pace, &st) {
+                if at_end {
+                    if follow.seeked() {
+                        at_end = false;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    continue;
+                }
                 let mut flags = 0u32;
                 let mut sample = None;
                 if unsafe {
@@ -322,12 +491,16 @@ impl MfMediaAudio {
                     }
                     // hand audio over shortly before it is due (like -re)
                     pace.wait(t - 200_000, &st);
+                    if follow.seeked() || follow.ctl.state() != state::PLAYING {
+                        continue;
+                    }
                     let refs: Vec<&[f32]> = planes.iter().map(|p| p.as_slice()).collect();
                     sink(pace.wall_ns(t), &refs);
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     if !looping || rewind(&r).is_err() {
-                        break;
+                        at_end = true;
+                        continue;
                     }
                     pace.looped();
                 }
@@ -388,11 +561,13 @@ mod tests {
         let got = Arc::new(Mutex::new((0usize, 0f32)));
         let g2 = got.clone();
         let t0 = Instant::now();
+        let ctl = MediaCtl::new();
         let a = MfMediaAudio::start(
             path.to_str().unwrap(),
             false,
             48000,
             2,
+            ctl.clone(),
             Box::new(move |_, planes| {
                 let mut g = g2.lock();
                 g.0 += planes[0].len();
@@ -401,15 +576,40 @@ mod tests {
         )
         .expect("mf wav open");
         std::thread::sleep(Duration::from_millis(900));
-        drop(a);
         let (frames, peak) = *got.lock();
+        // restart replays the file
+        ctl.restart();
+        std::thread::sleep(Duration::from_millis(300));
+        let again = got.lock().0 - frames;
+        assert!(again > 4800, "after restart {again}");
+        ctl.play_pause(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let p0 = got.lock().0;
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(got.lock().0, p0, "audio while paused");
+        drop(a);
         println!("mf wav: {frames} frames, peak {peak}, {:?}", t0.elapsed());
         assert!((20000..=26000).contains(&frames), "frames {frames}");
         assert!(peak > 0.2, "peak {peak}");
     }
 
     #[test]
+    fn media_actions() {
+        let c = MediaCtl::new();
+        c.duration_ms.store(10_000, Ordering::Relaxed);
+        assert!(c.action("OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE"));
+        assert_eq!(c.state(), state::PAUSED);
+        c.seek(20_000);
+        assert_eq!(c.cursor_ms.load(Ordering::Relaxed), 10_000);
+        c.stop();
+        assert_eq!(c.state(), state::STOPPED);
+        c.play_pause(false);
+        assert_eq!(c.state(), state::PLAYING);
+        assert!(!c.action("bogus"));
+    }
+
+    #[test]
     fn rejects_missing_file() {
-        assert!(MfMediaVideo::start("C:\\nope\\missing.mp4", false).is_err());
+        assert!(MfMediaVideo::start("C:\\nope\\missing.mp4", false, MediaCtl::new()).is_err());
     }
 }

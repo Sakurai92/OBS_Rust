@@ -25,6 +25,8 @@ pub mod status {
     pub const OUTPUT_RUNNING: u16 = 500;
     pub const OUTPUT_NOT_RUNNING: u16 = 501;
     pub const STUDIO_MODE_NOT_ACTIVE: u16 = 506;
+    pub const INVALID_RESOURCE_STATE: u16 = 604;
+    pub const INVALID_INPUT_KIND: u16 = 605;
     pub const RESOURCE_NOT_FOUND: u16 = 600;
     pub const RESOURCE_ALREADY_EXISTS: u16 = 601;
     pub const REQUEST_PROCESSING_FAILED: u16 = 702;
@@ -383,6 +385,10 @@ pub const AVAILABLE_REQUESTS: &[&str] = &[
     "SetSourceFilterEnabled",
     "GetCurrentSceneTransition",
     "SetCurrentSceneTransitionDuration",
+    "GetMediaInputStatus",
+    "SetMediaInputCursor",
+    "OffsetMediaInputCursor",
+    "TriggerMediaInputAction",
 ];
 
 /// Running server; dropping it stops accepting.

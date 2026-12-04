@@ -3653,6 +3653,12 @@ impl eframe::App for App {
                     self.controls_dock(&mut cols[4]);
                 });
             });
+        let media = self
+            .selected_source_name()
+            .and_then(|n| self.engine.shared.media(&n));
+        if let Some(m) = media {
+            egui::Panel::bottom("media_controls").show(ui, |ui| media_controls(ui, &m));
+        }
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
         self.dialogs(&ctx);
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) {
@@ -4121,4 +4127,46 @@ fn generic_settings_editor(
             }
         }
     });
+}
+
+/// Media controls bar for the selected media source (OBS MediaControls).
+fn media_controls(ui: &mut egui::Ui, m: &obsr_win::mf_media::MediaCtl) {
+    use obsr_win::mf_media::state;
+    use std::sync::atomic::Ordering::Relaxed;
+    let fmt = |ms: i64| {
+        let s = ms.max(0) / 1000;
+        format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    };
+    ui.horizontal(|ui| {
+        let st = m.state();
+        let playing = st == state::PLAYING;
+        if ui
+            .button(if playing { "⏸" } else { "▶" })
+            .on_hover_text(if playing { "一時停止" } else { "再生" })
+            .clicked()
+        {
+            m.play_pause(playing);
+        }
+        if ui.button("⏹").on_hover_text("停止").clicked() {
+            m.stop();
+        }
+        if ui.button("⟲").on_hover_text("再始動").clicked() {
+            m.restart();
+        }
+        let dur = m.duration_ms.load(Relaxed);
+        let mut cur = m.cursor_ms.load(Relaxed) as f64;
+        ui.label(fmt(cur as i64));
+        let w = (ui.available_width() - 70.0).max(50.0);
+        ui.spacing_mut().slider_width = w;
+        let r = ui.add_enabled(
+            dur > 0,
+            egui::Slider::new(&mut cur, 0.0..=dur.max(1) as f64).show_value(false),
+        );
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            m.seek(cur as i64);
+        }
+        ui.label(fmt(dur));
+    });
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(250));
 }
