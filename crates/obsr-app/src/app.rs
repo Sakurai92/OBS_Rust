@@ -164,6 +164,8 @@ struct App {
     always_on_top: bool,
     about_open: bool,
     hidden_to_tray: bool,
+    trans_props: Option<String>,
+    trans_rename: Option<(String, String)>,
     yt_was_streaming: bool,
     captions: extras::CaptionsState,
     tray: Option<extras::TrayHandle>,
@@ -244,6 +246,8 @@ impl App {
             always_on_top: false,
             about_open: false,
             hidden_to_tray: false,
+            trans_props: None,
+            trans_rename: None,
             yt_was_streaming: false,
             captions: Default::default(),
             tray: None,
@@ -1179,15 +1183,72 @@ impl App {
 
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         if self.studio() {
-            ui.columns(2, |cols| {
-                cols[0].label("プレビュー");
-                self.edit_preview(&mut cols[0]);
-                cols[1].label("番組");
-                self.program_view(&mut cols[1]);
+            // OBS: preview | transition controls | program
+            let avail = ui.available_size();
+            let mid = 120.0;
+            let w = ((avail.x - mid) / 2.0 - 8.0).max(50.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(egui::vec2(w, avail.y), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("プレビュー");
+                        self.edit_preview(ui);
+                    });
+                });
+                ui.allocate_ui(egui::vec2(mid, avail.y), |ui| {
+                    ui.vertical_centered(|ui| self.studio_center(ui, avail.y));
+                });
+                ui.allocate_ui(egui::vec2(w, avail.y), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("番組");
+                        self.program_view(ui);
+                    });
+                });
             });
             return;
         }
         self.edit_preview(ui);
+    }
+
+    /// Studio mode center column (OBSBasic::CreateProgramOptions): the
+    /// Transition button, quick transitions and the T-bar.
+    fn studio_center(&mut self, ui: &mut egui::Ui, h: f32) {
+        ui.add_space(h * 0.25);
+        if ui.add_sized([110.0, 28.0], egui::Button::new("トランジション")).clicked() {
+            let ps = self.engine.shared.collection.lock().current_scene.clone();
+            self.engine.transition_to(&ps);
+        }
+        ui.add_space(8.0);
+        ui.label("クイックトランジション");
+        for (name, label) in [("Cut", "カット"), ("Fade", "フェード (300ms)")] {
+            if ui.add_sized([110.0, 22.0], egui::Button::new(label)).clicked() {
+                let ps = self.engine.shared.collection.lock().current_scene.clone();
+                let prev = {
+                    let c = self.engine.shared.collection.lock();
+                    (c.current_transition.clone(), c.transition_duration_ms)
+                };
+                self.with_coll(|c| {
+                    c.current_transition = name.into();
+                    if name == "Fade" {
+                        c.transition_duration_ms = 300;
+                    }
+                });
+                self.engine.transition_to(&ps);
+                self.with_coll(|c| {
+                    c.current_transition = prev.0;
+                    c.transition_duration_ms = prev.1;
+                });
+            }
+        }
+        ui.add_space(8.0);
+        // T-bar (OBSBasic::tBar), vertical like OBS' horizontal-layout studio mode
+        let mut v = self.engine.tbar().unwrap_or(0.0);
+        let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).vertical().show_value(false));
+        if r.changed() {
+            self.engine.set_tbar(v);
+        }
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            self.engine.release_tbar();
+        }
     }
 
     fn set_studio(&mut self, studio: bool) {
@@ -1690,6 +1751,9 @@ impl App {
                 .clicked()
             {
                 self.remove_scene(&current);
+            }
+            if ui.small_button("⚙").on_hover_text("シーンフィルタを開く").clicked() {
+                self.filters_for = Some((current.clone(), 0));
             }
             if ui.small_button("▲").clicked() {
                 self.with_coll(|c| move_in(&mut c.scene_order, &current, -1));
@@ -2410,6 +2474,136 @@ impl App {
             });
     }
 
+    /// Transition properties / rename dialogs (transitions dock ⚙).
+    fn transition_windows(&mut self, ctx: &egui::Context) {
+        if let Some((old, mut name)) = self.trans_rename.clone() {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new("名前を変更").open(&mut open).collapsible(false).show(ctx, |ui| {
+                ui.text_edit_singleline(&mut name);
+                if ui.button("OK").clicked() {
+                    done = true;
+                }
+            });
+            if done {
+                let n = name.trim().to_string();
+                if !n.is_empty() && n != old {
+                    self.with_coll(|c| {
+                        if !c.transitions.iter().any(|t| t.name == n) {
+                            if let Some(t) = c.transitions.iter_mut().find(|t| t.name == old) {
+                                t.name = n.clone();
+                            }
+                            if c.current_transition == old {
+                                c.current_transition = n.clone();
+                            }
+                        }
+                    });
+                }
+                self.trans_rename = None;
+            } else if !open {
+                self.trans_rename = None;
+            } else {
+                self.trans_rename = Some((old, name));
+            }
+        }
+        let Some(cur) = self.trans_props.clone() else { return };
+        let mut open = true;
+        egui::Window::new(format!("'{cur}' のプロパティ"))
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let tsel = self
+                    .engine
+                    .shared
+                    .collection
+                    .lock()
+                    .transitions
+                    .iter()
+                    .find(|t| t.name == cur)
+                    .cloned();
+                if let Some(t) = tsel {
+                    let mut st = t.settings.clone();
+                    match t.id.as_str() {
+                        "swipe_transition" | "slide_transition" => {
+                            let d = st
+                                .get("direction")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("left")
+                                .to_string();
+                            egui::ComboBox::from_label("方向")
+                                .selected_text(&d)
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in [
+                                        ("left", "左"),
+                                        ("right", "右"),
+                                        ("up", "上"),
+                                        ("down", "下"),
+                                    ] {
+                                        if ui.selectable_label(d == v, l).clicked() {
+                                            st.insert("direction".into(), v.into());
+                                        }
+                                    }
+                                });
+                            if t.id == "swipe_transition" {
+                                let mut si = st
+                                    .get("swipe_in")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if ui.checkbox(&mut si, "スワイプイン").changed() {
+                                    st.insert("swipe_in".into(), si.into());
+                                }
+                            }
+                        }
+                        "fade_to_color_transition" => {
+                            let v = st
+                                .get("color")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0xFF000000) as u32;
+                            let mut c = Color32::from_rgb(
+                                (v & 0xff) as u8,
+                                (v >> 8 & 0xff) as u8,
+                                (v >> 16 & 0xff) as u8,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("色");
+                                if ui.color_edit_button_srgba(&mut c).changed() {
+                                    let [r, g, b, _] = c.to_srgba_unmultiplied();
+                                    st.insert(
+                                        "color".into(),
+                                        ((0xFF00_0000u32 | (b as u32) << 16 | (g as u32) << 8 | r as u32)
+                                            as i64)
+                                            .into(),
+                                    );
+                                }
+                            });
+                            let mut sp = st
+                                .get("switch_point")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(50);
+                            if ui
+                                .add(egui::Slider::new(&mut sp, 0..=100).text("切替点 (%)"))
+                                .changed()
+                            {
+                                st.insert("switch_point".into(), sp.into());
+                            }
+                        }
+                        _ => {}
+                    }
+                    if st != t.settings {
+                        let n = t.name.clone();
+                        self.with_coll(|c| {
+                            if let Some(x) = c.transitions.iter_mut().find(|x| x.name == n) {
+                                x.settings = st;
+                            }
+                        });
+                    }
+                }
+            });
+        if !open {
+            self.trans_props = None;
+        }
+    }
+
     fn transitions_dock(&mut self, ui: &mut egui::Ui) {
         ui.strong("シーントランジション");
         let (mut cur, mut dur) = {
@@ -2442,160 +2636,58 @@ impl App {
                     }
                 }
             });
-        ui.menu_button("＋ トランジションを追加", |ui| {
-            for (id, l) in [
-                ("swipe_transition", "スワイプ"),
-                ("slide_transition", "スライド"),
-                ("fade_to_color_transition", "色へフェード"),
-                ("wipe_transition", "ルマワイプ"),
-                ("obs_stinger_transition", "スティンガー"),
-            ] {
-                if ui.button(l).clicked() {
-                    let mut name = l.to_string();
-                    let mut k = 2;
-                    while custom.contains(&name) {
-                        name = format!("{l} {k}");
-                        k += 1;
-                    }
-                    let n2 = name.clone();
-                    self.with_coll(|c| {
-                        c.transitions.push(obsr_core::collection::Transition {
-                            id: id.into(),
-                            name: n2,
-                            settings: Default::default(),
-                        })
-                    });
-                    cur = name;
-                    ui.close();
-                }
-            }
-        });
-        let tsel = self
-            .engine
-            .shared
-            .collection
-            .lock()
-            .transitions
-            .iter()
-            .find(|t| t.name == cur)
-            .cloned();
-        if let Some(t) = tsel {
-            let mut st = t.settings.clone();
-            match t.id.as_str() {
-                "swipe_transition" | "slide_transition" => {
-                    let d = st
-                        .get("direction")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("left")
-                        .to_string();
-                    egui::ComboBox::from_label("方向")
-                        .selected_text(&d)
-                        .show_ui(ui, |ui| {
-                            for (v, l) in [
-                                ("left", "左"),
-                                ("right", "右"),
-                                ("up", "上"),
-                                ("down", "下"),
-                            ] {
-                                if ui.selectable_label(d == v, l).clicked() {
-                                    st.insert("direction".into(), v.into());
-                                }
-                            }
+        ui.horizontal(|ui| {
+            ui.menu_button("＋", |ui| {
+                for (id, l) in [
+                    ("swipe_transition", "スワイプ"),
+                    ("slide_transition", "スライド"),
+                    ("fade_to_color_transition", "色へフェード"),
+                    ("wipe_transition", "ルマワイプ"),
+                    ("obs_stinger_transition", "スティンガー"),
+                ] {
+                    if ui.button(l).clicked() {
+                        let mut name = l.to_string();
+                        let mut k = 2;
+                        while custom.contains(&name) {
+                            name = format!("{l} {k}");
+                            k += 1;
+                        }
+                        let n2 = name.clone();
+                        self.with_coll(|c| {
+                            c.transitions.push(obsr_core::collection::Transition {
+                                id: id.into(),
+                                name: n2,
+                                settings: Default::default(),
+                            })
                         });
-                    if t.id == "swipe_transition" {
-                        let mut si = st
-                            .get("swipe_in")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        if ui.checkbox(&mut si, "スワイプイン").changed() {
-                            st.insert("swipe_in".into(), si.into());
-                        }
+                        cur = name;
+                        ui.close();
                     }
                 }
-                "fade_to_color_transition" => {
-                    let v = st
-                        .get("color")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0xFF000000) as u32;
-                    let mut c = Color32::from_rgb(
-                        (v & 0xff) as u8,
-                        (v >> 8 & 0xff) as u8,
-                        (v >> 16 & 0xff) as u8,
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label("色");
-                        if ui.color_edit_button_srgba(&mut c).changed() {
-                            let [r, g, b, _] = c.to_srgba_unmultiplied();
-                            st.insert(
-                                "color".into(),
-                                ((0xFF00_0000u32 | (b as u32) << 16 | (g as u32) << 8 | r as u32)
-                                    as i64)
-                                    .into(),
-                            );
-                        }
-                    });
-                    let mut sp = st
-                        .get("switch_point")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(50);
-                    if ui
-                        .add(egui::Slider::new(&mut sp, 0..=100).text("切替点 (%)"))
-                        .changed()
-                    {
-                        st.insert("switch_point".into(), sp.into());
-                    }
-                }
-                _ => {}
+            });
+            let builtin = cur == "Fade" || cur == "Cut";
+            if ui
+                .add_enabled(!builtin, egui::Button::new("－"))
+                .on_hover_text("トランジションを削除")
+                .clicked()
+            {
+                let n = cur.clone();
+                self.with_coll(|c| c.transitions.retain(|t| t.name != n));
+                cur = "Fade".into();
             }
-            if st != t.settings {
-                let n = t.name.clone();
-                self.with_coll(|c| {
-                    if let Some(x) = c.transitions.iter_mut().find(|x| x.name == n) {
-                        x.settings = st;
+            ui.add_enabled_ui(!builtin, |ui| {
+                ui.menu_button("⚙", |ui| {
+                    if ui.button("名前を変更").clicked() {
+                        self.trans_rename = Some((cur.clone(), cur.clone()));
+                        ui.close();
+                    }
+                    if ui.button("プロパティ").clicked() {
+                        self.trans_props = Some(cur.clone());
+                        ui.close();
                     }
                 });
-            }
-        }
-        // virtual camera (OBSBasic::VCamButtonClicked)
-        let vc = self.engine.virtualcam_active();
-        if ui
-            .add_sized(
-                [ui.available_width(), 0.0],
-                egui::Button::new(if vc {
-                    "仮想カメラ停止"
-                } else {
-                    "仮想カメラ開始"
-                })
-                .selected(vc),
-            )
-            .clicked()
-        {
-            self.toggle_vcam();
-        }
-        // studio mode (OBSBasic::SetPreviewProgramMode)
-        let mut studio = self.studio();
-        if ui.toggle_value(&mut studio, "スタジオモード").changed() {
-            self.set_studio(studio);
-        }
-        if studio && ui.button("トランジション ▶").clicked() {
-            let ps = self.engine.shared.collection.lock().current_scene.clone();
-            self.engine.transition_to(&ps);
-        }
-        if studio {
-            // T-bar (OBSBasic::tBar)
-            let mut v = self.engine.tbar().unwrap_or(0.0);
-            let r = ui.add(
-                egui::Slider::new(&mut v, 0.0..=1.0)
-                    .show_value(false)
-                    .text("Tバー"),
-            );
-            if r.changed() {
-                self.engine.set_tbar(v);
-            }
-            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                self.engine.release_tbar();
-            }
-        }
+            });
+        });
         ui.horizontal(|ui| {
             ui.label("期間");
             ui.add(
@@ -2690,6 +2782,21 @@ impl App {
                 self.save_replay();
             }
         });
+        // OBS order: virtual camera, studio mode, settings, exit
+        let vc = self.engine.virtualcam_active();
+        if ui
+            .add_sized([w, 26.0], egui::Button::new(if vc { "仮想カメラ停止" } else { "仮想カメラ開始" }).selected(vc))
+            .clicked()
+        {
+            self.toggle_vcam();
+        }
+        let studio = self.studio();
+        if ui
+            .add_sized([w, 26.0], egui::Button::new("スタジオモード").selected(studio))
+            .clicked()
+        {
+            self.set_studio(!studio);
+        }
         if ui.add_sized([w, 26.0], egui::Button::new("設定")).clicked() {
             self.open_settings();
         }
@@ -4049,6 +4156,7 @@ impl eframe::App for App {
         self.remux_window(&ctx);
         self.missing_files_window(&ctx);
         self.about_window(&ctx);
+        self.transition_windows(&ctx);
         self.captions_window(&ctx);
         self.tray_tick(&ctx);
         self.youtube_tick(&ctx);
