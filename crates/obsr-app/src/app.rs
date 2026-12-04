@@ -5,6 +5,8 @@ mod edit;
 mod filters_ui;
 mod frontend;
 mod general;
+mod extras;
+use extras::tr;
 mod interact;
 mod menus;
 mod missing;
@@ -161,6 +163,9 @@ struct App {
     menu_confirm: Option<menus::Confirm>,
     always_on_top: bool,
     about_open: bool,
+    hidden_to_tray: bool,
+    captions: extras::CaptionsState,
+    tray: Option<extras::TrayHandle>,
     title: String,
     dock_gen: u32,
     drag: Option<Drag>,
@@ -237,6 +242,9 @@ impl App {
             menu_confirm: None,
             always_on_top: false,
             about_open: false,
+            hidden_to_tray: false,
+            captions: Default::default(),
+            tray: None,
             title: String::new(),
             dock_gen: 0,
             drag: None,
@@ -1029,20 +1037,24 @@ impl App {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("ファイル(F)", |ui| self.file_menu(ui));
-            ui.menu_button("編集(E)", |ui| self.edit_menu(ui));
-            ui.menu_button("表示(V)", |ui| self.view_menu(ui));
-            ui.menu_button("ドック(D)", |ui| self.docks_top_menu(ui));
-            ui.menu_button("プロファイル(P)", |ui| self.profile_menu(ui));
-            ui.menu_button("シーンコレクション(S)", |ui| {
+            ui.menu_button(tr("ファイル(F)"), |ui| self.file_menu(ui));
+            ui.menu_button(tr("編集(E)"), |ui| self.edit_menu(ui));
+            ui.menu_button(tr("表示(V)"), |ui| self.view_menu(ui));
+            ui.menu_button(tr("ドック(D)"), |ui| self.docks_top_menu(ui));
+            ui.menu_button(tr("プロファイル(P)"), |ui| self.profile_menu(ui));
+            ui.menu_button(tr("シーンコレクション(S)"), |ui| {
                 self.collection_menu(ui)
             });
             // OBS order: wizard, then frontend-tools / plugin entries
-            ui.menu_button("ツール(T)", |ui| {
+            ui.menu_button(tr("ツール(T)"), |ui| {
                 if ui.button("自動構成ウィザード").clicked() {
                     let p = self.engine.shared.profile.lock();
                     self.wizard = Some(wizard::Wizard::new((p.base_width, p.base_height)));
                     drop(p);
+                    ui.close();
+                }
+                if ui.button(tr("字幕 (実験的)")).clicked() {
+                    self.captions.open = true;
                     ui.close();
                 }
                 ui.separator();
@@ -1064,7 +1076,7 @@ impl App {
                     ui.close();
                 }
             });
-            ui.menu_button("ヘルプ(H)", |ui| self.help_menu(ui));
+            ui.menu_button(tr("ヘルプ(H)"), |ui| self.help_menu(ui));
         });
     }
 
@@ -2537,19 +2549,7 @@ impl App {
             )
             .clicked()
         {
-            if vc {
-                self.engine.stop_virtualcam();
-            } else {
-                // first start: register the module (UAC), like OBS
-                if !obsr_win::virtualcam::module_installed() {
-                    if let Err(e) = obsr_win::virtualcam::install_module() {
-                        self.msg(format!("仮想カメラをインストールできません: {e}"));
-                    }
-                }
-                if let Err(e) = self.engine.start_virtualcam() {
-                    self.msg(format!("仮想カメラを開始できません: {e}"));
-                }
-            }
+            self.toggle_vcam();
         }
         // studio mode (OBSBasic::SetPreviewProgramMode)
         let mut studio = self.studio();
@@ -2668,11 +2668,27 @@ impl App {
                 self.save_replay();
             }
         });
-        if ui.add_sized([w, 26.0], egui::Button::new("設定")).clicked() {
+        if ui.add_sized([w, 26.0], egui::Button::new(tr("設定"))).clicked() {
             self.open_settings();
         }
-        if ui.add_sized([w, 26.0], egui::Button::new("終了")).clicked() {
+        if ui.add_sized([w, 26.0], egui::Button::new(tr("終了"))).clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn toggle_vcam(&mut self) {
+        if self.engine.virtualcam_active() {
+            self.engine.stop_virtualcam();
+        } else {
+            // first start: register the module (UAC), like OBS
+            if !obsr_win::virtualcam::module_installed() {
+                if let Err(e) = obsr_win::virtualcam::install_module() {
+                    self.msg(format!("仮想カメラをインストールできません: {e}"));
+                }
+            }
+            if let Err(e) = self.engine.start_virtualcam() {
+                self.msg(format!("仮想カメラを開始できません: {e}"));
+            }
         }
     }
 
@@ -3401,6 +3417,24 @@ impl App {
                                 ui.checkbox(&mut g.confirm_on_exit, "配信・録画中の終了時に確認する");
                             });
                             ui.end_row();
+                            ui.label("言語");
+                            egui::ComboBox::from_id_salt("lang")
+                                .selected_text(extras::LANGS.iter().find(|l| l.0 == g.language).map(|l| l.1).unwrap_or("日本語"))
+                                .show_ui(ui, |ui| {
+                                    for (id, l) in extras::LANGS {
+                                        ui.selectable_value(&mut g.language, id.to_string(), *l);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("システムトレイ");
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut g.sys_tray_enabled, "有効");
+                                ui.add_enabled_ui(g.sys_tray_enabled, |ui| {
+                                    ui.checkbox(&mut g.sys_tray_when_started, "起動時にトレイへ最小化");
+                                    ui.checkbox(&mut g.sys_tray_minimize, "最小化時にタスクバーではなくトレイに格納");
+                                });
+                            });
+                            ui.end_row();
                             ui.label("スナップ");
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.snapping_enabled, "ソースの配置をスナップ");
@@ -3993,6 +4027,8 @@ impl eframe::App for App {
         self.remux_window(&ctx);
         self.missing_files_window(&ctx);
         self.about_window(&ctx);
+        self.captions_window(&ctx);
+        self.tray_tick(&ctx);
         self.title_tick(&ctx);
         if self
             .engine

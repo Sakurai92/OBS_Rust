@@ -30,6 +30,10 @@ pub mod game_capture;
 #[cfg(windows)]
 pub mod hotkeys;
 #[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
+pub mod captions;
+#[cfg(windows)]
 pub mod image;
 #[cfg(windows)]
 pub mod mf_capture;
