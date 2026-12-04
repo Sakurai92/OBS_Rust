@@ -76,34 +76,219 @@ pub fn devices() -> Vec<Device> {
         .collect()
 }
 
-/// Requested mode: (width, height, frame interval in 100 ns) or device default.
+/// Requested mode, from win-dshow's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Mode {
     pub size: Option<(u32, u32)>,
+    /// frame interval in 100 ns; None = highest
     pub interval_100ns: Option<i64>,
+    /// win-dshow VideoFormat (0 = any)
+    pub format: i64,
+    pub flip: bool,
+    /// "color_space": 0 default, 601, 709 (others as default)
+    pub matrix: i64,
+    /// "color_range": 0 default, 1 partial, 2 full
+    pub range: i64,
+}
+
+/// win-dshow VideoFormat values and the matching Media Foundation subtypes.
+pub const VIDEO_FORMATS: &[(i64, &str)] = &[
+    (0, "Any"),
+    (100, "ARGB"),
+    (101, "XRGB"),
+    (200, "I420"),
+    (201, "NV12"),
+    (202, "YV12"),
+    (203, "Y800"),
+    (204, "P010"),
+    (300, "YVYU"),
+    (301, "YUY2"),
+    (302, "UYVY"),
+    (303, "HDYC"),
+    (400, "MJPEG"),
+    (401, "H264"),
+    (402, "HEVC"),
+];
+
+fn subtype_of(format: i64) -> Option<GUID> {
+    Some(match format {
+        100 => MFVideoFormat_ARGB32,
+        101 => MFVideoFormat_RGB32,
+        200 => MFVideoFormat_I420,
+        201 => MFVideoFormat_NV12,
+        202 => MFVideoFormat_YV12,
+        203 => MFVideoFormat_L8,
+        204 => MFVideoFormat_P010,
+        300 => MFVideoFormat_YVYU,
+        301 => MFVideoFormat_YUY2,
+        302 | 303 => MFVideoFormat_UYVY,
+        400 => MFVideoFormat_MJPG,
+        401 => MFVideoFormat_H264,
+        402 => MFVideoFormat_HEVC,
+        _ => return None,
+    })
+}
+
+fn format_of(sub: &GUID) -> i64 {
+    VIDEO_FORMATS
+        .iter()
+        .map(|(f, _)| *f)
+        .find(|f| subtype_of(*f).as_ref() == Some(sub))
+        .unwrap_or(1)
 }
 
 impl Mode {
     /// OBS dshow settings: res_type 1 = custom, "resolution" "WxH",
-    /// "frame_interval" (100 ns units, -1 = highest/any).
+    /// "frame_interval" (100 ns; -1 = match output FPS, 0 = highest),
+    /// "video_format", "flip_vertically", "color_space", "color_range".
+    /// `output_interval` is the canvas frame interval for FPS matching.
     pub fn from_settings(s: &serde_json::Map<String, serde_json::Value>) -> Self {
-        if s.get("res_type").and_then(|v| v.as_i64()).unwrap_or(0) != 1 {
-            return Self::default();
+        Self::from_settings_fps(s, 333_333)
+    }
+
+    pub fn from_settings_fps(
+        s: &serde_json::Map<String, serde_json::Value>,
+        output_interval: i64,
+    ) -> Self {
+        let i = |k: &str| s.get(k).and_then(|v| v.as_i64());
+        let mut m = Self {
+            flip: s
+                .get("flip_vertically")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            matrix: match s
+                .get("color_space")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+            {
+                "601" => 601,
+                "709" => 709,
+                _ => 0,
+            },
+            range: match s
+                .get("color_range")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+            {
+                "partial" => 1,
+                "full" => 2,
+                _ => 0,
+            },
+            ..Self::default()
+        };
+        if i("res_type").unwrap_or(0) != 1 {
+            return m;
         }
-        let size = s
+        m.size = s
             .get("resolution")
             .and_then(|v| v.as_str())
             .and_then(|r| r.split_once('x'))
             .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)));
-        let interval_100ns = s
-            .get("frame_interval")
-            .and_then(|v| v.as_i64())
-            .filter(|v| *v > 0);
-        Self {
-            size,
-            interval_100ns,
+        m.interval_100ns = match i("frame_interval").unwrap_or(-1) {
+            -1 => Some(output_interval),
+            v if v > 0 => Some(v),
+            _ => None,
+        };
+        m.format = i("video_format").unwrap_or(0);
+        m
+    }
+}
+
+/// A native mode a device offers: (width, height, interval 100 ns, format).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceMode {
+    pub width: u32,
+    pub height: u32,
+    pub interval_100ns: i64,
+    pub format: i64,
+}
+
+fn pick_activate(id: &str) -> windows::core::Result<IMFActivate> {
+    let (name, path) = id.split_once(':').unwrap_or((id, ""));
+    let list = activates()?;
+    let i = list
+        .iter()
+        .position(|a| {
+            !path.is_empty()
+                && string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
+                    .eq_ignore_ascii_case(path)
+        })
+        .or_else(|| {
+            list.iter()
+                .position(|a| string(a, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) == name)
+        })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+    Ok(list[i].clone())
+}
+
+fn native_modes(reader: &IMFSourceReader) -> Vec<(DeviceMode, IMFMediaType)> {
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let mut out = Vec::new();
+    let mut i = 0;
+    unsafe {
+        while let Ok(t) = reader.GetNativeMediaType(stream, i) {
+            i += 1;
+            let sz = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+            let fr = t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+            let (n, d) = ((fr >> 32) as i64, (fr as u32).max(1) as i64);
+            let sub = t.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+            out.push((
+                DeviceMode {
+                    width: (sz >> 32) as u32,
+                    height: sz as u32,
+                    interval_100ns: if n > 0 { 10_000_000 * d / n } else { 0 },
+                    format: format_of(&sub),
+                },
+                t,
+            ));
         }
     }
+    out
+}
+
+/// Modes a device offers (for the Resolution / FPS / Video Format lists).
+pub fn device_modes(id: &str) -> Vec<DeviceMode> {
+    startup();
+    (|| -> windows::core::Result<Vec<DeviceMode>> {
+        let a = pick_activate(id)?;
+        unsafe {
+            let src: IMFMediaSource = a.ActivateObject()?;
+            let reader = MFCreateSourceReaderFromMediaSource(&src, None)?;
+            let m = native_modes(&reader).into_iter().map(|(m, _)| m).collect();
+            let _ = src.Shutdown();
+            Ok(m)
+        }
+    })()
+    .unwrap_or_default()
+}
+
+/// Pick the native mode closest to the request (exact size and format when
+/// given, then nearest frame interval / highest fps).
+pub fn best_mode(modes: &[DeviceMode], mode: &Mode) -> Option<usize> {
+    let mut best: Option<(i64, usize)> = None;
+    for (i, m) in modes.iter().enumerate() {
+        if let Some(s) = mode.size {
+            if s != (m.width, m.height) {
+                continue;
+            }
+        }
+        if mode.format != 0 && mode.format != m.format {
+            continue;
+        }
+        let interval = if m.interval_100ns > 0 {
+            m.interval_100ns
+        } else {
+            i64::MAX / 4
+        };
+        let score = match mode.interval_100ns {
+            Some(want) => (interval - want).abs(),
+            None => interval,
+        };
+        if best.map(|(b, _)| score < b).unwrap_or(true) {
+            best = Some((score, i));
+        }
+    }
+    best.map(|(_, i)| i)
 }
 
 pub struct MfVideoIn {
@@ -116,20 +301,7 @@ pub struct MfVideoIn {
 
 fn open_reader(id: &str, mode: Mode) -> windows::core::Result<IMFSourceReader> {
     // "Friendly Name:path": match the path, then the name
-    let (name, path) = id.split_once(':').unwrap_or((id, ""));
-    let list = activates()?;
-    let pick = list
-        .iter()
-        .find(|a| {
-            !path.is_empty()
-                && string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
-                    .eq_ignore_ascii_case(path)
-        })
-        .or_else(|| {
-            list.iter()
-                .find(|a| string(a, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) == name)
-        })
-        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+    let pick = pick_activate(id)?;
     unsafe {
         let src: IMFMediaSource = pick.ActivateObject()?;
         let mut attr = None;
@@ -138,32 +310,36 @@ fn open_reader(id: &str, mode: Mode) -> windows::core::Result<IMFSourceReader> {
         attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
         let reader = MFCreateSourceReaderFromMediaSource(&src, &attr)?;
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        // pick the native type matching the requested resolution / fps
-        if mode.size.is_some() || mode.interval_100ns.is_some() {
-            let mut best: Option<(i64, IMFMediaType)> = None;
-            let mut i = 0;
-            while let Ok(t) = reader.GetNativeMediaType(stream, i) {
-                i += 1;
-                let sz = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                let (w, h) = ((sz >> 32) as u32, sz as u32);
-                if let Some(s) = mode.size {
-                    if s != (w, h) {
-                        continue;
+        // pick the native type matching the requested resolution / fps / format
+        if mode.size.is_some() || mode.interval_100ns.is_some() || mode.format != 0 {
+            let natives = native_modes(&reader);
+            let list: Vec<DeviceMode> = natives.iter().map(|(m, _)| m.clone()).collect();
+            if let Some(i) = best_mode(&list, &mode) {
+                let t = &natives[i].1;
+                // color space / range override (win-dshow color_space / color_range)
+                match mode.matrix {
+                    601 => {
+                        let _ =
+                            t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
                     }
+                    709 => {
+                        let _ =
+                            t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                    }
+                    _ => {}
                 }
-                let fr = t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
-                let (n, d) = ((fr >> 32) as i64, (fr as u32).max(1) as i64);
-                let interval = if n > 0 { 10_000_000 * d / n } else { i64::MAX };
-                let score = match mode.interval_100ns {
-                    Some(want) => (interval - want).abs(),
-                    None => interval, // highest fps
-                };
-                if best.as_ref().map(|(b, _)| score < *b).unwrap_or(true) {
-                    best = Some((score, t));
+                match mode.range {
+                    1 => {
+                        let _ =
+                            t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                    }
+                    2 => {
+                        let _ =
+                            t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+                    }
+                    _ => {}
                 }
-            }
-            if let Some((_, t)) = best {
-                let _ = reader.SetCurrentMediaType(stream, None, &t);
+                let _ = reader.SetCurrentMediaType(stream, None, t);
             }
         }
         let out = MFCreateMediaType()?;
@@ -220,6 +396,7 @@ pub(crate) fn sample_bgra(
 }
 
 fn read_loop(
+    flip: bool,
     reader: IMFSourceReader,
     frame: &Mutex<Option<VideoFrame>>,
     serial: &AtomicU64,
@@ -239,7 +416,15 @@ fn read_loop(
             break;
         }
         let Some(sample) = sample else { continue };
-        let bgra = sample_bgra(&sample, &cur, w, h)?;
+        let mut bgra = sample_bgra(&sample, &cur, w, h)?;
+        if flip {
+            // win-dshow "Flip Vertically"
+            let row = (w * 4) as usize;
+            for y in 0..h as usize / 2 {
+                let (a, b) = bgra.split_at_mut((h as usize - 1 - y) * row);
+                a[y * row..y * row + row].swap_with_slice(&mut b[..row]);
+            }
+        }
         *frame.lock() = Some(VideoFrame {
             width: w,
             height: h,
@@ -264,7 +449,7 @@ impl MfVideoIn {
                 startup();
                 match open_reader(&id, mode) {
                     Ok(r) => {
-                        if let Err(e) = read_loop(r, &f2, &s2, &st2) {
+                        if let Err(e) = read_loop(mode.flip, r, &f2, &s2, &st2) {
                             log::warn!("video capture device '{id}': {e}");
                         }
                     }
@@ -355,4 +540,91 @@ mod tests {
         let d = devices();
         eprintln!("video capture devices: {d:?}");
     }
+}
+
+/// win-dshow "Configure Video": the device filter's own property pages
+/// (ISpecifyPropertyPages + OleCreatePropertyFrame). Runs on its own STA
+/// thread; the dialog is modal to that thread only.
+pub fn configure_dialog(device_id: &str) {
+    let id = device_id.to_string();
+    let _ = std::thread::Builder::new()
+        .name("dshow: configure".into())
+        .spawn(move || {
+            use windows::core::BSTR;
+            use windows::core::VARIANT;
+            use windows::Win32::Media::DirectShow::*;
+            use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
+            use windows::Win32::System::Com::*;
+            use windows::Win32::System::Ole::ISpecifyPropertyPages;
+            use windows::Win32::System::Ole::OleCreatePropertyFrame;
+            let (name, path) = id.split_once(':').unwrap_or((&id, ""));
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let r = (|| -> windows::core::Result<()> {
+                    let de: ICreateDevEnum =
+                        CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)?;
+                    let mut en = None;
+                    de.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut en, 0)?;
+                    let Some(en) = en else { return Ok(()) };
+                    let read = |bag: &IPropertyBag, k: &str| -> String {
+                        let mut v = VARIANT::default();
+                        let key = windows::core::HSTRING::from(k);
+                        if bag.Read(&key, &mut v, None).is_ok() {
+                            if let Ok(b) = BSTR::try_from(&v) {
+                                return b.to_string();
+                            }
+                        }
+                        String::new()
+                    };
+                    let mut found: Option<IMoniker> = None;
+                    let mut first_by_name: Option<IMoniker> = None;
+                    loop {
+                        let mut m = [None];
+                        if en.Next(&mut m, None).is_err() {
+                            break;
+                        }
+                        let Some(m) = m[0].take() else { break };
+                        let Ok(bag) = m.BindToStorage::<_, _, IPropertyBag>(None, None) else {
+                            continue;
+                        };
+                        let fname = read(&bag, "FriendlyName");
+                        let dpath = read(&bag, "DevicePath");
+                        if !path.is_empty() && dpath.eq_ignore_ascii_case(path) {
+                            found = Some(m);
+                            break;
+                        }
+                        if fname == name && first_by_name.is_none() {
+                            first_by_name = Some(m);
+                        }
+                    }
+                    let Some(m) = found.or(first_by_name) else {
+                        return Ok(());
+                    };
+                    let filter: IBaseFilter = m.BindToObject(None, None)?;
+                    let pages: ISpecifyPropertyPages = filter.cast()?;
+                    let cauuid = pages.GetPages()?;
+                    let unk: windows::core::IUnknown = filter.cast()?;
+                    let title = windows::core::HSTRING::from(name);
+                    let r = OleCreatePropertyFrame(
+                        windows::Win32::Foundation::HWND::default(),
+                        0,
+                        0,
+                        &title,
+                        1,
+                        &Some(unk),
+                        cauuid.cElems,
+                        cauuid.pElems,
+                        0,
+                        0,
+                        None,
+                    );
+                    CoTaskMemFree(Some(cauuid.pElems as _));
+                    r
+                })();
+                if let Err(e) = r {
+                    log::warn!("dshow configure '{id}': {e}");
+                }
+                CoUninitialize();
+            }
+        });
 }

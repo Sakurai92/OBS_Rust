@@ -306,15 +306,47 @@ pub fn deinterlace_filter(mode: i64, field_order: i64) -> Option<String> {
 }
 
 /// Audio input for a dshow device's paired audio (OBS "audio_device_id").
-pub fn dshow_audio_args(s: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<String>> {
-    let dev = s
-        .get("audio_device_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let name = dev.split(':').next().unwrap_or("");
-    if name.is_empty() {
+/// Audio device name of a dshow_input (win-dshow): none when the audio is
+/// sent to the desktop instead of captured ("audio_output_mode" != 0), the
+/// custom device when "use_custom_audio_device", else the video device's own.
+pub fn dshow_audio_name(s: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let st = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    if s.get("audio_output_mode")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        != 0
+    {
         return None;
     }
+    // older settings without the flag but with a device chosen: custom
+    let custom = s
+        .get("use_custom_audio_device")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!st("audio_device_id").is_empty());
+    let dev = if custom {
+        st("audio_device_id")
+    } else {
+        st("video_device_id")
+    };
+    let name = dev.split(':').next().unwrap_or("").to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn dshow_audio_choice() {
+    let m = |v: serde_json::Value| v.as_object().unwrap().clone();
+    let base = serde_json::json!({"video_device_id": "Cam:p", "audio_device_id": "Mic:"});
+    assert_eq!(dshow_audio_name(&m(base.clone())).as_deref(), Some("Mic"));
+    let mut b = base.clone();
+    b["use_custom_audio_device"] = false.into();
+    assert_eq!(dshow_audio_name(&m(b.clone())).as_deref(), Some("Cam"));
+    b["audio_output_mode"] = 1.into();
+    assert_eq!(dshow_audio_name(&m(b)), None);
+}
+
+pub fn dshow_audio_args(s: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<String>> {
+    let name = dshow_audio_name(s)?;
     Some(vec![
         "-f".into(),
         "dshow".into(),

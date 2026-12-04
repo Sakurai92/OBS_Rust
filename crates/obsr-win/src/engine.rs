@@ -1530,10 +1530,26 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             // ffmpeg-decoded inputs: only while shown (OBS "active")
             media_check += 1;
             if media_check % 15 == 1 {
+                let out_interval = {
+                    let p = shared.profile.lock();
+                    10_000_000 * p.fps_den.max(1) as i64 / p.fps_num.max(1) as i64
+                };
                 let wanted: Vec<(String, Vec<String>)> = {
                     let c = shared.collection.lock();
-                    active_audio_sources(&c)
-                        .into_iter()
+                    let mut list = active_audio_sources(&c);
+                    // win-dshow keeps the device open while the source exists
+                    // unless "Deactivate when not showing" is checked
+                    for s in &c.sources {
+                        if s.id == "dshow_input"
+                            && !s
+                                .setting_bool("deactivate_when_not_showing")
+                                .unwrap_or(false)
+                            && !list.iter().any(|x| x.name == s.name)
+                        {
+                            list.push(s.clone());
+                        }
+                    }
+                    list.into_iter()
                         .filter(|s| s.id == "ffmpeg_source" || s.id == "dshow_input")
                         .filter_map(|s| {
                             if s.id == "dshow_input" {
@@ -1543,7 +1559,10 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                 if dev.is_empty() {
                                     return None;
                                 }
-                                let m = crate::mf_capture::Mode::from_settings(&s.settings);
+                                let m = crate::mf_capture::Mode::from_settings_fps(
+                                    &s.settings,
+                                    out_interval,
+                                );
                                 return Some((
                                     s.name,
                                     vec![
@@ -1585,9 +1604,15 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         && args.first().map(|a| a.as_str()) == Some(crate::mf_capture::MF_MARK)
                     {
                         let mode = {
+                            let iv = {
+                                let p = shared.profile.lock();
+                                10_000_000 * p.fps_den.max(1) as i64 / p.fps_num.max(1) as i64
+                            };
                             let c = shared.collection.lock();
                             c.source(name)
-                                .map(|s| crate::mf_capture::Mode::from_settings(&s.settings))
+                                .map(|s| {
+                                    crate::mf_capture::Mode::from_settings_fps(&s.settings, iv)
+                                })
                                 .unwrap_or_default()
                         };
                         let v = crate::mf_capture::MfVideoIn::start(&args[1], mode);
@@ -2397,11 +2422,7 @@ fn dshow_endpoint(s: &obsr_core::Source) -> Option<String> {
     use std::sync::OnceLock;
     static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, Option<String>)>>> =
         OnceLock::new();
-    let dev = s.setting_str("audio_device_id").unwrap_or("");
-    let name = dev.split(':').next().unwrap_or("").to_string();
-    if name.is_empty() {
-        return None;
-    }
+    let name = crate::ffmpeg_in::dshow_audio_name(&s.settings)?;
     let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((t, v)) = c.lock().get(&name) {
         if t.elapsed().as_secs() < 10 {

@@ -173,6 +173,8 @@ struct App {
     out_devices: Vec<wasapi::AudioDevice>,
     /// DirectShow (video, audio) device names
     dshow: (Vec<String>, Vec<String>),
+    /// device id -> native modes (win-dshow resolution / FPS / format lists)
+    dshow_modes: std::collections::HashMap<String, Vec<obsr_win::mf_capture::DeviceMode>>,
     fader: FaderType,
     last_rec_path: Option<std::path::PathBuf>,
     general: general::GeneralSettings,
@@ -230,6 +232,7 @@ impl App {
             in_devices: Vec::new(),
             out_devices: Vec::new(),
             dshow: (Vec::new(), Vec::new()),
+            dshow_modes: Default::default(),
             fader: FaderType::Cubic,
             last_rec_path: None,
             general: general::GeneralSettings::load(),
@@ -3050,7 +3053,22 @@ impl App {
                     text_props(ui, &mut s);
                 }
                 "dshow_input" => {
-                    for (key, label, list) in [("video_device_id", "デバイス", &self.dshow.0), ("audio_device_id", "音声デバイス", &self.dshow.1)] {
+                    let s = &mut s;
+                    let gb = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                    let gi = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: i64| s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+                    let gs = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+                    let combo = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, key: &str, label: &str, items: &[(serde_json::Value, String)], def: serde_json::Value| {
+                        let cur = s.get(key).cloned().unwrap_or(def);
+                        let shown = items.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone()).unwrap_or_default();
+                        egui::ComboBox::from_label(label).selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                            for (v, l) in items {
+                                if ui.selectable_label(*v == cur, l).clicked() {
+                                    s.insert(key.into(), v.clone());
+                                }
+                            }
+                        });
+                    };
+                    let pick_dev = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, key: &str, label: &str, list: &Vec<String>| {
                         let cur = s.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let shown = cur.split(':').next().unwrap_or("").to_string();
                         egui::ComboBox::from_label(label).selected_text(if shown.is_empty() { "（なし）".to_string() } else { shown.clone() }).width(300.0).show_ui(ui, |ui| {
@@ -3066,19 +3084,82 @@ impl App {
                                 }
                             }
                         });
+                    };
+                    pick_dev(ui, s, "video_device_id", "デバイス", &self.dshow.0);
+                    let dev = gs(s, "video_device_id", "");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!dev.is_empty(), egui::Button::new("ビデオの設定")).clicked() {
+                            obsr_win::mf_capture::configure_dialog(&dev);
+                        }
+                    });
+                    let mut deact = gb(s, "deactivate_when_not_showing", false);
+                    if ui.checkbox(&mut deact, "表示されていないときに非アクティブにする").changed() {
+                        s.insert("deactivate_when_not_showing".into(), deact.into());
                     }
-                    let mut custom = s.get("res_type").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
-                    if ui.checkbox(&mut custom, "解像度を指定").changed() {
-                        s.insert("res_type".into(), (custom as i64).into());
-                    }
-                    if custom {
-                        let mut r = s.get("resolution").and_then(|v| v.as_str()).unwrap_or("1920x1080").to_string();
+                    combo(ui, s, "res_type", "解像度/FPS タイプ", &[(0.into(), "デバイスの既定値".into()), (1.into(), "カスタム".into())], 0.into());
+                    if gi(s, "res_type", 0) == 1 {
+                        if !dev.is_empty() && !self.dshow_modes.contains_key(&dev) {
+                            self.dshow_modes.insert(dev.clone(), obsr_win::mf_capture::device_modes(&dev));
+                        }
+                        let modes = self.dshow_modes.get(&dev).cloned().unwrap_or_default();
+                        let mut sizes: Vec<(u32, u32)> = modes.iter().map(|m| (m.width, m.height)).collect();
+                        sizes.sort_by(|a, b| (b.0 * b.1).cmp(&(a.0 * a.1)));
+                        sizes.dedup();
+                        let mut r = gs(s, "resolution", "1920x1080");
                         ui.horizontal(|ui| {
                             ui.label("解像度");
-                            if ui.text_edit_singleline(&mut r).changed() {
-                                s.insert("resolution".into(), r.into());
+                            if ui.add(egui::TextEdit::singleline(&mut r).desired_width(110.0)).changed() {
+                                s.insert("resolution".into(), r.clone().into());
                             }
+                            egui::ComboBox::from_id_salt("dshow_res").selected_text("▼").width(120.0).show_ui(ui, |ui| {
+                                for (w, h) in &sizes {
+                                    let t = format!("{w}x{h}");
+                                    if ui.selectable_label(t == r, &t).clicked() {
+                                        s.insert("resolution".into(), t.into());
+                                    }
+                                }
+                            });
                         });
+                        let size = r.split_once('x').and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
+                        let mut fps: Vec<(serde_json::Value, String)> = vec![(serde_json::json!(-1), "出力 FPS に合わせる".into()), (serde_json::json!(0), "最高 FPS".into())];
+                        let mut ivs: Vec<i64> = modes.iter().filter(|m| Some((m.width, m.height)) == size && m.interval_100ns > 0).map(|m| m.interval_100ns).collect();
+                        ivs.sort();
+                        ivs.dedup();
+                        for iv in ivs {
+                            fps.push((serde_json::json!(iv), format!("{:.2}", 10_000_000.0 / iv as f64)));
+                        }
+                        combo(ui, s, "frame_interval", "FPS", &fps, serde_json::json!(-1));
+                        let mut fmts: Vec<(serde_json::Value, String)> = vec![(serde_json::json!(0), "任意".into())];
+                        for (f, l) in obsr_win::mf_capture::VIDEO_FORMATS {
+                            if *f != 0 && modes.iter().any(|m| m.format == *f && (size.is_none() || Some((m.width, m.height)) == size)) {
+                                fmts.push((serde_json::json!(f), l.to_string()));
+                            }
+                        }
+                        combo(ui, s, "video_format", "映像フォーマット", &fmts, serde_json::json!(0));
+                    }
+                    combo(ui, s, "color_space", "色空間", &[("default".into(), "既定".into()), ("709".into(), "Rec. 709".into()), ("601".into(), "Rec. 601".into()), ("2100PQ".into(), "Rec. 2100 (PQ)".into()), ("2100HLG".into(), "Rec. 2100 (HLG)".into())], "default".into());
+                    combo(ui, s, "color_range", "色範囲", &[("default".into(), "既定".into()), ("partial".into(), "リミテッド".into()), ("full".into(), "フル".into())], "default".into());
+                    combo(ui, s, "buffering", "バッファリング", &[(0.into(), "自動検出".into()), (1.into(), "有効".into()), (2.into(), "無効".into())], 0.into());
+                    let mut flip = gb(s, "flip_vertically", false);
+                    if ui.checkbox(&mut flip, "上下反転").changed() {
+                        s.insert("flip_vertically".into(), flip.into());
+                    }
+                    let mut rot = gb(s, "autorotation", true);
+                    if ui.checkbox(&mut rot, "カメラからの回転データを適用する（対応している場合）").changed() {
+                        s.insert("autorotation".into(), rot.into());
+                    }
+                    let mut hw = gb(s, "hw_decode", false);
+                    if ui.checkbox(&mut hw, "ハードウェアデコードを使用する（利用可能な場合）").changed() {
+                        s.insert("hw_decode".into(), hw.into());
+                    }
+                    ui.separator();
+                    combo(ui, s, "audio_output_mode", "音声出力モード", &[(0.into(), "音声のみキャプチャ".into()), (1.into(), "デスクトップ音声に出力 (DirectSound)".into()), (2.into(), "デスクトップ音声に出力 (WaveOut)".into())], 0.into());
+                    let mut custom_audio = gb(s, "use_custom_audio_device", false);
+                    if ui.checkbox(&mut custom_audio, "カスタム音声デバイスを使用する").changed() {
+                        s.insert("use_custom_audio_device".into(), custom_audio.into());
+                    }
+                    if custom_audio {
+                        pick_dev(ui, s, "audio_device_id", "音声デバイス", &self.dshow.1);
                     }
                 }
                 "ffmpeg_source" => {
