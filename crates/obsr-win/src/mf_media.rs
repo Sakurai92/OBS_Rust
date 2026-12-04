@@ -288,7 +288,7 @@ fn spawn(
             body(&tx);
         })
         .map_err(|e| e.to_string())?;
-    match rx.recv_timeout(Duration::from_secs(5)) {
+    match rx.recv_timeout(Duration::from_secs(15)) {
         Ok(Ok(())) => Ok(t),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("open timed out".into()),
