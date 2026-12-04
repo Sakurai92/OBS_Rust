@@ -154,9 +154,17 @@ pub struct OutputConfig {
     /// Constant quality instead of CBR (simple mode recording quality):
     /// CRF / CQP value, 0 = lossless.
     pub quality: Option<u32>,
+    /// Advanced output encoder settings (keyint / preset / profile / bf /
+    /// VBR); bitrate and constant quality are already in the fields above.
+    pub tuning: Option<obsr_core::profile::EncoderTuning>,
 }
 
 impl OutputConfig {
+    /// Keyframe interval in seconds (encoder keyint_sec, 0 = 2 s).
+    pub fn keyint_sec(&self) -> u32 {
+        self.tuning.as_ref().map(|t| t.keyint_sec).filter(|&k| k > 0).unwrap_or(2)
+    }
+
     /// Encoder / format checks done by OBS before starting an output
     /// (obs-x264 and the H.264 NVENC/QSV/AMF encoders reject 10-bit and
     /// Rec. 2100 video).
@@ -179,7 +187,7 @@ impl OutputConfig {
 
     pub fn args(&self, audio_port: u16) -> Vec<String> {
         let fps = format!("{}/{}", self.fps_num, self.fps_den);
-        let gop = (2 * self.fps_num / self.fps_den.max(1)).max(1).to_string();
+        let gop = (self.keyint_sec() * self.fps_num / self.fps_den.max(1)).max(1).to_string();
         let vb = format!("{}k", self.video_bitrate_kbps);
         let mut a: Vec<String> = vec![
             "-hide_banner",
@@ -274,6 +282,28 @@ impl OutputConfig {
             VideoEncoder::X264 => vec!["-c:v", "libx264", "-preset", "veryfast"],
         };
         a.extend(enc.iter().map(|s| s.to_string()));
+        if let Some(t) = &self.tuning {
+            let set = |a: &mut Vec<String>, k: &str, v: &str| {
+                if let Some(i) = a.iter().position(|x| x == k) {
+                    a[i + 1] = v.to_string();
+                } else {
+                    a.extend([k.to_string(), v.to_string()]);
+                }
+            };
+            if !t.preset.is_empty() {
+                let key = if self.encoder == VideoEncoder::AmfH264 { "-quality" } else { "-preset" };
+                set(&mut a, key, &t.preset);
+            }
+            if !t.profile.is_empty() {
+                set(&mut a, "-profile:v", &t.profile);
+            }
+            if t.bframes >= 0 {
+                set(&mut a, "-bf", &t.bframes.to_string());
+            }
+            if t.rate_control == "VBR" && a.iter().any(|x| x == "-rc") {
+                set(&mut a, "-rc", "vbr");
+            }
+        }
         {
             use obsr_core::video_io::VideoFormat as F;
             let f = self.color.format;
@@ -342,6 +372,12 @@ impl OutputConfig {
                 .iter()
                 .map(|s| s.to_string()),
             );
+        }
+        if let Some(t) = self.tuning.as_ref().filter(|t| t.rate_control == "VBR") {
+            if let Some(i) = a.iter().position(|x| x == "-maxrate") {
+                let mx = if t.max_bitrate > 0 { t.max_bitrate } else { self.video_bitrate_kbps * 3 / 2 };
+                a[i + 1] = format!("{mx}k");
+            }
         }
         a.extend(
             [
@@ -1266,6 +1302,7 @@ mod tests {
             audio_bitrate_kbps: 160,
             color: Default::default(),
             quality: None,
+            tuning: None,
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1304,6 +1341,7 @@ mod tests {
             audio_bitrate_kbps: 128,
             color: Default::default(),
             quality: None,
+            tuning: None,
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -1369,6 +1407,7 @@ mod delay_tests {
                 audio_bitrate_kbps: 96,
                 color: Default::default(),
                 quality: None,
+                tuning: None,
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];

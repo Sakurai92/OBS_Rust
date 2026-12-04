@@ -126,7 +126,19 @@ impl Paths {
         let svc = std::fs::read_to_string(self.profile_dir.join("service.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-        Profile::from_ini(&ini, svc.as_ref())
+        let mut p = Profile::from_ini(&ini, svc.as_ref());
+        let enc = |f: &str| {
+            std::fs::read_to_string(self.profile_dir.join(f))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .map(|v| obsr_core::profile::EncoderTuning::from_json(&v))
+        };
+        p.stream_tuning = enc("streamEncoder.json").unwrap_or_else(|| obsr_core::profile::EncoderTuning {
+            bitrate: p.video_bitrate_kbps,
+            ..Default::default()
+        });
+        p.rec_tuning = enc("recordEncoder.json").unwrap_or_else(|| p.stream_tuning.clone());
+        p
     }
 
     pub fn save_profile(&self, p: &Profile, encoder_id: &str) -> std::io::Result<()> {
@@ -136,6 +148,15 @@ impl Paths {
         p.write_ini(&mut ini);
         ini.set("SimpleOutput", "StreamEncoder", encoder_id);
         std::fs::write(&path, ini.to_string())?;
+        for (f, t) in [("streamEncoder.json", &p.stream_tuning), ("recordEncoder.json", &p.rec_tuning)] {
+            let fp = self.profile_dir.join(f);
+            let mut m = std::fs::read_to_string(&fp)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+                .unwrap_or_default();
+            t.write_json(&mut m);
+            std::fs::write(&fp, serde_json::to_string_pretty(&m).unwrap_or_default())?;
+        }
         let svc = if p.stream_service_type == "whip_custom" {
             serde_json::json!({
                 "type": "whip_custom",

@@ -380,6 +380,17 @@ impl EngineHandle {
                 None,
             ),
         };
+        // advanced output: per-encoder settings (streamEncoder.json /
+        // recordEncoder.json; recording uses the stream encoder when
+        // RecEncoder is "none")
+        let tuning = (p.output_mode == "Advanced").then(|| match kind {
+            OutputKind::Recording | OutputKind::ReplayBuffer
+                if p.rec_encoder != "none" && !p.rec_encoder.is_empty() =>
+            {
+                p.rec_tuning.clone()
+            }
+            _ => p.stream_tuning.clone(),
+        });
         let cfg = OutputConfig {
             ffmpeg: find_ffmpeg(),
             target,
@@ -400,7 +411,7 @@ impl EngineHandle {
                 }
                 _ => *self.shared.encoder.lock(),
             },
-            video_bitrate_kbps: p.video_bitrate_kbps,
+            video_bitrate_kbps: tuning.as_ref().map(|t| t.bitrate).unwrap_or(p.video_bitrate_kbps),
             audio_bitrate_kbps: p.audio_bitrate_kbps,
             color: obsr_core::color::VideoColor::from_profile(&p),
             // Simple output recording quality (SimpleOutput::UpdateRecordingSettings)
@@ -408,8 +419,9 @@ impl EngineHandle {
                 (OutputKind::Recording, "Simple", "Small") => Some(23),
                 (OutputKind::Recording, "Simple", "HQ") => Some(16),
                 (OutputKind::Recording, "Simple", "Lossless") => Some(0),
-                _ => None,
+                _ => tuning.as_ref().filter(|t| t.constant_quality()).map(|t| t.cq),
             },
+            tuning: tuning.clone(),
         };
         cfg.validate()?;
         let gpu = self.shared.gpu_device.lock().as_ref().map(|d| d.0.clone());

@@ -4650,14 +4650,19 @@ impl App {
                                     }
                                 });
                             ui.end_row();
-                            ui.label("映像ビットレート");
-                            ui.add(
-                                egui::DragValue::new(&mut p.video_bitrate_kbps)
-                                    .range(200..=100000)
-                                    .suffix(" Kbps")
-                                    .speed(50),
-                            );
-                            ui.end_row();
+                            if p.output_mode == "Advanced" {
+                                tuning_rows(ui, &mut p.stream_tuning, d.encoder, "st");
+                                p.video_bitrate_kbps = p.stream_tuning.bitrate;
+                            } else {
+                                ui.label("映像ビットレート");
+                                ui.add(
+                                    egui::DragValue::new(&mut p.video_bitrate_kbps)
+                                        .range(200..=100000)
+                                        .suffix(" Kbps")
+                                        .speed(50),
+                                );
+                                ui.end_row();
+                            }
                             ui.label("音声ビットレート");
                             egui::ComboBox::from_id_salt("ab")
                                 .selected_text(format!("{}", p.audio_bitrate_kbps))
@@ -4740,6 +4745,9 @@ impl App {
                                         }
                                     });
                                 ui.end_row();
+                                if !same {
+                                    tuning_rows(ui, &mut p.rec_tuning, cur, "rt");
+                                }
                                 ui.label("録画ファイルの自動分割");
                                 ui.checkbox(&mut p.rec_split, "");
                                 ui.end_row();
@@ -5330,6 +5338,86 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
 /// Settings > Hotkeys (OBSBasicSettings::LoadHotkeySettings): frontend
 /// hotkeys go to the profile, scene / audio-source hotkeys into the
 /// collection's per-source "hotkeys" like OBS.
+/// Advanced output encoder properties as settings grid rows.
+fn tuning_rows(ui: &mut egui::Ui, t: &mut obsr_core::profile::EncoderTuning, enc: VideoEncoder, salt: &str) {
+    let x264 = enc == VideoEncoder::X264;
+    let rcs: &[&str] = if x264 { &["CBR", "VBR", "CRF"] } else { &["CBR", "VBR", "CQP"] };
+    if !rcs.contains(&t.rate_control.as_str()) {
+        t.rate_control = "CBR".into();
+    }
+    ui.label("レート制御");
+    egui::ComboBox::from_id_salt(format!("{salt}rc"))
+        .selected_text(t.rate_control.clone())
+        .show_ui(ui, |ui| {
+            for r in rcs {
+                ui.selectable_value(&mut t.rate_control, r.to_string(), *r);
+            }
+        });
+    ui.end_row();
+    if t.constant_quality() {
+        ui.label(if x264 { "CRF" } else { "CQ レベル" });
+        ui.add(egui::DragValue::new(&mut t.cq).range(0..=51));
+        ui.end_row();
+    } else {
+        ui.label("ビットレート");
+        ui.add(egui::DragValue::new(&mut t.bitrate).range(50..=300000).suffix(" Kbps").speed(50));
+        ui.end_row();
+        if t.rate_control == "VBR" {
+            ui.label("最大ビットレート");
+            ui.add(egui::DragValue::new(&mut t.max_bitrate).range(0..=300000).suffix(" Kbps").speed(50));
+            ui.end_row();
+        }
+    }
+    ui.label("キーフレーム間隔 (0=自動)");
+    ui.add(egui::DragValue::new(&mut t.keyint_sec).range(0..=20).suffix(" 秒"));
+    ui.end_row();
+    let presets: Vec<(&str, &str)> = match enc {
+        VideoEncoder::X264 => ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"]
+            .iter()
+            .map(|p| (*p, *p))
+            .collect(),
+        VideoEncoder::QsvH264 => vec![("veryfast", "速度"), ("medium", "バランス"), ("veryslow", "品質")],
+        VideoEncoder::AmfH264 => vec![("speed", "速度"), ("balanced", "バランス"), ("quality", "品質")],
+        _ => vec![
+            ("p1", "P1: 最速 (最低品質)"),
+            ("p2", "P2: より速い"),
+            ("p3", "P3: 速い"),
+            ("p4", "P4: 中"),
+            ("p5", "P5: 遅い (高品質)"),
+            ("p6", "P6: より遅い"),
+            ("p7", "P7: 最も遅い (最高品質)"),
+        ],
+    };
+    ui.label("プリセット");
+    egui::ComboBox::from_id_salt(format!("{salt}pre"))
+        .selected_text(presets.iter().find(|p| p.0 == t.preset).map(|p| p.1).unwrap_or("(既定)"))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut t.preset, String::new(), "(既定)");
+            for (v, l) in &presets {
+                ui.selectable_value(&mut t.preset, v.to_string(), *l);
+            }
+        });
+    ui.end_row();
+    let profiles: &[&str] = match enc {
+        VideoEncoder::NvencHevc => &["main", "main10"],
+        VideoEncoder::NvencAv1 => &["main"],
+        _ => &["baseline", "main", "high"],
+    };
+    ui.label("プロファイル");
+    egui::ComboBox::from_id_salt(format!("{salt}prof"))
+        .selected_text(if t.profile.is_empty() { "(既定)".to_string() } else { t.profile.clone() })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut t.profile, String::new(), "(既定)");
+            for p in profiles {
+                ui.selectable_value(&mut t.profile, p.to_string(), *p);
+            }
+        });
+    ui.end_row();
+    ui.label("B フレーム (-1=既定)");
+    ui.add(egui::DragValue::new(&mut t.bframes).range(-1..=4));
+    ui.end_row();
+}
+
 fn hotkeys_tab(
     ui: &mut egui::Ui,
     d: &mut SettingsDraft,

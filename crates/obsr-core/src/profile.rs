@@ -128,6 +128,89 @@ pub struct Profile {
     pub rec_split_size_mb: u32,
     /// [SimpleOutput] RecQuality: Stream, Small, HQ, Lossless
     pub rec_quality: String,
+    /// Advanced output encoder settings (streamEncoder.json /
+    /// recordEncoder.json in the profile folder)
+    pub stream_tuning: EncoderTuning,
+    pub rec_tuning: EncoderTuning,
+}
+
+/// OBS encoder properties used by advanced output mode (obs-nvenc,
+/// obs-x264, obs-qsv11, AMF): rate_control, bitrate, cqp/crf, keyint_sec,
+/// preset2 / preset, profile, bf.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderTuning {
+    /// "CBR", "VBR", "CQP" (NVENC/QSV/AMF) or "CRF" (x264)
+    pub rate_control: String,
+    pub bitrate: u32,
+    pub max_bitrate: u32,
+    /// CQ / CRF level
+    pub cq: u32,
+    /// 0 = auto (2 s)
+    pub keyint_sec: u32,
+    /// encoder preset ("p5", "veryfast", "quality" ...), empty = default
+    pub preset: String,
+    /// "high", "main", "baseline", empty = default
+    pub profile: String,
+    /// B-frames, -1 = encoder default
+    pub bframes: i64,
+}
+
+impl Default for EncoderTuning {
+    fn default() -> Self {
+        Self {
+            rate_control: "CBR".into(),
+            bitrate: 2500,
+            max_bitrate: 0,
+            cq: 20,
+            keyint_sec: 0,
+            preset: String::new(),
+            profile: String::new(),
+            bframes: -1,
+        }
+    }
+}
+
+impl EncoderTuning {
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let d = Self::default();
+        let st = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+        let n = |k: &str| v.get(k).and_then(|x| x.as_i64());
+        Self {
+            rate_control: st("rate_control").unwrap_or(d.rate_control),
+            bitrate: n("bitrate").map(|x| x as u32).unwrap_or(d.bitrate),
+            max_bitrate: n("max_bitrate").map(|x| x as u32).unwrap_or(0),
+            cq: n("cqp").or(n("crf")).or(n("cq")).map(|x| x as u32).unwrap_or(d.cq),
+            keyint_sec: n("keyint_sec").map(|x| x as u32).unwrap_or(0),
+            preset: st("preset2").or(st("preset")).unwrap_or_default(),
+            profile: st("profile").unwrap_or_default(),
+            bframes: n("bf").unwrap_or(-1),
+        }
+    }
+    /// Merge into an existing encoder json (unknown keys are kept).
+    pub fn write_json(&self, v: &mut serde_json::Map<String, serde_json::Value>) {
+        v.insert("rate_control".into(), self.rate_control.clone().into());
+        v.insert("bitrate".into(), self.bitrate.into());
+        if self.max_bitrate > 0 {
+            v.insert("max_bitrate".into(), self.max_bitrate.into());
+        }
+        v.insert("cqp".into(), self.cq.into());
+        v.insert("crf".into(), self.cq.into());
+        v.insert("keyint_sec".into(), self.keyint_sec.into());
+        if self.preset.starts_with('p') && self.preset.len() == 2 {
+            v.insert("preset2".into(), self.preset.clone().into());
+        } else if !self.preset.is_empty() {
+            v.insert("preset".into(), self.preset.clone().into());
+        }
+        if !self.profile.is_empty() {
+            v.insert("profile".into(), self.profile.clone().into());
+        }
+        if self.bframes >= 0 {
+            v.insert("bf".into(), self.bframes.into());
+        }
+    }
+    pub fn constant_quality(&self) -> bool {
+        matches!(self.rate_control.as_str(), "CQP" | "CRF" | "ICQ")
+    }
 }
 
 impl Default for Profile {
@@ -174,6 +257,8 @@ impl Default for Profile {
             rec_split_type: "Time".into(),
             rec_split_time_min: 15,
             rec_split_size_mb: 2048,
+            stream_tuning: EncoderTuning::default(),
+            rec_tuning: EncoderTuning::default(),
             rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
             stream_service_name: String::new(),
@@ -564,6 +649,18 @@ impl Profile {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoder_tuning_roundtrip() {
+        let v = serde_json::json!({"rate_control": "CQP", "cqp": 18, "keyint_sec": 4, "preset2": "p6", "profile": "high", "bf": 2, "lookahead": true});
+        let t = super::EncoderTuning::from_json(&v);
+        assert_eq!((t.rate_control.as_str(), t.cq, t.keyint_sec, t.preset.as_str(), t.bframes), ("CQP", 18, 4, "p6", 2));
+        assert!(t.constant_quality());
+        let mut m = v.as_object().unwrap().clone();
+        t.write_json(&mut m);
+        assert_eq!(super::EncoderTuning::from_json(&serde_json::Value::Object(m.clone())), t);
+        assert_eq!(m["lookahead"], true);
+    }
+
     use super::*;
     #[test]
     fn parse_basic_ini() {

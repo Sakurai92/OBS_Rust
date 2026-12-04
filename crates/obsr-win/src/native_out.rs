@@ -256,7 +256,12 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
         VideoCodec::H264 => cfg.color.format == VideoFormat::Nv12,
         VideoCodec::Hevc => matches!(cfg.color.format, VideoFormat::Nv12 | VideoFormat::P010),
     };
+    // encoder options the Media Foundation path cannot express go to ffmpeg
+    let tuning_ok = cfg.tuning.as_ref().is_none_or(|t| {
+        t.rate_control == "CBR" && t.preset.is_empty() && t.profile.is_empty() && t.bframes < 0
+    });
     hw && target
+        && tuning_ok
         && fmt_ok
         && (1..=2).contains(&cfg.channels)
         && std::env::var_os("OBSR_FFMPEG_ENCODE").is_none()
@@ -300,7 +305,7 @@ impl Native {
                     fps_num: cfg.fps_num,
                     fps_den: cfg.fps_den,
                     kbps: cfg.video_bitrate_kbps,
-                    keyint_sec: 2,
+                    keyint_sec: cfg.keyint_sec(),
                     hardware: true,
                     d3d: Some(m),
                 })
@@ -325,7 +330,7 @@ impl Native {
                 fps_num: cfg.fps_num,
                 fps_den: cfg.fps_den,
                 kbps: cfg.video_bitrate_kbps,
-                keyint_sec: 2,
+                keyint_sec: cfg.keyint_sec(),
                 hardware: true,
                 d3d: None,
             })
