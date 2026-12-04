@@ -112,3 +112,11 @@
   (`OBSR_FFMPEG_DECODE` forces it).
 - Media controls (play/pause/stop/restart/seek) for in-process media sources:
   UI bar under the preview and obs-websocket Get/SetMediaInput*/TriggerMediaInputAction.
+
+## Low-priority items (2026-12)
+- 32-bit games: hook DLL + inject helper built for i686 (obsr_hook32.dll /
+  obsr_inject32.exe, = graphics-hook32 / inject-helper32); CI injects into a 32-bit GL app.
+- Update check: latest GitHub release at startup ([General] EnableAutoUpdates) and Help → 更新を確認.
+- Not done: Vulkan hook (needs an implicit Vulkan layer + D3D11 interop; no
+  Vulkan driver in CI), DeckLink (proprietary SDK + hardware), canvases
+  (libobs plugin API, no built-in UI), in-process SRT (ffmpeg.exe/libsrt still used).
