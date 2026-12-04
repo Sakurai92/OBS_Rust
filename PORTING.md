@@ -16,18 +16,18 @@
 | obs-source.c（音量・ミュート・バランス・同期オフセット・トラック） | `obsr-core/audio.rs` | ✅ | **省メモリ**: ソースごとの出力バッファを1本化（192KB→8KB） |
 | obs-source.c（モニタリング） | `audio.rs`, `wasapi.rs` | ✅ | モニタリングデバイス選択あり |
 | obs-source.c（プッシュ・トゥ・トーク/ミュート） | `obsr-core/hotkey.rs` | ✅ | 遅延（ms）も移植 |
-| obs-source-deinterlace.c | `compositor.rs` | 🟡 | 破棄/レトロ/ブレンド/線形（Yadif は線形補間で近似）、フィールド順 |
+| obs-source-deinterlace.c | `compositor.rs` | ✅ | 破棄/レトロ/ブレンド/ブレンド2x/線形/線形2x/Yadif/Yadif 2x、フィールド順 |
 | obs-source-transition.c | `obsr-core/transition.rs`, `engine.rs` | 🟡 | **省メモリ**: 両シーンを中間テクスチャなしで直接描画 |
 | obs-video.c（描画ループ・色変換・ダウンロード・obs_reset_video） | `obsr-win/compositor.rs`, `engine.rs`, `obsr-core/color.rs` | ✅ | NV12/I420/I444/P010/I010/P216/P416/BGRA、sRGB/601/709/Rec.2100 PQ・HLG、リミテッド/フル、SDRホワイト・HDRピーク。HDR時はキャンバスを RGBA16F（線形 scRGB）。出力停止中は設定を即時反映。**省メモリ**: ステージング面は録画/配信中のみ |
-| obs-video-gpu-encode.c（テクスチャエンコード） | — | ⬜ | フェーズ2でNVENC直結にする |
+| obs-video-gpu-encode.c（テクスチャエンコード） | `native_out.rs`, `mf_encode.rs` | ✅ | NV12/P010 テクスチャを D3D11 のままハードウェア MFT（NVENC/QSV/AMF）へ |
 | obs-data.c / シーンコレクションJSON | `obsr-core/collection.rs` | ✅ | OBSのJSONをそのまま読み書き。未知のキーも保持 |
 | util/config-file.c（basic.ini） | `obsr-core/profile.rs` | 🟡 | 出力/映像/音声の主要キー |
 | obs-hotkey.c | `obsr-core/hotkey.rs`, `obsr-win/hotkeys.rs` | ✅ | 読み込み・グローバル検出・動作・設定画面での割り当て |
-| obs-output.c / obs-encoder.c | `obsr-win/ffmpeg_out.rs` | 🟡 | フェーズ1はffmpeg.exe経由 |
-| obs-output-delay.c（配信遅延） | — | ⬜ | |
-| obs-canvas.c / obs-view.c（複数キャンバス） | — | ⬜ | |
+| obs-output.c / obs-encoder.c | `native_out.rs`, `ffmpeg_out.rs` | ✅ | ハードウェアエンコーダは自前（MFT→FLV→RTMP）。x264・固定品質・SRT/WHIP は ffmpeg |
+| obs-output-delay.c（配信遅延） | `ffmpeg_out.rs` | ✅ | エンコード済みパケットをメモリで保持 |
+| obs-canvas.c / obs-view.c（複数キャンバス） | — | ⬜ | OBS 31 でもプラグイン/API 専用（標準 UI からは使わない） |
 | obs-properties.c（汎用プロパティUI） | `app.rs` | 🟡 | 専用画面のない種類は設定値の汎用エディタで編集 |
-| obs-module.c（プラグイン読み込み） | — | ⬜ | |
+| obs-module.c（プラグイン読み込み） | — | ➖ | OBS の C プラグインは obs.dll の ABI（数千関数）に依存するため読み込み不可。代わりに Lua/Python スクリプト（`obs_register_source` 対応）で拡張 |
 | libobs-d3d11 | `obsr-win/d3d.rs`, `compositor.rs` | 🟡 | 必要な部分のみ |
 | libobs-winrt | `obsr-win/capture.rs` | ✅ | WGC |
 | libobs-opengl / libobs-metal | — | ➖ | |
@@ -40,28 +40,28 @@
 | win-capture: 画面キャプチャ（DXGI複製） | ✅ | WGC/DXGI 切替可 |
 | win-capture: ウィンドウキャプチャ（WGC） | ✅ | `title:class:exe` 形式で互換 |
 | win-capture: ウィンドウキャプチャ（BitBlt） | ✅ | WGC/BitBlt 切替可（カーソル含む） |
-| win-capture: ゲームキャプチャ（フック） | 🟡 | D3D11（共有テクスチャ）/ D3D12（アプリのキューでコピー、名前付き共有リソース）/ OpenGL・D3D9（共有メモリ）。Vulkan・32bit ゲーム未対応 |
+| win-capture: ゲームキャプチャ（フック） | ✅ | D3D11（共有テクスチャ）/ D3D12 / OpenGL・D3D9（共有メモリ）/ Vulkan（暗黙レイヤー `obsr_vklayer.dll`、HKCU 登録、共有メモリ）、32bit ゲーム（inject-helper32 / hook32） |
 | win-wasapi: 音声入力/出力キャプチャ | ✅ | リサンプラ付き |
 | win-wasapi: アプリケーション音声キャプチャ | ✅ | プロセスループバック（`ActivateAudioInterfaceAsync`） |
 | 音声モニタリング | ✅ | モニターのみ / モニターと出力 |
 | win-dshow: 映像キャプチャデバイス | ✅ | 映像はプロセス内（Media Foundation）。ビデオの設定（デバイスのプロパティページ）、非表示時の非アクティブ化、解像度/FPS（出力に合わせる・最高・一覧）、映像フォーマット、色空間/範囲、上下反転、音声出力モード、カスタム音声デバイス。バッファリング・自動回転・HWデコードは設定のみ保存 |
-| win-asio | ⬜ | |
+| win-asio | ➖ | 本家 OBS にも同梱されていない（サードパーティプラグイン） |
 | image-source: 画像 / スライドショー / 色ソース | ✅ | WIC。GIFアニメ・スライドショー切替効果あり |
 | obs-text（GDI+テキスト） | 🟡 | GDIで描画。主要プロパティ（フォント/色/外枠/背景/ファイル読込） |
-| obs-ffmpeg: メディアソース | 🟡 | ffmpeg.exe でデコード（ループ・再起動・音声） |
+| obs-ffmpeg: メディアソース | ✅ | Media Foundation でデコード（MF が開けない形式のみ ffmpeg.exe） |
 | obs-ffmpeg: 録画（ffmpeg-mux） | 🟡 | ffmpeg.exe。一時停止・分割対応 |
-| obs-ffmpeg: リプレイバッファ | 🟡 | segment muxer でディスク上に保持 |
-| 配信遅延（obs-output-delay） | 🟡 | MPEG-TS リレー |
-| obs-nvenc / qsv11 / AMF / x264 | 🟡 | ffmpeg のエンコーダで代替（テクスチャ直接エンコードなし） |
+| obs-ffmpeg: リプレイバッファ | ✅ | エンコード済みパケットをメモリで保持（RecRBTime / RecRBSize） |
+| 配信遅延（obs-output-delay） | ✅ | メモリ上で遅延 |
+| obs-nvenc / qsv11 / AMF / x264 | ✅ | ハードウェアはテクスチャ直接エンコード（MFT）。x264 は ffmpeg |
 | obs-outputs: RTMP/RTMPS / SRT | 🟡 | RTMP/RTMPS は自前クライアント（rtmp-stream.c 相当: 接続・publish・送信キュー・700ms/900ms のフレームドロップ・送信バイト数、RTMPS は rustls）。SRT は ffmpeg 経由 |
 | obs-webrtc（WHIP） | 🟡 | ffmpeg 8+ の `whip` muxer（Opus、Bフレームなし）。Bearer トークン対応 |
 | rtmp-services（サービス一覧） | ✅ | OBSの services.json を読込（サービス/サーバー選択）。カスタム/WHIP も可 |
 | obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | 本家同様フィルタ1つにつき1パス（各フィルタが自前のテクスチャへ描画） |
 | obs-filters（映像）: mask（画像マスク/ブレンド） / clut（PNG・.cube） / scale（解像度） | ✅ | scaleは解像度指定のみ（サンプリング方式は共通） |
-| obs-filters（映像）: gpu_delay / render_delay / hdr_tonemap | 🟡 | 遅延は実装。hdr_tonemap はSDRパイプラインのため素通し |
+| obs-filters（映像）: gpu_delay / render_delay / hdr_tonemap | ✅ | 遅延・HDR トーンマップ（Reinhard / maxRGB） |
 | obs-filters（音声）: gain / noise_gate / compressor（サイドチェーン可） / upward_compressor / expander / limiter / invert_polarity / basic_eq / async_delay | ✅ | |
 | obs-filters（音声）: noise_suppress（RNNoise / Speex相当） | ✅ | nnnoiseless（RNNoiseのRust移植）。48kHzのみ。Speexは同じモデルで抑制量を制限 |
-| nv-filters（NVIDIA 音声/映像エフェクト） | ⬜ | NVIDIA Broadcast SDK と RTX GPU が必要 |
+| nv-filters（NVIDIA 音声/映像エフェクト） | 🟡 | 音声（ノイズ除去 / 室内エコー除去）は NVIDIA Audio Effects SDK ランタイムを動的読み込み（無ければ RNNoise）。映像（背景除去）は未対応 |
 | obs-transitions: cut / fade / swipe / slide / fade_to_color / luma wipe / stinger | ✅ | ルマ画像はOBSインストール先から、無ければ生成。スティンガーは切替点まで旧シーン |
 | obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。window.obsstudio API（権限レベル・全関数）、フロントエンドイベント（obsSceneChanged 等）、対話ウィンドウ（マウス/ホイール/キー）、ページキャッシュ更新、OBSで音声を制御（専用ブラウザプロセス＋プロセス音声キャプチャ）。カスタムブラウザドック（user.ini ExtraBrowserDocks、操作可能）にも対応 |
 | obs-websocket v5 | ✅ | 認証・公式の全リクエスト・イベント・スクリーンショット |
@@ -88,7 +88,7 @@
 | シーンコレクション・プロファイルの切替/新規/複製/名前変更/削除 | ✅ |
 | 録画一時停止・分割 / リプレイ保存 | ✅ |
 | 自動構成ウィザード / テーマ | ✅（帯域テストあり・OBS の .obt/.ovt テーマの色を反映） |
-| アップデータ | ⬜ |
+| アップデータ | ✅ | GitHub Releases の最新版を確認（起動時/ヘルプ） |
 
 ## メモリ削減の方針
 
@@ -120,3 +120,13 @@
 - Not done: Vulkan hook (needs an implicit Vulkan layer + D3D11 interop; no
   Vulkan driver in CI), DeckLink (proprietary SDK + hardware), canvases
   (libobs plugin API, no built-in UI), in-process SRT (ffmpeg.exe/libsrt still used).
+
+## UI（本家と同じ配置・挙動）
+
+| 項目 | 状態 | 備考 |
+|---|---|---|
+| メニューバー（ファイル/編集/表示/ドック/プロファイル/シーンコレクション/ツール/ヘルプ） | ✅ | 本家の順序・項目。元に戻す/やり直し、コピー/貼り付け、変換・順序・スケーリング、プレビューのロック、全画面プロジェクター、リマックス、見つからないファイル、セーフモード、OBS について |
+| システムトレイ | ✅ | 表示/非表示、配信/録画/リプレイ/仮想カメラ、終了。起動時/最小化時にトレイへ |
+| 字幕（実験的） | ✅ | Microsoft Speech API。選択した音声ソースを認識して CEA-608 で埋め込み |
+| YouTube 連携 | ✅ | OAuth（ループバック + PKCE、クライアント ID は自分で用意）、配信の作成/既存配信の選択、作成して配信開始 |
+| 言語 | ➖ | 日本語のみ（個人利用のため） |
