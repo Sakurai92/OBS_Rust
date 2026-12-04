@@ -926,3 +926,49 @@ mod tests {
         r.unwrap();
     }
 }
+
+/// Register the Vulkan capture layer for this user (OBS installs
+/// obs-vulkan64.json / obs-vulkan32.json as implicit layers). HKCU, so no
+/// elevation; the loader only maps the DLL into Vulkan applications and the
+/// layer does nothing until a capture asks for frames.
+pub fn register_vulkan_layer() {
+    use windows::Win32::System::Registry::*;
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return;
+    };
+    for (dll, json) in [("obsr_vklayer.dll", "obsr-vulkan64.json"), ("obsr_vklayer32.dll", "obsr-vulkan32.json")] {
+        let dll = dir.join(dll);
+        if !dll.exists() {
+            continue;
+        }
+        let json = dir.join(json);
+        let body = obsr_vklayer::manifest(&dll.display().to_string());
+        if std::fs::read_to_string(&json).ok().as_deref() != Some(body.as_str())
+            && std::fs::write(&json, &body).is_err()
+        {
+            log::warn!("vulkan layer: cannot write {}", json.display());
+            continue;
+        }
+        unsafe {
+            let mut k = HKEY::default();
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                windows::core::w!("Software\\Khronos\\Vulkan\\ImplicitLayers"),
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut k,
+                None,
+            )
+            .is_ok()
+            {
+                let name: Vec<u16> = json.display().to_string().encode_utf16().chain([0]).collect();
+                let zero = 0u32.to_le_bytes();
+                let _ = RegSetValueExW(k, PCWSTR(name.as_ptr()), 0, REG_DWORD, Some(&zero));
+                let _ = RegCloseKey(k);
+            }
+        }
+    }
+}

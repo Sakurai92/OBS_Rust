@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 obsr-core = { path = "../obsr-core" }
 obsr-hook = { path = "../obsr-hook" }
+obsr-vklayer = { path = "../obsr-vklayer" }
 parking_lot.workspace = true
 log.workspace = true
 thiserror.workspace = true

@@ -294,6 +294,7 @@ impl App {
         app.scripts_load();
         app.tools
             .load_switcher(&app.engine.shared.collection.lock());
+        obsr_win::game_capture::register_vulkan_layer();
         general::apply_theme(&cc.egui_ctx, &app.general);
         app.load_preview_state();
         app.init_websocket();

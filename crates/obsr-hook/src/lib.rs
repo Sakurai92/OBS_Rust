@@ -73,4 +73,4 @@ mod hook;
 #[cfg(windows)]
 pub mod inject;
 #[cfg(windows)]
-mod shmem;
+pub mod shmem;

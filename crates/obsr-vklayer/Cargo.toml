@@ -1,0 +1,16 @@
+[package]
+name = "obsr-vklayer"
+description = "Vulkan implicit layer for game capture (port of graphics-hook vulkan-capture.c, shared-memory path)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "obsr_vklayer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ash = { version = "0.38", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+obsr-hook = { path = "../obsr-hook" }

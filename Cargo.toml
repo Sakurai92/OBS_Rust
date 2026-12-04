@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/obsr-core", "crates/obsr-win", "crates/obsr-app", "crates/obsr-hook", "crates/obsr-vcam"]
+members = ["crates/obsr-core", "crates/obsr-win", "crates/obsr-app", "crates/obsr-hook", "crates/obsr-vcam", "crates/obsr-vklayer"]
 
 [workspace.package]
 version = "0.1.0"
