@@ -26,7 +26,6 @@ use obsr_core::scene::{Align, BoundsType, Crop};
 use obsr_core::{SceneCollection, Source, SourceKind};
 use obsr_win::capture;
 use obsr_win::clock::now_ns;
-use obsr_win::engine::process_memory_bytes;
 use obsr_win::ffmpeg_out::VideoEncoder;
 use obsr_win::wasapi;
 use obsr_win::{Engine, OutputKind};
@@ -164,6 +163,9 @@ struct App {
     always_on_top: bool,
     about_open: bool,
     hidden_to_tray: bool,
+    status_sample: Option<(std::time::Instant, u64, u64)>,
+    status_cpu: f64,
+    status_kbps: f64,
     trans_props: Option<String>,
     trans_rename: Option<(String, String)>,
     yt_was_streaming: bool,
@@ -246,6 +248,9 @@ impl App {
             always_on_top: false,
             about_open: false,
             hidden_to_tray: false,
+            status_sample: None,
+            status_cpu: 0.0,
+            status_kbps: 0.0,
             trans_props: None,
             trans_rename: None,
             yt_was_streaming: false,
@@ -3251,34 +3256,62 @@ impl App {
                     ui.label(m);
                 }
             }
+            // OBSBasicStatusBar: (right to left) kb/s, CPU + fps, REC, LIVE, dropped frames, delay
+            let now = std::time::Instant::now();
+            let cpu_t = obsr_win::engine::process_cpu_time();
+            let out = self.engine.output_stats(OutputKind::Streaming);
+            let (bytes, dropped, total) = out.unwrap_or((0, 0, 0));
+            match self.status_sample {
+                Some((t, c, b)) if now.duration_since(t).as_secs_f64() >= 1.0 => {
+                    let dt = now.duration_since(t).as_secs_f64();
+                    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+                    self.status_cpu = cpu_t.saturating_sub(c) as f64 / 1e7 / dt / cores * 100.0;
+                    self.status_kbps = bytes.saturating_sub(b) as f64 * 8.0 / 1000.0 / dt;
+                    self.status_sample = Some((now, cpu_t, bytes));
+                }
+                None => self.status_sample = Some((now, cpu_t, bytes)),
+                _ => {}
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format!("{:.2} / {:.0} FPS", st.render_ms, st.fps));
-                let pct = if st.total_frames > 0 {
-                    st.skipped_frames as f64 * 100.0 / st.total_frames as f64
+                let streaming = out.is_some();
+                let kbps = if streaming { self.status_kbps } else { 0.0 };
+                ui.label(format!("{kbps:.0} kb/s"));
+                // stream health square (green / yellow / red by dropped %)
+                let dpct = if total > 0 { dropped as f64 * 100.0 / total as f64 } else { 0.0 };
+                let col = if !streaming {
+                    Color32::from_gray(90)
+                } else if dpct > 5.0 {
+                    Color32::from_rgb(220, 60, 60)
+                } else if dpct > 0.5 {
+                    Color32::from_rgb(220, 200, 60)
                 } else {
-                    0.0
+                    Color32::from_rgb(70, 200, 90)
                 };
-                ui.label(format!("スキップ {} ({:.1}%)", st.skipped_frames, pct));
+                let (r, _) = ui.allocate_exact_size(EVec2::splat(10.0), Sense::hover());
+                ui.painter().rect_filled(r, 2.0, col);
+                ui.label(format!("CPU: {:.1}%, {:.2} fps", self.status_cpu, st.fps));
                 ui.label(format!(
-                    "メモリ {:.0} MB",
-                    process_memory_bytes() as f64 / 1048576.0
+                    "REC: {}{}",
+                    fmt_t(st.recording_since).unwrap_or_else(|| "00:00:00".into()),
+                    if st.recording_paused { " (一時停止)" } else { "" }
                 ));
                 ui.label(format!(
-                    "REC{} {}",
-                    if st.recording_paused {
-                        "(一時停止)"
-                    } else {
-                        ""
-                    },
-                    fmt_t(st.recording_since).unwrap_or_else(|| "00:00:00".into())
+                    "LIVE: {}",
+                    fmt_t(st.streaming_since).unwrap_or_else(|| "00:00:00".into())
                 ));
+                if streaming {
+                    ui.label(format!("ドロップフレーム {dropped} ({dpct:.1}%)"));
+                }
+                let delay = {
+                    let p = self.engine.shared.profile.lock();
+                    p.delay_enable.then_some(p.delay_sec)
+                };
+                if let (Some(d), true) = (delay, streaming) {
+                    ui.label(format!("遅延 {d} 秒"));
+                }
                 if st.replay_since.is_some() {
                     ui.label("リプレイ ●");
                 }
-                ui.label(format!(
-                    "LIVE {}",
-                    fmt_t(st.streaming_since).unwrap_or_else(|| "00:00:00".into())
-                ));
             });
         });
     }
