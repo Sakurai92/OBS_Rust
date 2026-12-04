@@ -5767,6 +5767,18 @@ fn hotkeys_tab(
             d.capturing = None;
         }
     }
+    // OBS: "フィルター" (action / source name) and "キーで検索"
+    let fid = egui::Id::NULL.with("obsr_hk_filter");
+    let mut filter: String = ui.data(|x| x.get_temp(fid)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label("フィルター");
+        ui.add(egui::TextEdit::singleline(&mut filter).desired_width(240.0).hint_text("操作名・ソース名・キー"));
+        if ui.small_button("✖").clicked() {
+            filter.clear();
+        }
+    });
+    ui.data_mut(|x| x.insert_temp(fid, filter.clone()));
+    let filter = filter.to_lowercase();
     let row = |ui: &mut egui::Ui,
                d: &mut SettingsDraft,
                target: &str,
@@ -5774,6 +5786,15 @@ fn hotkeys_tab(
                label: &str,
                cur: Vec<KeyCombo>|
      -> bool {
+        if !filter.is_empty() {
+            let keys = cur.iter().map(|k| k.label()).collect::<Vec<_>>().join(" ").to_lowercase();
+            if !label.to_lowercase().contains(&filter)
+                && !target.to_lowercase().contains(&filter)
+                && !keys.contains(&filter)
+            {
+                return false;
+            }
+        }
         let mut clear = false;
         ui.horizontal(|ui| {
             ui.add_sized([220.0, 18.0], egui::Label::new(label));
