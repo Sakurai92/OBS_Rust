@@ -391,7 +391,7 @@ impl OutputConfig {
                 }
                 a.push(url.clone());
             }
-            Target::Stream { url } if url.starts_with("rtmp://") => {
+            Target::Stream { url } if url.starts_with("rtmp://") || url.starts_with("rtmps://") => {
                 // FLV to our RTMP client (rtmp-stream.c: send queue + frame drops)
                 a.extend(
                     ["-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"]
@@ -495,7 +495,9 @@ impl FfmpegOutput {
             _ => None,
         };
         let rtmp_url = match &cfg.target {
-            Target::Stream { url } if url.starts_with("rtmp://") => Some(url.clone()),
+            Target::Stream { url } if url.starts_with("rtmp://") || url.starts_with("rtmps://") => {
+                Some(url.clone())
+            }
             _ => None,
         };
         cmd.args(cfg.args(port))

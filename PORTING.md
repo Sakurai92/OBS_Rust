@@ -53,7 +53,7 @@
 | obs-ffmpeg: リプレイバッファ | 🟡 | segment muxer でディスク上に保持 |
 | 配信遅延（obs-output-delay） | 🟡 | MPEG-TS リレー |
 | obs-nvenc / qsv11 / AMF / x264 | 🟡 | ffmpeg のエンコーダで代替（テクスチャ直接エンコードなし） |
-| obs-outputs: RTMP/RTMPS / SRT | 🟡 | RTMP は自前クライアント（rtmp-stream.c 相当: 接続・publish・送信キュー・700ms/900ms のフレームドロップ・送信バイト数）。RTMPS/SRT は ffmpeg 経由 |
+| obs-outputs: RTMP/RTMPS / SRT | 🟡 | RTMP/RTMPS は自前クライアント（rtmp-stream.c 相当: 接続・publish・送信キュー・700ms/900ms のフレームドロップ・送信バイト数、RTMPS は rustls）。SRT は ffmpeg 経由 |
 | obs-webrtc（WHIP） | 🟡 | ffmpeg 8+ の `whip` muxer（Opus、Bフレームなし）。Bearer トークン対応 |
 | rtmp-services（サービス一覧） | ✅ | OBSの services.json を読込（サービス/サーバー選択）。カスタム/WHIP も可 |
 | obs-filters（映像）: crop / color / color_key / chroma_key / luma_key / sharpness / scroll | ✅ | 本家同様フィルタ1つにつき1パス（各フィルタが自前のテクスチャへ描画） |

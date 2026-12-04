@@ -200,9 +200,23 @@ struct InHeader {
 /// Incoming chunk stream decoder.
 pub struct ChunkReader<R> {
     r: R,
+    st: ChunkState,
+}
+
+#[derive(Default)]
+struct ChunkState {
     chunk_size: usize,
     streams: HashMap<u32, InHeader>,
-    pub bytes_read: u64,
+    bytes_read: u64,
+}
+
+impl ChunkState {
+    fn read(&mut self, r: &mut dyn Read, n: usize) -> io::Result<Vec<u8>> {
+        let mut v = vec![0u8; n];
+        r.read_exact(&mut v)?;
+        self.bytes_read += n as u64;
+        Ok(v)
+    }
 }
 
 pub struct Message {
@@ -212,83 +226,92 @@ pub struct Message {
     pub payload: Vec<u8>,
 }
 
-impl<R: Read> ChunkReader<R> {
+fn next_message(st: &mut ChunkState, r: &mut dyn Read) -> io::Result<Message> {
+    loop {
+        let b0 = st.read(r, 1)?[0];
+        let fmt = b0 >> 6;
+        let csid = match b0 & 0x3f {
+            0 => 64 + st.read(r, 1)?[0] as u32,
+            1 => {
+                let b = st.read(r, 2)?;
+                64 + b[0] as u32 + b[1] as u32 * 256
+            }
+            c => c as u32,
+        };
+        let mut h = st.streams.remove(&csid).unwrap_or_default();
+        let mut ts_field = None;
+        match fmt {
+            0 | 1 | 2 => {
+                let n = [11, 7, 3][fmt as usize];
+                let b = st.read(r, n)?;
+                let t = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+                ts_field = Some(t);
+                if fmt <= 1 {
+                    h.len = u32::from_be_bytes([0, b[3], b[4], b[5]]) as usize;
+                    h.typ = b[6];
+                }
+                if fmt == 0 {
+                    h.stream = u32::from_le_bytes([b[7], b[8], b[9], b[10]]);
+                }
+            }
+            _ => {}
+        }
+        let mut t = ts_field.unwrap_or(0);
+        if ts_field == Some(0xFF_FFFF) {
+            let b = st.read(r, 4)?;
+            t = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        if let Some(_) = ts_field {
+            if h.buf.is_empty() {
+                h.ts = if fmt == 0 { t } else { h.ts.wrapping_add(t) };
+            }
+        }
+        let want = (h.len - h.buf.len()).min(st.chunk_size);
+        let data = st.read(r, want)?;
+        h.buf.extend_from_slice(&data);
+        if h.buf.len() >= h.len {
+            let payload = std::mem::take(&mut h.buf);
+            let m = Message {
+                typ: h.typ,
+                ts: h.ts,
+                stream: h.stream,
+                payload,
+            };
+            st.streams.insert(csid, h);
+            if m.typ == msg::SET_CHUNK_SIZE && m.payload.len() >= 4 {
+                let p = &m.payload;
+                st.chunk_size =
+                    (u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff).max(1) as usize;
+            }
+            return Ok(m);
+        }
+        st.streams.insert(csid, h);
+    }
+}
+
+impl<R> ChunkReader<R> {
     pub fn new(r: R) -> Self {
         Self {
             r,
-            chunk_size: 128,
-            streams: HashMap::new(),
-            bytes_read: 0,
+            st: ChunkState {
+                chunk_size: 128,
+                ..Default::default()
+            },
         }
     }
-    fn read(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        let mut v = vec![0u8; n];
-        self.r.read_exact(&mut v)?;
-        self.bytes_read += n as u64;
-        Ok(v)
+    pub fn bytes_read(&self) -> u64 {
+        self.st.bytes_read
     }
+    /// Next message read from another reader (state kept here).
+    pub fn next_from(&mut self, r: &mut impl Read) -> io::Result<Message> {
+        next_message(&mut self.st, r)
+    }
+}
+
+impl<R: Read> ChunkReader<R> {
     /// Next complete message (handles Set Chunk Size itself).
     pub fn next(&mut self) -> io::Result<Message> {
-        loop {
-            let b0 = self.read(1)?[0];
-            let fmt = b0 >> 6;
-            let csid = match b0 & 0x3f {
-                0 => 64 + self.read(1)?[0] as u32,
-                1 => {
-                    let b = self.read(2)?;
-                    64 + b[0] as u32 + b[1] as u32 * 256
-                }
-                c => c as u32,
-            };
-            let mut h = self.streams.remove(&csid).unwrap_or_default();
-            let mut ts_field = None;
-            match fmt {
-                0 | 1 | 2 => {
-                    let n = [11, 7, 3][fmt as usize];
-                    let b = self.read(n)?;
-                    let t = u32::from_be_bytes([0, b[0], b[1], b[2]]);
-                    ts_field = Some(t);
-                    if fmt <= 1 {
-                        h.len = u32::from_be_bytes([0, b[3], b[4], b[5]]) as usize;
-                        h.typ = b[6];
-                    }
-                    if fmt == 0 {
-                        h.stream = u32::from_le_bytes([b[7], b[8], b[9], b[10]]);
-                    }
-                }
-                _ => {}
-            }
-            let mut t = ts_field.unwrap_or(0);
-            if ts_field == Some(0xFF_FFFF) {
-                let b = self.read(4)?;
-                t = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-            }
-            if let Some(_) = ts_field {
-                if h.buf.is_empty() {
-                    h.ts = if fmt == 0 { t } else { h.ts.wrapping_add(t) };
-                }
-            }
-            let want = (h.len - h.buf.len()).min(self.chunk_size);
-            let data = self.read(want)?;
-            h.buf.extend_from_slice(&data);
-            if h.buf.len() >= h.len {
-                let payload = std::mem::take(&mut h.buf);
-                let m = Message {
-                    typ: h.typ,
-                    ts: h.ts,
-                    stream: h.stream,
-                    payload,
-                };
-                self.streams.insert(csid, h);
-                if m.typ == msg::SET_CHUNK_SIZE && m.payload.len() >= 4 {
-                    let p = &m.payload;
-                    self.chunk_size = (u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff)
-                        .max(1) as usize;
-                }
-                return Ok(m);
-            }
-            self.streams.insert(csid, h);
-        }
+        next_message(&mut self.st, &mut self.r)
     }
 }
 
@@ -444,19 +467,25 @@ pub struct RtmpUrl {
     pub app: String,
     pub tc_url: String,
     pub key: String,
+    /// rtmps:// (TLS)
+    pub tls: bool,
 }
 
-/// rtmp://host[:port]/app[/inst]/key (OBS joins server and key with '/').
+/// rtmp[s]://host[:port]/app[/inst]/key (OBS joins server and key with '/').
 pub fn parse_url(url: &str) -> Option<RtmpUrl> {
-    let rest = url.strip_prefix("rtmp://")?;
+    let (tls, rest) = match url.strip_prefix("rtmps://") {
+        Some(r) => (true, r),
+        None => (false, url.strip_prefix("rtmp://")?),
+    };
     let (hostport, path) = rest.split_once('/')?;
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse().ok()?),
-        None => (hostport.to_string(), 1935),
+        None => (hostport.to_string(), if tls { 443 } else { 1935 }),
     };
     let (app, key) = path.rsplit_once('/').unwrap_or((path, ""));
     Some(RtmpUrl {
-        tc_url: format!("rtmp://{hostport}/{app}"),
+        tls,
+        tc_url: format!("{}://{hostport}/{app}", if tls { "rtmps" } else { "rtmp" }),
         host,
         port,
         app: app.to_string(),
@@ -483,7 +512,96 @@ pub struct Stats {
     pub connected: AtomicBool,
 }
 
-fn handshake(s: &mut TcpStream) -> io::Result<()> {
+// ---------------------------------------------------------------- transport
+
+/// A connection shared by the receive and send threads (TCP or TLS).
+/// Reads poll with a short socket timeout so the lock is never held while
+/// waiting for the server (librtmp uses one socket the same way).
+trait Transport: Read + Write + Send {
+    fn tcp(&self) -> &TcpStream;
+}
+impl Transport for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+impl Transport for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+type Conn = Arc<Mutex<Box<dyn Transport>>>;
+
+struct ConnRead {
+    c: Conn,
+    done: Arc<AtomicBool>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Read for ConnRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let r = self.c.lock().read(buf);
+            match r {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.done.load(Ordering::Relaxed)
+                        || self
+                            .deadline
+                            .map(|d| std::time::Instant::now() > d)
+                            .unwrap_or(false)
+                    {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "rtmp: no response"));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+fn send(c: &Conn, data: &[u8]) -> io::Result<()> {
+    let mut g = c.lock();
+    g.write_all(data)?;
+    g.flush()
+}
+
+fn open(u: &RtmpUrl) -> io::Result<Conn> {
+    let tcp = TcpStream::connect((u.host.as_str(), u.port))?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(Duration::from_millis(5)))?;
+    let t: Box<dyn Transport> = if u.tls {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[cfg(test)]
+        if let Some(c) = tests::TEST_ROOT.lock().clone() {
+            let _ = roots.add(c);
+        }
+        #[allow(deprecated)]
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(u.host.clone())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(io::Error::other)?;
+        Box::new(rustls::StreamOwned::new(conn, tcp))
+    } else {
+        Box::new(tcp)
+    };
+    Ok(Arc::new(Mutex::new(t)))
+}
+
+fn handshake(s: &mut (impl Read + Write)) -> io::Result<()> {
     let mut c0c1 = vec![3u8];
     let mut c1 = vec![0u8; 1536];
     let seed = std::time::SystemTime::now()
@@ -499,21 +617,41 @@ fn handshake(s: &mut TcpStream) -> io::Result<()> {
     }
     c0c1.extend_from_slice(&c1);
     s.write_all(&c0c1)?;
+    s.flush()?;
     let mut s0s1 = vec![0u8; 1 + 1536];
     s.read_exact(&mut s0s1)?;
     s.write_all(&s0s1[1..])?; // C2 = S1
+    s.flush()?;
     let mut s2 = vec![0u8; 1536];
     s.read_exact(&mut s2)?;
     Ok(())
 }
 
 /// Connect and publish: returns the socket, a reader and the stream id.
-fn connect_publish(u: &RtmpUrl) -> io::Result<(TcpStream, ChunkReader<TcpStream>, u32)> {
-    let addr = format!("{}:{}", u.host, u.port);
-    let mut s = TcpStream::connect(&addr)?;
-    s.set_nodelay(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    handshake(&mut s)?;
+fn connect_publish(u: &RtmpUrl) -> io::Result<(Conn, ChunkReader<ConnRead>, u32)> {
+    let conn = open(u)?;
+    let done = Arc::new(AtomicBool::new(false));
+    let mut rd = ConnRead {
+        c: conn.clone(),
+        done,
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(10)),
+    };
+    struct Duplex<'a>(&'a mut ConnRead, &'a Conn);
+    impl Read for Duplex<'_> {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+    impl Write for Duplex<'_> {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            send(self.1, b).map(|_| b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    handshake(&mut Duplex(&mut rd, &conn))?;
+    let s = &conn;
     let mut out = Vec::new();
     write_message(
         &mut out,
@@ -538,8 +676,8 @@ fn connect_publish(u: &RtmpUrl) -> io::Result<(TcpStream, ChunkReader<TcpStream>
         ])],
     );
     write_message(&mut out, 3, 0, msg::COMMAND_AMF0, 0, &connect);
-    s.write_all(&out)?;
-    let mut r = ChunkReader::new(s.try_clone()?);
+    send(s, &out)?;
+    let mut r = ChunkReader::new(rd);
     let mut stage = 0; // 0 connect, 1 createStream, 2 publish
     let mut stream_id = 0u32;
     loop {
@@ -570,7 +708,7 @@ fn connect_publish(u: &RtmpUrl) -> io::Result<(TcpStream, ChunkReader<TcpStream>
                     0,
                     &command("createStream", 4.0, &[Amf::Null]),
                 );
-                s.write_all(&out)?;
+                send(s, &out)?;
                 stage = 1;
             }
             (1, "_result") if v.get(1).and_then(|a| a.as_f64()) == Some(4.0) => {
@@ -588,7 +726,7 @@ fn connect_publish(u: &RtmpUrl) -> io::Result<(TcpStream, ChunkReader<TcpStream>
                         &[Amf::Null, Amf::Str(u.key.clone()), Amf::Str("live".into())],
                     ),
                 );
-                s.write_all(&out)?;
+                send(s, &out)?;
                 stage = 2;
             }
             (_, "onStatus") => {
@@ -599,8 +737,8 @@ fn connect_publish(u: &RtmpUrl) -> io::Result<(TcpStream, ChunkReader<TcpStream>
                     .unwrap_or("")
                     .to_string();
                 if code == "NetStream.Publish.Start" {
-                    s.set_read_timeout(None)?;
-                    return Ok((s, r, stream_id));
+                    r.r.deadline = None;
+                    return Ok((conn.clone(), r, stream_id));
                 }
                 if code.contains("Failed") || code.contains("BadName") || code.contains("Rejected")
                 {
@@ -641,9 +779,9 @@ impl Publisher {
         };
         stats.connected.store(true, Ordering::Relaxed);
         let queue = Arc::new((Mutex::new(SendQueue::default()), Condvar::new()));
-        let done = Arc::new(AtomicBool::new(false));
+        let done = reader.r.done.clone();
         // control messages from the server (ping, ack window)
-        let mut ctrl_sock = sock.try_clone()?;
+        let ctrl_sock = sock.clone();
         let d2 = done.clone();
         std::thread::Builder::new()
             .name("rtmp: recv".into())
@@ -666,18 +804,18 @@ impl Publisher {
                         }
                         _ => {}
                     }
-                    if reader.bytes_read - acked >= window / 2 {
-                        acked = reader.bytes_read;
+                    if reader.bytes_read() - acked >= window / 2 {
+                        acked = reader.bytes_read();
                         write_message(&mut out, 2, 0, msg::ACK, 0, &(acked as u32).to_be_bytes());
                     }
-                    if !out.is_empty() && ctrl_sock.write_all(&out).is_err() {
+                    if !out.is_empty() && send(&ctrl_sock, &out).is_err() {
                         break;
                     }
                 }
             })?;
         // sender
         let (q2, d3, st2) = (queue.clone(), done.clone(), stats.clone());
-        let mut send_sock = sock.try_clone()?;
+        let send_sock = sock.clone();
         let sender = std::thread::Builder::new()
             .name("rtmp: send".into())
             .spawn(move || -> io::Result<()> {
@@ -710,7 +848,7 @@ impl Publisher {
                         _ => (6, t.data),
                     };
                     write_message(&mut buf, csid, t.ts, t.typ, stream_id, &payload);
-                    send_sock.write_all(&buf)?;
+                    send(&send_sock, &buf)?;
                     st2.bytes_sent
                         .fetch_add(buf.len() as u64, Ordering::Relaxed);
                 }
@@ -760,9 +898,8 @@ impl Publisher {
                 &[Amf::Null, Amf::Number(stream_id as f64)],
             ),
         );
-        let mut s = sock;
-        let _ = s.write_all(&out);
-        let _ = s.shutdown(std::net::Shutdown::Both);
+        let _ = send(&sock, &out);
+        let _ = sock.lock().tcp().shutdown(std::net::Shutdown::Both);
         let r = res.and(sent);
         if r.is_err() {
             stats.failed.store(true, Ordering::Relaxed);
@@ -795,6 +932,10 @@ mod tests {
         assert_eq!(u.key, "abc?x=1");
         assert_eq!(u.port, 1935);
         assert_eq!(u.tc_url, "rtmp://live.example.com/app/inst");
+        let t = parse_url("rtmps://a.rtmps.youtube.com/live2/k").unwrap();
+        assert!(t.tls);
+        assert_eq!(t.port, 443);
+        assert_eq!(t.tc_url, "rtmps://a.rtmps.youtube.com/live2");
     }
 
     fn vtag(ts: u32, key: bool) -> FlvTag {
@@ -821,86 +962,88 @@ mod tests {
         assert_eq!(q.len(), before + 1);
     }
 
-    /// Minimal RTMP server: handshake, answers connect/createStream/publish
-    /// and collects media messages.
-    #[test]
-    fn publishes_to_server() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
-            let mut c0c1 = vec![0u8; 1537];
-            s.read_exact(&mut c0c1).unwrap();
-            let mut s0s1s2 = vec![3u8];
-            s0s1s2.extend_from_slice(&[0u8; 1536]);
-            s0s1s2.extend_from_slice(&c0c1[1..]);
-            s.write_all(&s0s1s2).unwrap();
-            let mut c2 = vec![0u8; 1536];
-            s.read_exact(&mut c2).unwrap();
-            let mut r = ChunkReader::new(s.try_clone().unwrap());
-            let mut media = Vec::new();
-            let mut key = String::new();
-            loop {
-                let Ok(m) = r.next() else { break };
-                let mut out = Vec::new();
-                match m.typ {
-                    msg::COMMAND_AMF0 => {
-                        let v = amf_decode(&m.payload);
-                        let name = v[0].as_str().unwrap().to_string();
-                        let tx = v[1].as_f64().unwrap();
-                        match name.as_str() {
-                            "connect" => write_message(
+    pub(super) static TEST_ROOT: Mutex<Option<rustls::pki_types::CertificateDer<'static>>> =
+        Mutex::new(None);
+
+    /// Minimal RTMP server session: handshake, answers connect /
+    /// createStream / publish and collects media messages.
+    fn serve(mut s: impl Read + Write) -> (String, Vec<(u8, u32, usize)>) {
+        let mut c0c1 = vec![0u8; 1537];
+        s.read_exact(&mut c0c1).unwrap();
+        let mut s0s1s2 = vec![3u8];
+        s0s1s2.extend_from_slice(&[0u8; 1536]);
+        s0s1s2.extend_from_slice(&c0c1[1..]);
+        s.write_all(&s0s1s2).unwrap();
+        s.flush().unwrap();
+        let mut c2 = vec![0u8; 1536];
+        s.read_exact(&mut c2).unwrap();
+        let mut r = ChunkReader::new(());
+        let mut media = Vec::new();
+        let mut key = String::new();
+        loop {
+            let Ok(m) = r.next_from(&mut s) else { break };
+            let mut out = Vec::new();
+            match m.typ {
+                msg::COMMAND_AMF0 => {
+                    let v = amf_decode(&m.payload);
+                    let name = v[0].as_str().unwrap().to_string();
+                    let tx = v[1].as_f64().unwrap();
+                    match name.as_str() {
+                        "connect" => write_message(
+                            &mut out,
+                            3,
+                            0,
+                            msg::COMMAND_AMF0,
+                            0,
+                            &command("_result", tx, &[Amf::Null, Amf::Null]),
+                        ),
+                        "createStream" => write_message(
+                            &mut out,
+                            3,
+                            0,
+                            msg::COMMAND_AMF0,
+                            0,
+                            &command("_result", tx, &[Amf::Null, Amf::Number(1.0)]),
+                        ),
+                        "publish" => {
+                            key = v[3].as_str().unwrap().to_string();
+                            write_message(
                                 &mut out,
-                                3,
+                                5,
                                 0,
                                 msg::COMMAND_AMF0,
-                                0,
-                                &command("_result", tx, &[Amf::Null, Amf::Null]),
-                            ),
-                            "createStream" => write_message(
-                                &mut out,
-                                3,
-                                0,
-                                msg::COMMAND_AMF0,
-                                0,
-                                &command("_result", tx, &[Amf::Null, Amf::Number(1.0)]),
-                            ),
-                            "publish" => {
-                                key = v[3].as_str().unwrap().to_string();
-                                write_message(
-                                    &mut out,
-                                    5,
-                                    0,
-                                    msg::COMMAND_AMF0,
-                                    1,
-                                    &command(
-                                        "onStatus",
-                                        0.0,
-                                        &[
-                                            Amf::Null,
-                                            Amf::Object(vec![(
-                                                "code".into(),
-                                                Amf::Str("NetStream.Publish.Start".into()),
-                                            )]),
-                                        ],
-                                    ),
-                                );
-                            }
-                            "deleteStream" => break,
-                            _ => {}
+                                1,
+                                &command(
+                                    "onStatus",
+                                    0.0,
+                                    &[
+                                        Amf::Null,
+                                        Amf::Object(vec![(
+                                            "code".into(),
+                                            Amf::Str("NetStream.Publish.Start".into()),
+                                        )]),
+                                    ],
+                                ),
+                            );
                         }
+                        "deleteStream" => break,
+                        _ => {}
                     }
-                    msg::AUDIO | msg::VIDEO | msg::DATA_AMF0 => {
-                        media.push((m.typ, m.ts, m.payload.len()))
-                    }
-                    _ => {}
                 }
-                if !out.is_empty() {
-                    s.write_all(&out).unwrap();
+                msg::AUDIO | msg::VIDEO | msg::DATA_AMF0 => {
+                    media.push((m.typ, m.ts, m.payload.len()))
                 }
+                _ => {}
             }
-            (key, media)
-        });
+            if !out.is_empty() {
+                s.write_all(&out).unwrap();
+                s.flush().unwrap();
+            }
+        }
+        (key, media)
+    }
+
+    fn sample_flv() -> Vec<u8> {
         // FLV: header, metadata, a big keyframe (spans chunks), audio
         let mut flv = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
         let mut tag = |typ: u8, ts: u32, data: &[u8]| {
@@ -921,6 +1064,25 @@ mod tests {
         tag(9, 0, &key);
         tag(8, 23, &[0xAF, 1, 1, 2, 3]);
         tag(9, 33, &[0x27, 1, 0, 0, 0, 9]);
+        flv
+    }
+
+    fn check(key: &str, media: &[(u8, u32, usize)], stats: &Stats) {
+        assert_eq!(key, "streamkey");
+        assert_eq!(media.len(), 4, "{media:?}");
+        assert_eq!(media[0].0, msg::DATA_AMF0);
+        assert_eq!(media[1], (msg::VIDEO, 0, 10_005));
+        assert_eq!(media[2], (msg::AUDIO, 23, 5));
+        assert!(stats.bytes_sent.load(Ordering::Relaxed) > 10_000);
+        assert!(!stats.failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn publishes_to_server() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || serve(l.accept().unwrap().0));
+        let flv = sample_flv();
         let stats = Arc::new(Stats::default());
         Publisher::run(
             &format!("rtmp://127.0.0.1:{port}/live/streamkey"),
@@ -929,12 +1091,40 @@ mod tests {
         )
         .unwrap();
         let (key, media) = server.join().unwrap();
-        assert_eq!(key, "streamkey");
-        assert_eq!(media.len(), 4, "{media:?}");
-        assert_eq!(media[0].0, msg::DATA_AMF0);
-        assert_eq!(media[1], (msg::VIDEO, 0, 10_005));
-        assert_eq!(media[2], (msg::AUDIO, 23, 5));
-        assert!(stats.bytes_sent.load(Ordering::Relaxed) > 10_000);
-        assert!(!stats.failed.load(Ordering::Relaxed));
+        check(&key, &media, &stats);
+    }
+
+    /// rtmps:// through rustls against a TLS server with a test CA.
+    #[test]
+    fn publishes_over_tls() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = ck.cert.der().clone();
+        *TEST_ROOT.lock() = Some(cert.clone());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.key_pair.serialize_der().into());
+        #[allow(deprecated)]
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let tcp = l.accept().unwrap().0;
+            let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+            serve(rustls::StreamOwned::new(conn, tcp))
+        });
+        let stats = Arc::new(Stats::default());
+        Publisher::run(
+            &format!("rtmps://localhost:{port}/live/streamkey"),
+            std::io::Cursor::new(sample_flv()),
+            stats.clone(),
+        )
+        .unwrap();
+        let (key, media) = server.join().unwrap();
+        check(&key, &media, &stats);
     }
 }
