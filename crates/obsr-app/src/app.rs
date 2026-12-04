@@ -4597,7 +4597,37 @@ impl App {
                                         }
                                     });
                                 ui.end_row();
+                                if p.rec_quality != "Stream" {
+                                    ui.label("録画エンコーダ");
+                                    let cur = VideoEncoder::from_obs_id(&p.rec_encoder);
+                                    egui::ComboBox::from_id_salt("recenc")
+                                        .selected_text(cur.label())
+                                        .show_ui(ui, |ui| {
+                                            for e in VideoEncoder::ALL {
+                                                if ui.selectable_label(cur == e, e.label()).clicked() {
+                                                    p.rec_encoder = e.obs_id().to_string();
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
                             } else {
+                                ui.label("録画エンコーダ");
+                                let same = p.rec_encoder == "none" || p.rec_encoder.is_empty();
+                                let cur = VideoEncoder::from_obs_id(&p.rec_encoder);
+                                egui::ComboBox::from_id_salt("advrecenc")
+                                    .selected_text(if same { "(配信エンコーダを使用)" } else { cur.label() })
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(same, "(配信エンコーダを使用)").clicked() {
+                                            p.rec_encoder = "none".into();
+                                        }
+                                        for e in VideoEncoder::ALL {
+                                            if ui.selectable_label(!same && cur == e, e.label()).clicked() {
+                                                p.rec_encoder = e.obs_id().to_string();
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
                                 ui.label("録画ファイルの自動分割");
                                 ui.checkbox(&mut p.rec_split, "");
                                 ui.end_row();

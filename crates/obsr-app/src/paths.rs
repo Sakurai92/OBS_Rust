@@ -135,7 +135,6 @@ impl Paths {
         let mut ini = Ini::load(&path).unwrap_or_default();
         p.write_ini(&mut ini);
         ini.set("SimpleOutput", "StreamEncoder", encoder_id);
-        ini.set("SimpleOutput", "RecEncoder", encoder_id);
         std::fs::write(&path, ini.to_string())?;
         let svc = if p.stream_service_type == "whip_custom" {
             serde_json::json!({

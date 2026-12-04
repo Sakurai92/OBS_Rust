@@ -503,6 +503,11 @@ impl Profile {
         ini.set("SimpleOutput", "VBitrate", self.video_bitrate_kbps);
         ini.set("SimpleOutput", "ABitrate", self.audio_bitrate_kbps);
         ini.set("SimpleOutput", "StreamEncoder", &self.stream_encoder);
+        if self.output_mode == "Advanced" {
+            ini.set("AdvOut", "RecEncoder", &self.rec_encoder);
+        } else {
+            ini.set("SimpleOutput", "RecEncoder", &self.rec_encoder);
+        }
         ini.set("SimpleOutput", "RecRBTime", self.replay_buffer_seconds);
         ini.set("SimpleOutput", "RecRBSize", self.replay_buffer_mb);
         // the advanced-mode keys too, so switching modes keeps the values

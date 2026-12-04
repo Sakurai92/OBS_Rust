@@ -389,7 +389,17 @@ impl EngineHandle {
             fps_den: p.fps_den,
             sample_rate: p.sample_rate,
             channels: p.channels,
-            encoder: *self.shared.encoder.lock(),
+            // separate recording encoder (Simple: RecQuality != Stream,
+            // Advanced: RecEncoder != "none" = use stream encoder)
+            encoder: match (kind, p.output_mode.as_str(), p.rec_quality.as_str()) {
+                (OutputKind::Recording, "Simple", q) if q != "Stream" && !p.rec_encoder.is_empty() => {
+                    VideoEncoder::from_obs_id(&p.rec_encoder)
+                }
+                (OutputKind::Recording, "Advanced", _) if p.rec_encoder != "none" && !p.rec_encoder.is_empty() => {
+                    VideoEncoder::from_obs_id(&p.rec_encoder)
+                }
+                _ => *self.shared.encoder.lock(),
+            },
             video_bitrate_kbps: p.video_bitrate_kbps,
             audio_bitrate_kbps: p.audio_bitrate_kbps,
             color: obsr_core::color::VideoColor::from_profile(&p),
