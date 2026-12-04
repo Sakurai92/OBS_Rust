@@ -47,6 +47,8 @@ pub struct GeneralSettings {
     pub sys_tray_minimize: bool,
     /// [General] HotkeyFocusType
     pub hotkey_focus: String,
+    /// [General] BrowserHWAccel
+    pub browser_hw_accel: bool,
 }
 
 /// 0x00BBGGRR -> Color32
@@ -121,6 +123,7 @@ impl Default for GeneralSettings {
             sys_tray_when_started: false,
             sys_tray_minimize: false,
             hotkey_focus: "NeverDisableHotkeys".into(),
+            browser_hw_accel: true,
         }
     }
 }
@@ -203,6 +206,7 @@ impl GeneralSettings {
                 .get("General", "HotkeyFocusType")
                 .unwrap_or("NeverDisableHotkeys")
                 .to_string(),
+            browser_hw_accel: b("General", "BrowserHWAccel", true),
         }
     }
 
@@ -253,6 +257,7 @@ impl GeneralSettings {
         ini.set(w, "SysTrayWhenStarted", self.sys_tray_when_started);
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
         ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
+        ini.set("General", "BrowserHWAccel", self.browser_hw_accel);
     }
 
     pub fn apply_hotkey_focus(&self) {

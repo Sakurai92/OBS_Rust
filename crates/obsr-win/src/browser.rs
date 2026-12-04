@@ -21,6 +21,10 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Settings > Advanced > Sources "Enable Browser Source Hardware
+/// Acceleration" (OBS: [General] BrowserHWAccel, applies on restart).
+pub static HW_ACCEL: AtomicBool = AtomicBool::new(true);
+
 pub const DEFAULT_CSS: &str =
     "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }";
 
@@ -321,6 +325,16 @@ fn run(
         cfg.url.hash(&mut h);
         dir = dir.join(format!("audio-{:016x}", h.finish()));
     }
+    let hw = HW_ACCEL.load(Ordering::Relaxed);
+    if !hw {
+        // different browser arguments need their own user data folder
+        dir = dir.join("nogpu");
+    }
+    let opts = CoreWebView2EnvironmentOptions::default();
+    if !hw {
+        unsafe { opts.set_additional_browser_arguments("--disable-gpu".into()) };
+    }
+    let opts: ICoreWebView2EnvironmentOptions = opts.into();
     let dir = HSTRING::from(dir.to_string_lossy().as_ref());
     let env = {
         let slot = Arc::new(Mutex::new(None));
@@ -330,7 +344,7 @@ fn run(
                 CreateCoreWebView2EnvironmentWithOptions(
                     PCWSTR::null(),
                     PCWSTR(dir.as_ptr()),
-                    None,
+                    &opts,
                     &h,
                 )
                 .map_err(webview2_com::Error::WindowsError)

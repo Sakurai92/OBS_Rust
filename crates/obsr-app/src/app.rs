@@ -226,6 +226,10 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_japanese_font(&cc.egui_ctx);
         let (paths, collection, profile, note) = Paths::load_or_init();
+        obsr_win::browser::HW_ACCEL.store(
+            general::GeneralSettings::load().browser_hw_accel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let engine = Engine::start(collection, profile);
         let mut app = Self {
             engine,
@@ -4264,6 +4268,9 @@ impl App {
                             ui.end_row();
                             ui.label("OBS をキャプチャから隠す");
                             ui.checkbox(&mut g.hide_from_capture, "");
+                            ui.end_row();
+                            ui.label("ソース");
+                            ui.checkbox(&mut g.browser_hw_accel, "ブラウザソースのハードウェアアクセラレーションを有効にする (再起動が必要)");
                             ui.end_row();
                             ui.label("ホットキーのフォーカス動作");
                             let hf = [
