@@ -2039,7 +2039,7 @@ impl App {
         let (items, scene) = {
             let c = self.engine.shared.collection.lock();
             let scene = c.current_scene.clone();
-            let items: Vec<(i64, String, bool, bool, String)> = c
+            let items: Vec<(i64, String, bool, bool, String, Option<Color32>)> = c
                 .scene(&scene)
                 .map(|s| {
                     s.items
@@ -2050,7 +2050,14 @@ impl App {
                                 .source(&i.source)
                                 .map(|s| s.id.clone())
                                 .unwrap_or_default();
-                            (i.id, i.source.clone(), i.visible, i.locked, id)
+                            let col = i
+                                .extra
+                                .get("private_settings")
+                                .and_then(|p| p.get("color"))
+                                .and_then(|v| v.as_str())
+                                .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
+                                .map(|v| Color32::from_rgba_unmultiplied((v >> 16) as u8, (v >> 8) as u8, v as u8, 90));
+                            (i.id, i.source.clone(), i.visible, i.locked, id, col)
                         })
                         .collect()
                 })
@@ -2061,8 +2068,8 @@ impl App {
             .id_salt("sources")
             .max_height(ui.available_height() - 30.0)
             .show(ui, |ui| {
-                for (id, name, visible, locked, sid) in items {
-                    ui.horizontal(|ui| {
+                for (id, name, visible, locked, sid, col) in items {
+                    egui::Frame::new().fill(col.unwrap_or(Color32::TRANSPARENT)).show(ui, |ui| ui.horizontal(|ui| {
                         let mut v = visible;
                         if ui
                             .checkbox(&mut v, "")
@@ -2101,7 +2108,7 @@ impl App {
                             self.open_props(&name);
                         }
                         r.context_menu(|ui| self.item_menu(ui, id));
-                    });
+                    }));
                 }
             });
         if !self.view.listbox_toolbars {
@@ -2546,6 +2553,50 @@ impl App {
                     set(self, &|i| i.scale_filter = v);
                     ui.close();
                 }
+            }
+        });
+        // OBS 30 "色を設定" (private_settings color-preset / color)
+        ui.menu_button("色を設定", |ui| {
+            const PRESETS: [(&str, &str); 8] = [
+                ("#ff5555", "赤"),
+                ("#ffaa55", "オレンジ"),
+                ("#ffff55", "黄"),
+                ("#55ff55", "緑"),
+                ("#55ffff", "シアン"),
+                ("#5555ff", "青"),
+                ("#aa55ff", "紫"),
+                ("#ff55ff", "ピンク"),
+            ];
+            let mut pick: Option<Option<(i64, String)>> = None;
+            if ui.button("なし").clicked() {
+                pick = Some(None);
+            }
+            ui.horizontal(|ui| {
+                for (i, (hex, name)) in PRESETS.iter().enumerate() {
+                    let v = u32::from_str_radix(&hex[1..], 16).unwrap_or(0);
+                    let c = Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+                    if ui.add(egui::Button::new("  ").fill(c)).on_hover_text(*name).clicked() {
+                        pick = Some(Some((i as i64 + 1, hex.to_string())));
+                    }
+                }
+            });
+            if let Some(p) = pick {
+                set(self, &|i| {
+                    let ps = i.extra.entry("private_settings".to_string()).or_insert_with(|| serde_json::json!({}));
+                    if let Some(o) = ps.as_object_mut() {
+                        match &p {
+                            Some((n, hex)) => {
+                                o.insert("color-preset".into(), (*n).into());
+                                o.insert("color".into(), hex.clone().into());
+                            }
+                            None => {
+                                o.remove("color-preset");
+                                o.remove("color");
+                            }
+                        }
+                    }
+                });
+                ui.close();
             }
         });
         for (key, label) in [("show_transition", "表示トランジション"), ("hide_transition", "非表示トランジション")] {
