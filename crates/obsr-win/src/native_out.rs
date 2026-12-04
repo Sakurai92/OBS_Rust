@@ -258,7 +258,7 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
     };
     // encoder options the Media Foundation path cannot express go to ffmpeg
     let tuning_ok = cfg.tuning.as_ref().is_none_or(|t| {
-        t.rate_control == "CBR" && t.preset.is_empty() && t.profile.is_empty() && t.bframes < 0
+        t.rate_control == "CBR" && t.preset.is_empty() && t.profile.is_empty() && t.bframes < 0 && t.opts.is_empty()
     });
     hw && target
         && tuning_ok

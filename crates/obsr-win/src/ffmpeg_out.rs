@@ -372,6 +372,12 @@ impl OutputConfig {
             if t.bframes >= 0 {
                 set(&mut a, "-bf", &t.bframes.to_string());
             }
+            if self.encoder == VideoEncoder::X264 && !t.opts.trim().is_empty() {
+                let p: Vec<&str> = t.opts.split_whitespace().filter(|x| x.contains('=')).collect();
+                if !p.is_empty() {
+                    set(&mut a, "-x264-params", &p.join(":"));
+                }
+            }
             if t.rate_control == "VBR" && a.iter().any(|x| x == "-rc") {
                 set(&mut a, "-rc", "vbr");
             }

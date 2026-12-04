@@ -395,14 +395,38 @@ impl EngineHandle {
         // advanced output: per-encoder settings (streamEncoder.json /
         // recordEncoder.json; recording uses the stream encoder when
         // RecEncoder is "none")
-        let tuning = (p.output_mode == "Advanced").then(|| match kind {
-            OutputKind::Recording | OutputKind::ReplayBuffer
-                if p.rec_encoder != "none" && !p.rec_encoder.is_empty() =>
-            {
-                p.rec_tuning.clone()
-            }
-            _ => p.stream_tuning.clone(),
-        });
+        let tuning = if p.output_mode == "Advanced" {
+            Some(match kind {
+                OutputKind::Recording | OutputKind::ReplayBuffer
+                    if p.rec_encoder != "none" && !p.rec_encoder.is_empty() =>
+                {
+                    p.rec_tuning.clone()
+                }
+                _ => p.stream_tuning.clone(),
+            })
+        } else if p.simple_use_advanced {
+            // simple output "Enable Advanced Encoder Settings"
+            let enc = VideoEncoder::from_obs_id(&p.stream_encoder);
+            let preset = match enc {
+                VideoEncoder::X264 => p.simple_preset_x264.clone(),
+                VideoEncoder::QsvH264 => match p.simple_preset_qsv.as_str() {
+                    "speed" => "veryfast",
+                    "quality" => "veryslow",
+                    _ => "medium",
+                }
+                .to_string(),
+                VideoEncoder::AmfH264 => p.simple_preset_amd.clone(),
+                _ => p.simple_preset_nvenc.clone(),
+            };
+            Some(obsr_core::profile::EncoderTuning {
+                bitrate: p.video_bitrate_kbps,
+                preset,
+                opts: if enc == VideoEncoder::X264 { p.simple_x264_opts.clone() } else { String::new() },
+                ..Default::default()
+            })
+        } else {
+            None
+        };
         let cfg = OutputConfig {
             ffmpeg: find_ffmpeg(),
             target,

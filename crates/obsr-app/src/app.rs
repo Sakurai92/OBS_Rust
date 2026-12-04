@@ -3415,7 +3415,8 @@ impl App {
             });
         }
         let replay = self.engine.is_active(OutputKind::ReplayBuffer);
-        ui.horizontal(|ui| {
+        let replay_on = replay || self.engine.shared.profile.lock().replay_enabled;
+        if replay_on { ui.horizontal(|ui| {
             if ui
                 .add_sized(
                     [w - 40.0, 26.0],
@@ -3436,7 +3437,7 @@ impl App {
             {
                 self.save_replay();
             }
-        });
+        }); }
         // OBS order: virtual camera, studio mode, settings, exit
         let vc = self.engine.virtualcam_active();
         ui.horizontal(|ui| {
@@ -4976,6 +4977,39 @@ impl App {
                                         .speed(50),
                                 );
                                 ui.end_row();
+                                ui.label("");
+                                ui.checkbox(&mut p.simple_use_advanced, "エンコーダの詳細設定を有効にする");
+                                ui.end_row();
+                                if p.simple_use_advanced {
+                                    let enc = VideoEncoder::from_obs_id(&p.stream_encoder);
+                                    let (cur, opts): (&mut String, Vec<(&str, &str)>) = match enc {
+                                        VideoEncoder::X264 => (
+                                            &mut p.simple_preset_x264,
+                                            ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"]
+                                                .iter().map(|x| (*x, *x)).collect(),
+                                        ),
+                                        VideoEncoder::QsvH264 => (&mut p.simple_preset_qsv, vec![("speed", "速度"), ("balanced", "バランス"), ("quality", "品質")]),
+                                        VideoEncoder::AmfH264 => (&mut p.simple_preset_amd, vec![("speed", "速度"), ("balanced", "バランス"), ("quality", "品質")]),
+                                        _ => (
+                                            &mut p.simple_preset_nvenc,
+                                            vec![("p1", "P1: 最速"), ("p2", "P2"), ("p3", "P3"), ("p4", "P4: 中"), ("p5", "P5: 遅い (高品質)"), ("p6", "P6"), ("p7", "P7: 最も遅い (最高品質)")],
+                                        ),
+                                    };
+                                    ui.label("エンコーダプリセット");
+                                    egui::ComboBox::from_id_salt("simplepre")
+                                        .selected_text(opts.iter().find(|o| o.0 == cur.as_str()).map(|o| o.1).unwrap_or(cur.as_str()).to_string())
+                                        .show_ui(ui, |ui| {
+                                            for (v, l) in &opts {
+                                                ui.selectable_value(cur, v.to_string(), *l);
+                                            }
+                                        });
+                                    ui.end_row();
+                                    if enc == VideoEncoder::X264 {
+                                        ui.label("カスタムエンコーダ設定");
+                                        ui.add(egui::TextEdit::singleline(&mut p.simple_x264_opts).desired_width(280.0).hint_text("key=value ..."));
+                                        ui.end_row();
+                                    }
+                                }
                             }
                             ui.label("音声ビットレート");
                             egui::ComboBox::from_id_salt("ab")
@@ -4989,6 +5023,9 @@ impl App {
                                         );
                                     }
                                 });
+                            ui.end_row();
+                            ui.label("リプレイバッファ");
+                            ui.checkbox(&mut p.replay_enabled, "リプレイバッファを有効にする");
                             ui.end_row();
                             ui.label("リプレイバッファの最大時間");
                             ui.add(

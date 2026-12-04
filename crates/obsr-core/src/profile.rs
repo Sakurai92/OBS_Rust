@@ -77,6 +77,16 @@ pub struct Profile {
     pub rec_format: String,
     /// MuxerCustom / RecMuxerCustom (ffmpeg muxer options, key=value)
     pub mux_custom: String,
+    /// [SimpleOutput] UseAdvanced + Preset / NVENCPreset2 / QSVPreset /
+    /// AMDPreset + x264Settings
+    pub simple_use_advanced: bool,
+    pub simple_preset_x264: String,
+    pub simple_preset_nvenc: String,
+    pub simple_preset_qsv: String,
+    pub simple_preset_amd: String,
+    pub simple_x264_opts: String,
+    /// RecRB: replay buffer enabled (button shown)
+    pub replay_enabled: bool,
     /// FileNameWithoutSpace / RecFileNameWithoutSpace
     pub no_space_filename: bool,
     pub rec_encoder: String,
@@ -216,6 +226,8 @@ pub struct EncoderTuning {
     pub profile: String,
     /// B-frames, -1 = encoder default
     pub bframes: i64,
+    /// x264 custom settings (x264opts / x264Settings), `key=value ...`
+    pub opts: String,
 }
 
 impl Default for EncoderTuning {
@@ -229,6 +241,7 @@ impl Default for EncoderTuning {
             preset: String::new(),
             profile: String::new(),
             bframes: -1,
+            opts: String::new(),
         }
     }
 }
@@ -247,6 +260,7 @@ impl EncoderTuning {
             preset: st("preset2").or(st("preset")).unwrap_or_default(),
             profile: st("profile").unwrap_or_default(),
             bframes: n("bf").unwrap_or(-1),
+            opts: st("x264opts").unwrap_or_default(),
         }
     }
     /// Merge into an existing encoder json (unknown keys are kept).
@@ -270,6 +284,9 @@ impl EncoderTuning {
         if self.bframes >= 0 {
             v.insert("bf".into(), self.bframes.into());
         }
+        if !self.opts.is_empty() {
+            v.insert("x264opts".into(), self.opts.clone().into());
+        }
     }
     pub fn constant_quality(&self) -> bool {
         matches!(self.rate_control.as_str(), "CQP" | "CRF" | "ICQ")
@@ -292,6 +309,13 @@ impl Default for Profile {
             rec_path: String::new(),
             rec_format: "mkv".into(),
             mux_custom: String::new(),
+            simple_use_advanced: false,
+            simple_preset_x264: "veryfast".into(),
+            simple_preset_nvenc: "p5".into(),
+            simple_preset_qsv: "balanced".into(),
+            simple_preset_amd: "quality".into(),
+            simple_x264_opts: String::new(),
+            replay_enabled: false,
             no_space_filename: false,
             rec_encoder: "nvenc".into(),
             stream_encoder: "nvenc".into(),
@@ -619,6 +643,15 @@ impl Profile {
             _ => 2,
         };
         p.output_mode = ini.get("Output", "Mode").unwrap_or("Simple").to_string();
+        {
+            let s = |k: &str, d: &str| ini.get("SimpleOutput", k).unwrap_or(d).to_string();
+            p.simple_use_advanced = b("SimpleOutput", "UseAdvanced", false);
+            p.simple_preset_x264 = s("Preset", "veryfast");
+            p.simple_preset_nvenc = s("NVENCPreset2", "p5");
+            p.simple_preset_qsv = s("QSVPreset", "balanced");
+            p.simple_preset_amd = s("AMDPreset", "quality");
+            p.simple_x264_opts = s("x264Settings", "");
+        }
         let simple = p.output_mode != "Advanced";
         if simple {
             p.rec_path = ini
@@ -647,6 +680,7 @@ impl Profile {
             p.replay_buffer_seconds = ini.get_u32("SimpleOutput", "RecRBTime").unwrap_or(20);
             p.replay_buffer_mb = ini.get_u32("SimpleOutput", "RecRBSize").unwrap_or(512);
             p.mux_custom = ini.get("SimpleOutput", "MuxerCustom").unwrap_or("").to_string();
+            p.replay_enabled = b("SimpleOutput", "RecRB", false);
             p.no_space_filename = b("SimpleOutput", "FileNameWithoutSpace", false);
         } else {
             p.rec_path = ini.get("AdvOut", "RecFilePath").unwrap_or("").to_string();
@@ -666,6 +700,7 @@ impl Profile {
             p.replay_buffer_seconds = ini.get_u32("AdvOut", "RecRBTime").unwrap_or(20);
             p.replay_buffer_mb = ini.get_u32("AdvOut", "RecRBSize").unwrap_or(512);
             p.mux_custom = ini.get("AdvOut", "RecMuxerCustom").unwrap_or("").to_string();
+            p.replay_enabled = b("AdvOut", "RecRB", false);
             p.no_space_filename = b("AdvOut", "RecFileNameWithoutSpace", false);
         }
         if let Some(svc) = service {
@@ -727,6 +762,14 @@ impl Profile {
         ini.set("AdvOut", "RecRBTime", self.replay_buffer_seconds);
         ini.set("AdvOut", "RecRBSize", self.replay_buffer_mb);
         ini.set("SimpleOutput", "MuxerCustom", &self.mux_custom);
+        ini.set("SimpleOutput", "RecRB", self.replay_enabled);
+        ini.set("AdvOut", "RecRB", self.replay_enabled);
+        ini.set("SimpleOutput", "UseAdvanced", self.simple_use_advanced);
+        ini.set("SimpleOutput", "Preset", &self.simple_preset_x264);
+        ini.set("SimpleOutput", "NVENCPreset2", &self.simple_preset_nvenc);
+        ini.set("SimpleOutput", "QSVPreset", &self.simple_preset_qsv);
+        ini.set("SimpleOutput", "AMDPreset", &self.simple_preset_amd);
+        ini.set("SimpleOutput", "x264Settings", &self.simple_x264_opts);
         ini.set("AdvOut", "RecMuxerCustom", &self.mux_custom);
         ini.set("SimpleOutput", "FileNameWithoutSpace", self.no_space_filename);
         ini.set("AdvOut", "RecFileNameWithoutSpace", self.no_space_filename);
