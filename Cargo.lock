@@ -1623,6 +1623,7 @@ dependencies = [
  "obsr-win",
  "parking_lot",
  "rfd",
+ "serde",
  "serde_json",
  "windows",
 ]

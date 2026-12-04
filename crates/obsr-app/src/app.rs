@@ -10,6 +10,7 @@ mod multiview;
 mod scripts;
 mod stats;
 mod tools;
+mod view;
 mod wizard;
 use eframe::egui::{
     self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EVec2,
@@ -149,6 +150,11 @@ struct App {
     program_serial: u64,
     selected_item: Option<i64>,
     edit: edit::EditState,
+    view: view::ViewPrefs,
+    /// viewport key -> fullscreen monitor ("projector:N", "srcprojector:N", "multiview")
+    fullscreen: std::collections::HashMap<String, view::MonRect>,
+    dock_reset: bool,
+    dock_gen: u32,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
@@ -212,6 +218,10 @@ impl App {
             program_serial: 0,
             selected_item: None,
             edit: Default::default(),
+            view: view::ViewPrefs::load(),
+            fullscreen: Default::default(),
+            dock_reset: false,
+            dock_gen: 0,
             drag: None,
             settings: None,
             props: None,
@@ -501,14 +511,17 @@ impl App {
             };
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("projector", id)),
-                egui::ViewportBuilder::default()
-                    .with_title(title)
-                    .with_inner_size([960.0, 540.0])
-                    .with_window_level(if on_top {
-                        egui::WindowLevel::AlwaysOnTop
-                    } else {
-                        egui::WindowLevel::Normal
-                    }),
+                view::place(
+                    egui::ViewportBuilder::default()
+                        .with_title(title)
+                        .with_inner_size([960.0, 540.0])
+                        .with_window_level(if on_top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        }),
+                    self.fullscreen.get(&format!("projector:{id}")),
+                ),
                 |vui, _| {
                     let ctx = vui.ctx().clone();
                     egui::CentralPanel::default()
@@ -1142,33 +1155,7 @@ impl App {
                 }
             });
             ui.menu_button("編集(E)", |ui| self.edit_menu(ui));
-            ui.menu_button("表示(V)", |ui| {
-                if ui.button("統計").clicked() {
-                    self.stats.open = true;
-                    ui.close();
-                }
-                if ui.button("マルチビュー (ウィンドウ)").clicked() {
-                    self.mv.open = true;
-                    ui.close();
-                }
-                if ui.button("番組のウィンドウプロジェクター").clicked() {
-                    self.projectors.push((self.next_projector, true));
-                    self.next_projector += 1;
-                    ui.close();
-                }
-                if ui.button("プレビューのウィンドウプロジェクター").clicked() {
-                    self.projectors.push((self.next_projector, false));
-                    self.next_projector += 1;
-                    ui.close();
-                }
-                ui.separator();
-                self.docks_menu(ui);
-                ui.separator();
-                ui.label("音量メーターの種類");
-                ui.radio_value(&mut self.fader, FaderType::Cubic, "3次（既定）");
-                ui.radio_value(&mut self.fader, FaderType::Iec, "IEC 60268-18");
-                ui.radio_value(&mut self.fader, FaderType::Log, "対数");
-            });
+            ui.menu_button("表示(V)", |ui| self.view_menu(ui));
             ui.menu_button("ヘルプ(H)", |ui| {
                 ui.label("OBS_Rust — OBS Studio の Rust 移植版 (GPL-2.0-or-later)");
                 ui.hyperlink_to("OBS Studio", "https://obsproject.com");
@@ -1357,7 +1344,23 @@ impl App {
         let ar = p.height.max(1) as f32 / p.width.max(1) as f32;
         let w = avail.x.min(avail.y / ar.max(0.01));
         if let Some(t) = &self.program_tex {
-            ui.image((t.id(), EVec2::new(w, w * ar)));
+            let r = ui.add(egui::Image::new((t.id(), EVec2::new(w, w * ar))).sense(Sense::click()));
+            // program context menu (OBSBasic::ProgramViewContextMenuRequested)
+            r.context_menu(|ui| {
+                if let Some(m) = view::monitor_menu(ui, "全画面プロジェクター (番組)") {
+                    self.open_fullscreen_projector(true, m);
+                }
+                if ui.button("ウィンドウプロジェクター (番組)").clicked() {
+                    self.projectors.push((self.next_projector, true));
+                    self.next_projector += 1;
+                    ui.close();
+                }
+                if ui.button("スクリーンショット (番組)").clicked() {
+                    let p = self.engine.save_screenshot(None);
+                    self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
+                    ui.close();
+                }
+            });
         }
     }
 
@@ -1772,6 +1775,9 @@ impl App {
                     r.context_menu(|ui| self.scene_menu(ui, name));
                 }
             });
+        if !self.view.listbox_toolbars {
+            return;
+        }
         ui.horizontal(|ui| {
             if ui
                 .small_button("＋")
@@ -1840,6 +1846,9 @@ impl App {
             }
         });
         ui.separator();
+        if let Some(m) = view::monitor_menu(ui, "全画面プロジェクター (シーン)") {
+            self.open_source_projector_fullscreen(name, m);
+        }
         if ui.button("ウィンドウプロジェクター (シーン)").clicked() {
             self.open_source_projector(name);
             ui.close();
@@ -2045,8 +2054,13 @@ impl App {
                                 }
                             });
                         }
+                        let shown = if self.view.source_icons {
+                            format!("{} {name}", view::source_icon(&sid))
+                        } else {
+                            name.clone()
+                        };
                         let r = ui
-                            .selectable_label(self.selected_item == Some(id), &name)
+                            .selectable_label(self.selected_item == Some(id), shown)
                             .on_hover_text(type_label(&sid));
                         if r.clicked() {
                             self.selected_item = Some(id);
@@ -2058,6 +2072,9 @@ impl App {
                     });
                 }
             });
+        if !self.view.listbox_toolbars {
+            return;
+        }
         ui.horizontal(|ui| {
             ui.menu_button("＋", |ui| {
                 for (id, label) in ADDABLE {
@@ -2093,12 +2110,8 @@ impl App {
                 .on_hover_text("選択したソースを削除")
                 .clicked()
             {
-                if let Some(id) = self.selected_item.take() {
-                    self.with_coll(|c| {
-                        if let Some(s) = c.scene_mut(&scene) {
-                            s.remove(id)
-                        }
-                    });
+                if let Some(id) = self.selected_item {
+                    self.ask_remove_item(id);
                 }
             }
             if ui.small_button("⚙").on_hover_text("プロパティ").clicked() {
@@ -2375,6 +2388,9 @@ impl App {
         }
         ui.separator();
         if let Some(n) = self.selected_source_name() {
+            if let Some(m) = view::monitor_menu(ui, "全画面プロジェクター (ソース)") {
+                self.open_source_projector_fullscreen(&n, m);
+            }
             if ui.button("ウィンドウプロジェクター (ソース)").clicked() {
                 self.open_source_projector(&n);
                 ui.close();
@@ -4091,6 +4107,7 @@ impl eframe::App for App {
         self.tools_tick();
         self.scripts_tick();
         self.edit_tick(&ctx);
+        self.view_tick(&ctx);
         self.audio_advanced_window(&ctx);
         self.confirm_remove_window(&ctx);
         if self
@@ -4135,25 +4152,35 @@ impl eframe::App for App {
         }
         self.confirm_window(&ctx);
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("docks")
-            .resizable(true)
-            .default_size(250.0)
-            .min_size(160.0)
-            .show(ui, |ui| {
-                ui.columns(5, |cols| {
-                    self.scenes_dock(&mut cols[0]);
-                    self.sources_dock(&mut cols[1]);
-                    self.mixer_dock(&mut cols[2]);
-                    self.transitions_dock(&mut cols[3]);
-                    self.controls_dock(&mut cols[4]);
+        if self.view.status_bar {
+            egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        }
+        if self.dock_reset {
+            self.dock_reset = false;
+            self.dock_gen += 1;
+        }
+        let shown: Vec<usize> = (0..5).filter(|i| self.view.docks[*i]).collect();
+        if !shown.is_empty() {
+            egui::Panel::bottom(format!("docks{}", self.dock_gen))
+                .resizable(!self.view.docks_locked)
+                .default_size(self.view.dock_height)
+                .min_size(160.0)
+                .show(ui, |ui| {
+                    ui.columns(shown.len(), |cols| {
+                        for (col, &d) in cols.iter_mut().zip(&shown) {
+                            match d {
+                                0 => self.scenes_dock(col),
+                                1 => self.sources_dock(col),
+                                2 => self.mixer_dock(col),
+                                3 => self.transitions_dock(col),
+                                _ => self.controls_dock(col),
+                            }
+                        }
+                    });
                 });
-            });
-        let media = self
-            .selected_source_name()
-            .and_then(|n| self.engine.shared.media(&n));
-        if let Some(m) = media {
-            egui::Panel::bottom("media_controls").show(ui, |ui| media_controls(ui, &m));
+        }
+        if self.view.source_toolbar {
+            self.source_toolbar(ui);
         }
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
         self.dialogs(&ctx);
@@ -4768,7 +4795,7 @@ fn generic_settings_editor(
 }
 
 /// Media controls bar for the selected media source (OBS MediaControls).
-fn media_controls(ui: &mut egui::Ui, m: &obsr_win::mf_media::MediaCtl) {
+pub(crate) fn media_controls(ui: &mut egui::Ui, m: &obsr_win::mf_media::MediaCtl) {
     use obsr_win::mf_media::state;
     use std::sync::atomic::Ordering::Relaxed;
     let fmt = |ms: i64| {

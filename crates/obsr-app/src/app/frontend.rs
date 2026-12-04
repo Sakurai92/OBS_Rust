@@ -63,7 +63,9 @@ impl App {
                         self.next_projector += 1;
                     }
                 },
-                FrontendCmd::OpenSourceProjector(n) => self.open_source_projector(&n),
+                FrontendCmd::OpenSourceProjector(n) => {
+                    self.open_source_projector(&n);
+                }
             }
         }
     }
@@ -113,7 +115,7 @@ impl App {
         }
     }
 
-    pub(super) fn open_source_projector(&mut self, name: &str) {
+    pub(super) fn open_source_projector(&mut self, name: &str) -> u64 {
         let id = self.src_proj.next;
         self.src_proj.next += 1;
         self.src_proj.open.push((id, name.to_string()));
@@ -123,6 +125,13 @@ impl App {
             .lock()
             .entry(name.to_string())
             .or_default();
+        id
+    }
+
+    /// Fullscreen source/scene projector on a monitor.
+    pub(super) fn open_source_projector_fullscreen(&mut self, name: &str, m: super::view::MonRect) {
+        let id = self.open_source_projector(name);
+        self.fullscreen.insert(format!("srcprojector:{id}"), m);
     }
 
     /// Windowed source/scene projectors. Double-click toggles fullscreen.
@@ -162,14 +171,17 @@ impl App {
             });
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("srcprojector", *id)),
-                egui::ViewportBuilder::default()
-                    .with_title(format!("ウィンドウプロジェクター (ソース) - {name}"))
-                    .with_inner_size([960.0, 540.0])
-                    .with_window_level(if on_top {
-                        egui::WindowLevel::AlwaysOnTop
-                    } else {
-                        egui::WindowLevel::Normal
-                    }),
+                super::view::place(
+                    egui::ViewportBuilder::default()
+                        .with_title(format!("ウィンドウプロジェクター (ソース) - {name}"))
+                        .with_inner_size([960.0, 540.0])
+                        .with_window_level(if on_top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        }),
+                    self.fullscreen.get(&format!("srcprojector:{id}")),
+                ),
                 |vui, _| {
                     let ctx = vui.ctx().clone();
                     egui::CentralPanel::default()

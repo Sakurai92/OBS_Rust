@@ -104,6 +104,24 @@ fn start(url: &str, size: (u32, u32)) -> BrowserSource {
 }
 
 impl App {
+    /// Browser docks entries inside View > Docks.
+    pub(super) fn docks_menu_items(&mut self, ui: &mut egui::Ui) {
+        if !self.docks.loaded {
+            self.docks.load();
+        }
+        for d in &mut self.docks.list {
+            ui.checkbox(&mut d.open, &d.title);
+        }
+        if !self.docks.list.is_empty() {
+            ui.separator();
+        }
+        if ui.button("カスタムブラウザドック...").clicked() {
+            self.docks.editor_open = true;
+            ui.close();
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn docks_menu(&mut self, ui: &mut egui::Ui) {
         if !self.docks.loaded {
             self.docks.load();

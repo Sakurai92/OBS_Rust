@@ -675,6 +675,10 @@ impl App {
         ui.menu_button("プレビューのスケーリング", |ui| {
             self.scaling_menu(ui)
         });
+        if let Some(m) = super::view::monitor_menu(ui, "全画面プロジェクター (プレビュー)")
+        {
+            self.open_fullscreen_projector(false, m);
+        }
         if ui.button("ウィンドウプロジェクター (プレビュー)").clicked() {
             self.projectors.push((self.next_projector, false));
             self.next_projector += 1;

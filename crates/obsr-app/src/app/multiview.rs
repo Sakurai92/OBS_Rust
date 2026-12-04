@@ -89,14 +89,17 @@ impl App {
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("multiview"),
-            egui::ViewportBuilder::default()
-                .with_title("マルチビュー")
-                .with_inner_size([1280.0, 720.0])
-                .with_window_level(if on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                }),
+            super::view::place(
+                egui::ViewportBuilder::default()
+                    .with_title("マルチビュー")
+                    .with_inner_size([1280.0, 720.0])
+                    .with_window_level(if on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    }),
+                self.fullscreen.get("multiview"),
+            ),
             |vui, _| {
                 let ctx = vui.ctx().clone();
                 if ctx.input(|i| i.viewport().close_requested()) {
