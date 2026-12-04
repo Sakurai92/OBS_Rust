@@ -29,6 +29,8 @@ pub struct ViewPrefs {
     pub source_icons: bool,
     /// audio mixer vertical layout (BasicWindow VerticalVolControl)
     pub mixer_vertical: bool,
+    /// scenes dock grid mode (BasicWindow gridMode)
+    pub scene_grid: bool,
 }
 
 impl Default for ViewPrefs {
@@ -42,6 +44,7 @@ impl Default for ViewPrefs {
             listbox_toolbars: true,
             source_icons: true,
             mixer_vertical: false,
+            scene_grid: false,
         }
     }
 }

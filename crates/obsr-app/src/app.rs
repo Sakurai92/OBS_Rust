@@ -1765,8 +1765,19 @@ impl App {
             .id_salt("scenes")
             .max_height(ui.available_height() - 30.0)
             .show(ui, |ui| {
-                for name in &order {
-                    let r = ui.selectable_label(*name == current, name);
+                let grid = self.view.scene_grid;
+                let cell = 110.0;
+                let cols = ((ui.available_width() / (cell + 4.0)).floor() as usize).max(1);
+                let rows: Vec<&[String]> = if grid { order.chunks(cols).collect() } else { order.chunks(1).collect() };
+                for row in rows {
+                ui.horizontal(|ui| {
+                for name in row {
+                    let r = if grid {
+                        ui.add_sized([cell, 48.0], egui::Button::selectable(*name == current, name.as_str()))
+                    } else {
+                        let w = ui.available_width();
+                        ui.add_sized([w, 18.0], egui::Button::selectable(*name == current, name.as_str()))
+                    };
                     if r.clicked() && *name != current {
                         self.with_coll(|c| c.current_scene = name.clone());
                         if !self.studio() {
@@ -1782,6 +1793,8 @@ impl App {
                         self.engine.transition_to(name);
                     }
                     r.context_menu(|ui| self.scene_menu(ui, name));
+                }
+                });
                 }
             });
         if !self.view.listbox_toolbars {
@@ -1980,6 +1993,13 @@ impl App {
                     }
                 }
             });
+        }
+        ui.separator();
+        let grid = self.view.scene_grid;
+        if ui.button(if grid { "リストモード" } else { "グリッドモード" }).clicked() {
+            self.view.scene_grid = !grid;
+            self.view.save();
+            ui.close();
         }
     }
 
