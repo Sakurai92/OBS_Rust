@@ -370,6 +370,8 @@ impl EngineHandle {
                         None,
                     )
                 } else if p.delay_enable && p.delay_sec > 0 {
+                    *crate::ffmpeg_out::DELAY_PRESERVE.lock() = (p.delay_preserve && p.reconnect)
+                        .then_some((p.retry_delay, p.max_retries));
                     (
                         Target::DelayedStream {
                             url,

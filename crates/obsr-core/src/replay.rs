@@ -165,9 +165,27 @@ mod tests {
 /// point"); `cancel` drops them instead.
 pub fn delay_flv(
     src: impl std::io::Read + Send + 'static,
-    mut dst: impl std::io::Write,
+    dst: impl std::io::Write,
     delay: std::time::Duration,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    let mut dst = Some(dst);
+    delay_flv_reconnect(src, delay, cancel, move || {
+        dst.take()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "output closed"))
+    })
+}
+
+/// `delay_flv` with OBS' "preserve cutoff point when reconnecting"
+/// (DelayPreserve): when writing fails, `open` is called for a new
+/// destination and the stream resumes from the tag that failed, after a
+/// fresh FLV header and the saved metadata / codec configuration tags.
+/// Delayed packets stay queued meanwhile. Ends when `open` fails.
+pub fn delay_flv_reconnect<W: std::io::Write>(
+    src: impl std::io::Read + Send + 'static,
+    delay: std::time::Duration,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut open: impl FnMut() -> std::io::Result<W>,
 ) -> std::io::Result<()> {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
@@ -182,6 +200,8 @@ pub fn delay_flv(
                 }
             }
         })?;
+    let mut config: Vec<FlvTag> = Vec::new();
+    let mut dst = open()?;
     dst.write_all(&crate::flv::FlvMuxer::file_header())?;
     while let Ok((at, t)) = rx.recv() {
         let due = at + delay;
@@ -195,8 +215,27 @@ pub fn delay_flv(
             }
             std::thread::sleep((due - now).min(std::time::Duration::from_millis(50)));
         }
-        dst.write_all(&crate::flv::tag_bytes(&t))?;
-        dst.flush()?;
+        if t.typ == crate::rtmp::msg::DATA_AMF0 || t.is_config() {
+            config.retain(|c| !(c.typ == t.typ && (c.typ == crate::rtmp::msg::DATA_AMF0 || c.is_config())));
+            config.push(t.clone());
+        }
+        let mut res = dst.write_all(&crate::flv::tag_bytes(&t)).and_then(|_| dst.flush());
+        while res.is_err() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            dst = open()?;
+            res = (|| {
+                dst.write_all(&crate::flv::FlvMuxer::file_header())?;
+                for c in config.iter().filter(|c| !(c.typ == t.typ && c.data == t.data)) {
+                    let mut c = c.clone();
+                    c.ts = t.ts;
+                    dst.write_all(&crate::flv::tag_bytes(&c))?;
+                }
+                dst.write_all(&crate::flv::tag_bytes(&t))?;
+                dst.flush()
+            })();
+        }
     }
     Ok(())
 }
@@ -230,5 +269,62 @@ mod delay_tests {
             "{:?}",
             t0.elapsed()
         );
+    }
+
+    /// DelayPreserve: the first destination fails mid-stream; the second
+    /// gets a new header, the saved config tags, then the cut-off tag.
+    #[test]
+    fn reconnect_resumes_from_cutoff_with_config() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        struct Sink(Arc<Mutex<Vec<u8>>>, usize);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                let mut v = self.0.lock().unwrap();
+                if v.len() + b.len() > self.1 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                v.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cfg = FlvTag { typ: msg::VIDEO, ts: 0, data: vec![0x17, 0, 0, 0, 0, 9] };
+        let f1 = FlvTag { typ: msg::VIDEO, ts: 33, data: vec![0x17, 1, 0, 0, 0, 1] };
+        let f2 = FlvTag { typ: msg::VIDEO, ts: 66, data: vec![0x27, 1, 0, 0, 0, 2] };
+        let (r, mut w) = std::io::pipe().unwrap();
+        let mut input = crate::flv::FlvMuxer::file_header();
+        for t in [&cfg, &f1, &f2] {
+            input.extend(crate::flv::tag_bytes(t));
+        }
+        w.write_all(&input).unwrap();
+        drop(w);
+        // first sink takes the header, config and f1, then breaks
+        let first_len = crate::flv::FlvMuxer::file_header().len()
+            + crate::flv::tag_bytes(&cfg).len()
+            + crate::flv::tag_bytes(&f1).len();
+        let bufs: Vec<Arc<Mutex<Vec<u8>>>> = (0..2).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+        let mut n = 0;
+        let b2 = bufs.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        delay_flv_reconnect(r, Duration::from_millis(1), cancel, move || {
+            n += 1;
+            match n {
+                1 => Ok(Sink(b2[0].clone(), first_len)),
+                2 => Ok(Sink(b2[1].clone(), usize::MAX)),
+                _ => Err(std::io::ErrorKind::NotConnected.into()),
+            }
+        })
+        .unwrap();
+        let second = bufs[1].lock().unwrap().clone();
+        let mut rd = crate::rtmp::FlvReader::new(std::io::Cursor::new(second));
+        let a = rd.next_tag().unwrap();
+        assert!(a.is_config());
+        assert_eq!(a.ts, 66);
+        let b = rd.next_tag().unwrap();
+        assert_eq!(b.data, f2.data);
+        assert!(rd.next_tag().is_err());
     }
 }

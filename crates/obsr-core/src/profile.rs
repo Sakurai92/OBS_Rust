@@ -93,6 +93,8 @@ pub struct Profile {
     /// [Output] DelayEnable / DelaySec (Settings > Advanced > Stream Delay)
     pub delay_enable: bool,
     pub delay_sec: u32,
+    /// [Output] DelayPreserve
+    pub delay_preserve: bool,
     /// [Output] FilenameFormatting
     pub filename_format: String,
     /// [Output] OverwriteIfExists
@@ -331,6 +333,7 @@ impl Default for Profile {
             hotkeys: BTreeMap::new(),
             delay_enable: false,
             delay_sec: 20,
+            delay_preserve: true,
         }
     }
 }
@@ -447,6 +450,7 @@ impl Profile {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         p.delay_sec = ini.get_u32("Output", "DelaySec").unwrap_or(20);
+        p.delay_preserve = ini.get("Output", "DelayPreserve").map(|v| v == "true" || v == "1").unwrap_or(true);
         let o = "Output";
         p.filename_format = ini
             .get(o, "FilenameFormatting")
@@ -784,6 +788,7 @@ impl Profile {
             },
         );
         ini.set("Output", "DelaySec", self.delay_sec);
+        ini.set("Output", "DelayPreserve", self.delay_preserve);
         for (k, v) in &self.hotkeys {
             ini.set("Hotkeys", k, v);
         }

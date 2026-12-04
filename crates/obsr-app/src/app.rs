@@ -4913,6 +4913,10 @@ impl App {
                                         .range(1..=1800)
                                         .suffix(" 秒"),
                                 );
+                                ui.add_enabled(
+                                    p.delay_enable,
+                                    egui::Checkbox::new(&mut p.delay_preserve, "再接続時にカットオフポイントを保持する（遅延を増加）"),
+                                );
                             });
                             ui.end_row();
                         }

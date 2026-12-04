@@ -119,6 +119,10 @@ impl VideoEncoder {
     ];
 }
 
+/// DelayPreserve: (retry delay s, max retries) while the stream delay keeps
+/// its buffer across RTMP reconnects; None = OBS' default restart.
+pub static DELAY_PRESERVE: parking_lot::Mutex<Option<(u32, u32)>> = parking_lot::Mutex::new(None);
+
 #[derive(Clone, Debug)]
 pub enum Target {
     /// Recording file. `format` uses OBS' RecFormat2 names: mkv, mp4, hybrid_mp4, mov, flv, ts, fragmented_mp4.
@@ -1057,6 +1061,66 @@ fn route_flv(
             replay: None,
             cancel: None,
         },
+        Target::DelayedStream { url, delay_sec } if is_rtmp(url) && DELAY_PRESERVE.lock().is_some() => {
+            let (retry, max) = DELAY_PRESERVE.lock().unwrap_or((2, 25));
+            let route = Arc::new(obsr_core::rtmp::Stats::default());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (c2, d) = (cancel.clone(), Duration::from_secs(*delay_sec as u64));
+            let (url, r2) = (url.clone(), route.clone());
+            std::thread::Builder::new()
+                .name("stream delay".into())
+                .spawn(move || {
+                    let base = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let mut attempt = 0u32;
+                    let c3 = c2.clone();
+                    let open = || -> std::io::Result<std::io::PipeWriter> {
+                        if attempt > 0 {
+                            if attempt > max {
+                                return Err(std::io::Error::other("reconnect retries exhausted"));
+                            }
+                            log::warn!("stream delay: reconnecting ({attempt}/{max}), cutoff preserved");
+                            r2.connected.store(false, Ordering::Relaxed);
+                            let until = std::time::Instant::now() + Duration::from_secs(retry as u64);
+                            while std::time::Instant::now() < until {
+                                if c3.load(Ordering::Relaxed) {
+                                    return Err(std::io::Error::other("cancelled"));
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        attempt += 1;
+                        let (r, w) = std::io::pipe()?;
+                        let st = publish(url.clone(), Box::new(r))?;
+                        let (r3, b2) = (r2.clone(), base.clone());
+                        std::thread::spawn(move || loop {
+                            let sent = st.bytes_sent.load(Ordering::Relaxed);
+                            r3.bytes_sent.store(b2.load(Ordering::Relaxed) + sent, Ordering::Relaxed);
+                            r3.dropped_frames.store(st.dropped_frames.load(Ordering::Relaxed), Ordering::Relaxed);
+                            if st.connected.load(Ordering::Relaxed) {
+                                r3.connected.store(true, Ordering::Relaxed);
+                            }
+                            if st.finished.load(Ordering::Relaxed) {
+                                b2.fetch_add(sent, Ordering::Relaxed);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        });
+                        Ok(w)
+                    };
+                    if let Err(e) = obsr_core::replay::delay_flv_reconnect(src, d, c2.clone(), open) {
+                        log::warn!("stream delay: {e}");
+                        if !c2.load(Ordering::Relaxed) {
+                            r2.failed.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    r2.finished.store(true, Ordering::Relaxed);
+                })?;
+            FlvRoute {
+                rtmp: Some(route),
+                replay: None,
+                cancel: Some(cancel),
+            }
+        }
         Target::DelayedStream { url, delay_sec } if is_rtmp(url) => {
             let (r, w) = std::io::pipe()?;
             let cancel = Arc::new(AtomicBool::new(false));
