@@ -3125,6 +3125,63 @@ impl App {
                                 }
                             }
                         }
+                        "wipe_transition" => {
+                            // OBS bundled luma_wipes (procedural fallback when OBS is absent)
+                            const IMGS: [(&str, &str); 11] = [
+                                ("linear-h.png", "水平線形"),
+                                ("linear-v.png", "垂直線形"),
+                                ("linear-topleft.png", "左上から"),
+                                ("linear-topright.png", "右上から"),
+                                ("barndoor-h.png", "観音開き (水平)"),
+                                ("barndoor-v.png", "観音開き (垂直)"),
+                                ("box.png", "ボックス"),
+                                ("radial.png", "放射状"),
+                                ("clock.png", "時計"),
+                                ("diamond.png", "ダイヤモンド"),
+                                ("circle.png", "円"),
+                            ];
+                            let cur = st.get("luma_image").and_then(|v| v.as_str()).unwrap_or("linear-h.png").to_string();
+                            egui::ComboBox::from_label("画像")
+                                .selected_text(IMGS.iter().find(|x| x.0 == cur).map(|x| x.1.to_string()).unwrap_or(cur.clone()))
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in IMGS {
+                                        if ui.selectable_label(cur == v, l).clicked() {
+                                            st.insert("luma_image".into(), v.into());
+                                        }
+                                    }
+                                });
+                            let mut sf = st.get("luma_softness").and_then(|v| v.as_f64()).unwrap_or(0.03);
+                            if ui.add(egui::Slider::new(&mut sf, 0.0..=1.0).text("柔らかさ")).changed() {
+                                st.insert("luma_softness".into(), sf.into());
+                            }
+                            let mut inv = st.get("luma_invert").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if ui.checkbox(&mut inv, "反転").changed() {
+                                st.insert("luma_invert".into(), inv.into());
+                            }
+                        }
+                        "obs_stinger_transition" => {
+                            let path = st.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            ui.horizontal(|ui| {
+                                ui.label("動画ファイル");
+                                ui.label(if path.is_empty() { "（未選択）" } else { &path });
+                                if ui.button("参照").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new()
+                                        .add_filter("動画", &["webm", "mov", "mp4", "mkv", "avi", "gif"])
+                                        .pick_file()
+                                    {
+                                        st.insert("path".into(), f.display().to_string().into());
+                                    }
+                                }
+                            });
+                            let mut pt = st.get("transition_point").and_then(|v| v.as_i64()).unwrap_or(0);
+                            ui.horizontal(|ui| {
+                                ui.label("トランジションポイント");
+                                if ui.add(egui::DragValue::new(&mut pt).range(0..=600_000).suffix(" ms")).changed() {
+                                    st.insert("transition_point".into(), pt.into());
+                                }
+                            });
+                            ui.weak("※ 指定時刻でシーンが切り替わります（ミリ秒指定）");
+                        }
                         "fade_to_color_transition" => {
                             let v = st
                                 .get("color")
