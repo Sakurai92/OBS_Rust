@@ -1,5 +1,6 @@
 use crate::paths::Paths;
 
+mod docks;
 mod filters_ui;
 mod general;
 mod interact;
@@ -182,6 +183,7 @@ struct App {
     scripts: scripts::Scripts,
     stats: stats::Stats,
     interact: interact::Interact,
+    docks: docks::Docks,
     generic_new_key: String,
 }
 
@@ -231,6 +233,7 @@ impl App {
             scripts: Default::default(),
             stats: Default::default(),
             interact: Default::default(),
+            docks: Default::default(),
             generic_new_key: String::new(),
         };
         app.scripts_load();
@@ -1107,6 +1110,8 @@ impl App {
                     self.next_projector += 1;
                     ui.close();
                 }
+                ui.separator();
+                self.docks_menu(ui);
                 ui.separator();
                 ui.label("音量メーターの種類");
                 ui.radio_value(&mut self.fader, FaderType::Cubic, "3次（既定）");
@@ -2609,6 +2614,7 @@ impl App {
         self.scripts_window(ctx);
         self.stats_window(ctx);
         self.interact_window(ctx);
+        self.docks_windows(ctx);
         self.transform_window(ctx);
         self.settings_window(ctx);
     }

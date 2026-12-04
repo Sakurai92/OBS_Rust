@@ -48,24 +48,13 @@ impl App {
         let frame = self.engine.shared.browser_frames.lock().get(&name).cloned();
         if let Some(f) = &frame {
             let f = f.lock();
-            if f.serial != self.interact.serial && f.width > 0 {
-                let mut rgba = f.bgra.clone();
-                for p in rgba.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                }
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [f.width as usize, f.height as usize],
-                    &rgba,
-                );
-                match &mut self.interact.tex {
-                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.interact.tex =
-                            Some(ctx.load_texture("interact", img, egui::TextureOptions::LINEAR))
-                    }
-                }
-                self.interact.serial = f.serial;
-            }
+            update_tex(
+                ctx,
+                &mut self.interact.tex,
+                &mut self.interact.serial,
+                &f,
+                "interact",
+            );
         }
         let mut open = true;
         let mut cmds: Vec<Cmd> = Vec::new();
@@ -87,59 +76,7 @@ impl App {
                 if resp.clicked() || resp.drag_started() {
                     resp.request_focus();
                 }
-                let to_page = |p: egui::Pos2| ((p - resp.rect.min) / scale).to_pos2();
-                let (hover, focused) = (resp.hovered(), resp.has_focus());
-                ui.input(|i| {
-                    let pos = i.pointer.hover_pos().filter(|p| resp.rect.contains(*p));
-                    for e in &i.events {
-                        match e {
-                            egui::Event::PointerMoved(p) if resp.rect.contains(*p) => {
-                                let q = to_page(*p);
-                                cmds.push(Cmd::mouse("mouseMoved", q.x, q.y, "none", 0, 0.0, 0.0));
-                            }
-                            egui::Event::PointerButton {
-                                pos: p,
-                                button,
-                                pressed,
-                                ..
-                            } if resp.rect.contains(*p) => {
-                                let b = match button {
-                                    egui::PointerButton::Secondary => "right",
-                                    egui::PointerButton::Middle => "middle",
-                                    _ => "left",
-                                };
-                                let q = to_page(*p);
-                                let kind = if *pressed {
-                                    "mousePressed"
-                                } else {
-                                    "mouseReleased"
-                                };
-                                cmds.push(Cmd::mouse(kind, q.x, q.y, b, 1, 0.0, 0.0));
-                            }
-                            egui::Event::MouseWheel { delta, .. } if hover => {
-                                if let Some(p) = pos {
-                                    let q = to_page(p);
-                                    cmds.push(Cmd::mouse(
-                                        "mouseWheel",
-                                        q.x,
-                                        q.y,
-                                        "none",
-                                        0,
-                                        -delta.x * 40.0,
-                                        -delta.y * 40.0,
-                                    ));
-                                }
-                            }
-                            egui::Event::Text(t) if focused => cmds.push(Cmd::text(t)),
-                            egui::Event::Key { key, pressed, .. } if focused => {
-                                if let Some((code, k)) = vk(*key) {
-                                    cmds.push(Cmd::key(*pressed, code, k));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                });
+                cmds = page_input(ui, &resp, scale);
             });
         if !cmds.is_empty() {
             let mut q = self.engine.shared.browser_input.lock();
@@ -151,4 +88,88 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
+}
+
+/// Mouse / wheel / keyboard over a page image -> DevTools input commands
+/// (browser source interaction and browser docks).
+pub(super) fn page_input(ui: &egui::Ui, resp: &egui::Response, scale: f32) -> Vec<Cmd> {
+    let mut cmds = Vec::new();
+    let to_page = |p: egui::Pos2| ((p - resp.rect.min) / scale).to_pos2();
+    let (hover, focused) = (resp.hovered(), resp.has_focus());
+    ui.input(|i| {
+        let pos = i.pointer.hover_pos().filter(|p| resp.rect.contains(*p));
+        for e in &i.events {
+            match e {
+                egui::Event::PointerMoved(p) if resp.rect.contains(*p) => {
+                    let q = to_page(*p);
+                    cmds.push(Cmd::mouse("mouseMoved", q.x, q.y, "none", 0, 0.0, 0.0));
+                }
+                egui::Event::PointerButton {
+                    pos: p,
+                    button,
+                    pressed,
+                    ..
+                } if resp.rect.contains(*p) => {
+                    let b = match button {
+                        egui::PointerButton::Secondary => "right",
+                        egui::PointerButton::Middle => "middle",
+                        _ => "left",
+                    };
+                    let q = to_page(*p);
+                    let kind = if *pressed {
+                        "mousePressed"
+                    } else {
+                        "mouseReleased"
+                    };
+                    cmds.push(Cmd::mouse(kind, q.x, q.y, b, 1, 0.0, 0.0));
+                }
+                egui::Event::MouseWheel { delta, .. } if hover => {
+                    if let Some(p) = pos {
+                        let q = to_page(p);
+                        cmds.push(Cmd::mouse(
+                            "mouseWheel",
+                            q.x,
+                            q.y,
+                            "none",
+                            0,
+                            -delta.x * 40.0,
+                            -delta.y * 40.0,
+                        ));
+                    }
+                }
+                egui::Event::Text(t) if focused => cmds.push(Cmd::text(t)),
+                egui::Event::Key { key, pressed, .. } if focused => {
+                    if let Some((code, k)) = vk(*key) {
+                        cmds.push(Cmd::key(*pressed, code, k));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    cmds
+}
+
+/// Upload a new browser frame into an egui texture.
+pub(super) fn update_tex(
+    ctx: &egui::Context,
+    tex: &mut Option<egui::TextureHandle>,
+    serial: &mut u64,
+    f: &obsr_win::browser::BrowserFrame,
+    id: &str,
+) {
+    if f.serial == *serial || f.width == 0 {
+        return;
+    }
+    let mut rgba = f.bgra.clone();
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let img =
+        egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &rgba);
+    match tex {
+        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+        None => *tex = Some(ctx.load_texture(id, img, egui::TextureOptions::LINEAR)),
+    }
+    *serial = f.serial;
 }

@@ -63,7 +63,7 @@
 | obs-filters（音声）: noise_suppress（RNNoise / Speex相当） | ✅ | nnnoiseless（RNNoiseのRust移植）。48kHzのみ。Speexは同じモデルで抑制量を制限 |
 | nv-filters（NVIDIA 音声/映像エフェクト） | ⬜ | NVIDIA Broadcast SDK と RTX GPU が必要 |
 | obs-transitions: cut / fade / swipe / slide / fade_to_color / luma wipe / stinger | ✅ | ルマ画像はOBSインストール先から、無ければ生成。スティンガーは切替点まで旧シーン |
-| obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。window.obsstudio API（権限レベル・全関数）、フロントエンドイベント（obsSceneChanged 等）、対話ウィンドウ（マウス/ホイール/キー）、ページキャッシュ更新、OBSで音声を制御（専用ブラウザプロセス＋プロセス音声キャプチャ）。ブラウザドックは未対応 |
+| obs-browser | 🟡 | CEFではなく WebView2 で描画（透過対応）。window.obsstudio API（権限レベル・全関数）、フロントエンドイベント（obsSceneChanged 等）、対話ウィンドウ（マウス/ホイール/キー）、ページキャッシュ更新、OBSで音声を制御（専用ブラウザプロセス＋プロセス音声キャプチャ）。カスタムブラウザドック（user.ini ExtraBrowserDocks、操作可能）にも対応 |
 | obs-websocket v5 | 🟡 | 認証・約100リクエスト（入力/フィルタ/シーンアイテム/トランジション/出力/仮想カメラ/設定）・イベント |
 | obs-vst（VST 2.x） | ✅ | プラグイン選択・エディタ表示・チャンク保存 |
 | スクリプト（Lua / Python） | 🟡 | LuaJIT（ffi・jit 利用可）と、実行時に読み込む Python 3。obslua/obspython の主要API |
