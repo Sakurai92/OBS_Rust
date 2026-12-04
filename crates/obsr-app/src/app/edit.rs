@@ -27,8 +27,8 @@ pub struct EditState {
     pending: Option<(String, Instant)>,
     last_check: Option<Instant>,
     /// copied scene items: (source, item)
-    copied: Vec<(String, SceneItem)>,
-    copied_filters: Option<String>,
+    pub(super) copied: Vec<(String, SceneItem)>,
+    pub(super) copied_filters: Option<String>,
     copied_transform: Option<SceneItem>,
     pub preview_locked: bool,
     /// 「プレビューを有効化」 off
@@ -364,14 +364,14 @@ impl App {
         Some((it.source.clone(), it))
     }
 
-    fn copy_items(&mut self) {
+    pub(super) fn copy_items(&mut self) {
         if let Some(s) = self.selected() {
             self.edit.copied = vec![s];
         }
     }
 
     /// Paste (reference) / Paste (duplicate) — OBSBasic::on_actionPasteRef_triggered / PasteDup.
-    fn paste_items(&mut self, duplicate: bool) {
+    pub(super) fn paste_items(&mut self, duplicate: bool) {
         let copied = self.edit.copied.clone();
         let mut names = Vec::new();
         for (src, _) in &copied {
@@ -418,12 +418,12 @@ impl App {
         }
     }
 
-    fn target_source(&self) -> Option<String> {
+    pub(super) fn target_source(&self) -> Option<String> {
         self.selected_source_name()
             .or_else(|| Some(self.engine.shared.collection.lock().current_scene.clone()))
     }
 
-    fn paste_filters(&mut self) {
+    pub(super) fn paste_filters(&mut self) {
         let (Some(from), Some(to)) = (self.edit.copied_filters.clone(), self.target_source())
         else {
             return;

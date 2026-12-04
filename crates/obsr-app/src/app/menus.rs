@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub enum Confirm {
     RemoveCollection(String),
     RemoveProfile(String),
+    /// Resize output (source size): base + output resolution
+    ResizeOutput(u32, u32),
 }
 
 /// Remux Recordings dialog (OBSRemux): rows of (input, output, status).
@@ -400,16 +402,22 @@ impl App {
         let Some(c) = self.menu_confirm.clone() else {
             return;
         };
-        let name = match &c {
-            Confirm::RemoveCollection(n) | Confirm::RemoveProfile(n) => n.clone(),
+        let (title, text) = match &c {
+            Confirm::RemoveCollection(n) | Confirm::RemoveProfile(n) => {
+                ("削除の確認".to_string(), format!("'{n}' を削除してもよろしいですか？"))
+            }
+            Confirm::ResizeOutput(w, h) => (
+                "出力サイズを変更".to_string(),
+                format!("基本解像度と出力解像度を {w}x{h} に変更します。よろしいですか？"),
+            ),
         };
         let mut done = None;
-        egui::Window::new("削除の確認")
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!("'{name}' を削除してもよろしいですか？"));
+                ui.label(&text);
                 ui.horizontal(|ui| {
                     if ui.button("はい").clicked() {
                         done = Some(true);
@@ -436,6 +444,17 @@ impl App {
                     self.switch_profile(&next);
                     Paths::remove_profile(&cur);
                 }
+            }
+            Confirm::ResizeOutput(w, h) => {
+                {
+                    let mut p = self.engine.shared.profile.lock();
+                    p.base_width = w;
+                    p.base_height = h;
+                    p.output_width = w;
+                    p.output_height = h;
+                }
+                self.engine.shared.profile_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.dirty = true;
             }
         }
     }

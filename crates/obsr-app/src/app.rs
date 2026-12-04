@@ -2220,111 +2220,40 @@ impl App {
     }
 
     fn item_menu(&mut self, ui: &mut egui::Ui, id: i64) {
+        // OBSBasic::CreateSourcePopupMenu order
         self.selected_item = Some(id);
-        if ui.button("プロパティ").clicked() {
-            if let Some(n) = self.selected_source_name() {
-                self.open_props(&n);
-            }
-            ui.close();
-        }
-        if let Some(n) = self.selected_source_name() {
-            let is_browser = self
-                .engine
-                .shared
-                .collection
-                .lock()
-                .source(&n)
-                .map(|s| s.id == "browser_source")
-                .unwrap_or(false);
-            if is_browser {
-                if ui.button("対話").clicked() {
-                    self.open_interact(&n);
-                    ui.close();
-                }
-                if ui.button("ページのキャッシュを更新").clicked() {
-                    self.engine
-                        .shared
-                        .browser_input
-                        .lock()
-                        .push((n.clone(), obsr_win::browser::Cmd::refresh_nocache()));
+        ui.menu_button("追加", |ui| {
+            for (sid, label) in ADDABLE {
+                if ui.button(*label).clicked() {
+                    self.add_source(sid, label);
                     ui.close();
                 }
             }
-        }
-        if let Some(n) = self.selected_source_name() {
-            let (is_async, mode) = {
-                let c = self.engine.shared.collection.lock();
-                c.source(&n)
-                    .map(|s| {
-                        (
-                            s.id == "dshow_input" || s.id == "ffmpeg_source",
-                            s.extra
-                                .get("deinterlace_mode")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((false, 0))
-            };
-            if is_async {
-                ui.menu_button("インターレース解除", |ui| {
-                    for (v, l) in [
-                        (0, "無効"),
-                        (1, "破棄"),
-                        (2, "レトロ"),
-                        (3, "ブレンド"),
-                        (4, "ブレンド 2x"),
-                        (5, "線形"),
-                        (6, "線形 2x"),
-                        (7, "Yadif"),
-                        (8, "Yadif 2x"),
-                    ] {
-                        if ui.radio(mode == v, l).clicked() {
-                            let n2 = n.clone();
-                            self.with_coll(|c| {
-                                if let Some(s) = c.source_mut(&n2) {
-                                    s.extra.insert("deinterlace_mode".into(), v.into());
-                                }
-                            });
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    let order = self
-                        .engine
-                        .shared
-                        .collection
-                        .lock()
-                        .source(&n)
-                        .and_then(|s| {
-                            s.extra
-                                .get("deinterlace_field_order")
-                                .and_then(|v| v.as_i64())
-                        })
-                        .unwrap_or(0);
-                    for (v, l) in [(0, "上のフィールドが先"), (1, "下のフィールドが先")]
-                    {
-                        if ui.radio(order == v, l).clicked() {
-                            let n2 = n.clone();
-                            self.with_coll(|c| {
-                                if let Some(s) = c.source_mut(&n2) {
-                                    s.extra.insert("deinterlace_field_order".into(), v.into());
-                                }
-                            });
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        }
-        if ui.button("名前を変更").clicked() {
-            if let Some(n) = self.selected_source_name() {
-                self.rename = Some((n.clone(), n));
-            }
+        });
+        ui.separator();
+        if ui.add(egui::Button::new("コピー").shortcut_text("Ctrl+C")).clicked() {
+            self.copy_items();
             ui.close();
         }
-        ui.menu_button("変換", |ui| self.transform_menu(ui));
-        ui.menu_button("順序", |ui| self.order_menu(ui));
+        let can_paste = !self.edit.copied.is_empty();
+        if ui.add_enabled(can_paste, egui::Button::new("貼り付け (参照)").shortcut_text("Ctrl+V")).clicked() {
+            self.paste_items(false);
+            ui.close();
+        }
+        if ui.add_enabled(can_paste, egui::Button::new("貼り付け (複製)")).clicked() {
+            self.paste_items(true);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("フィルタをコピー").clicked() {
+            self.edit.copied_filters = self.target_source();
+            ui.close();
+        }
+        if ui.add_enabled(self.edit.copied_filters.is_some(), egui::Button::new("フィルタを貼り付け")).clicked() {
+            self.paste_filters();
+            ui.close();
+        }
+        ui.separator();
         // groups (OBSBasic::GroupItems / UngroupItems / move into group)
         let (is_group, groups) = {
             let c = self.engine.shared.collection.lock();
@@ -2406,12 +2335,90 @@ impl App {
                 });
             }
         }
+        ui.separator();
+        if ui.button("名前を変更").clicked() {
+            if let Some(n) = self.selected_source_name() {
+                self.rename = Some((n.clone(), n));
+            }
+            ui.close();
+        }
         if ui
             .add(egui::Button::new("削除").shortcut_text("Del"))
             .clicked()
         {
             self.ask_remove_item(id);
             ui.close();
+        }
+        ui.separator();
+        ui.menu_button("順序", |ui| self.order_menu(ui));
+        ui.menu_button("変換", |ui| self.transform_menu(ui));
+        ui.separator();
+        self.item_render_menus(ui, id);
+        if let Some(n) = self.selected_source_name() {
+            let (is_async, mode) = {
+                let c = self.engine.shared.collection.lock();
+                c.source(&n)
+                    .map(|s| {
+                        (
+                            s.id == "dshow_input" || s.id == "ffmpeg_source",
+                            s.extra
+                                .get("deinterlace_mode")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or((false, 0))
+            };
+            if is_async {
+                ui.menu_button("インターレース解除", |ui| {
+                    for (v, l) in [
+                        (0, "無効"),
+                        (1, "破棄"),
+                        (2, "レトロ"),
+                        (3, "ブレンド"),
+                        (4, "ブレンド 2x"),
+                        (5, "線形"),
+                        (6, "線形 2x"),
+                        (7, "Yadif"),
+                        (8, "Yadif 2x"),
+                    ] {
+                        if ui.radio(mode == v, l).clicked() {
+                            let n2 = n.clone();
+                            self.with_coll(|c| {
+                                if let Some(s) = c.source_mut(&n2) {
+                                    s.extra.insert("deinterlace_mode".into(), v.into());
+                                }
+                            });
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let order = self
+                        .engine
+                        .shared
+                        .collection
+                        .lock()
+                        .source(&n)
+                        .and_then(|s| {
+                            s.extra
+                                .get("deinterlace_field_order")
+                                .and_then(|v| v.as_i64())
+                        })
+                        .unwrap_or(0);
+                    for (v, l) in [(0, "上のフィールドが先"), (1, "下のフィールドが先")]
+                    {
+                        if ui.radio(order == v, l).clicked() {
+                            let n2 = n.clone();
+                            self.with_coll(|c| {
+                                if let Some(s) = c.source_mut(&n2) {
+                                    s.extra.insert("deinterlace_field_order".into(), v.into());
+                                }
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            }
         }
         ui.separator();
         if let Some(n) = self.selected_source_name() {
@@ -2428,6 +2435,115 @@ impl App {
                 ui.close();
             }
         }
+        ui.separator();
+        if let Some(n) = self.selected_source_name() {
+            let size = obsr_win::engine::source_size_of(&self.engine.shared, &n);
+            if ui.add_enabled(size.0 > 0 && size.1 > 0, egui::Button::new("出力サイズを変更 (ソースサイズ)")).clicked() {
+                self.menu_confirm = Some(menus::Confirm::ResizeOutput(size.0, size.1));
+                ui.close();
+            }
+        }
+        if let Some(n) = self.selected_source_name() {
+            let is_browser = self
+                .engine
+                .shared
+                .collection
+                .lock()
+                .source(&n)
+                .map(|s| s.id == "browser_source")
+                .unwrap_or(false);
+            if is_browser {
+                if ui.button("対話").clicked() {
+                    self.open_interact(&n);
+                    ui.close();
+                }
+                if ui.button("ページのキャッシュを更新").clicked() {
+                    self.engine
+                        .shared
+                        .browser_input
+                        .lock()
+                        .push((n.clone(), obsr_win::browser::Cmd::refresh_nocache()));
+                    ui.close();
+                }
+            }
+        }
+        if ui.button("フィルタ").clicked() {
+            if let Some(n) = self.selected_source_name() {
+                self.filters_for = Some((n, 0));
+            }
+            ui.close();
+        }
+        if ui.button("プロパティ").clicked() {
+            if let Some(n) = self.selected_source_name() {
+                self.open_props(&n);
+            }
+            ui.close();
+        }
+    }
+
+    /// Hide in mixer / scale filtering / blending mode of the item.
+    fn item_render_menus(&mut self, ui: &mut egui::Ui, id: i64) {
+        use obsr_core::scene::{BlendType, ScaleFilter};
+        let (it, has_audio, hidden) = {
+            let c = self.engine.shared.collection.lock();
+            let it = c.scene(&c.current_scene).and_then(|s| s.items.iter().find(|i| i.id == id)).cloned();
+            let src = it.as_ref().and_then(|i| c.source(&i.source));
+            (
+                it.clone(),
+                src.map(|s| s.has_audio()).unwrap_or(false),
+                src.and_then(|s| s.extra.get("private_settings"))
+                    .and_then(|p| p.get("mixer_hidden"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            )
+        };
+        let Some(it) = it else { return };
+        if has_audio {
+            let mut h = hidden;
+            if ui.checkbox(&mut h, "ミキサーで非表示").changed() {
+                self.mixer_set_priv(&it.source, "mixer_hidden", h);
+                ui.close();
+            }
+        }
+        let set = |app: &mut App, f: &dyn Fn(&mut obsr_core::SceneItem)| {
+            app.with_coll(|c| {
+                let cur = c.current_scene.clone();
+                if let Some(i) = c.scene_mut(&cur).and_then(|s| s.items.iter_mut().find(|i| i.id == id)) {
+                    f(i);
+                }
+            });
+        };
+        ui.menu_button("スケールフィルタ", |ui| {
+            for (v, l) in [
+                (ScaleFilter::Disable, "無効"),
+                (ScaleFilter::Point, "ポイント"),
+                (ScaleFilter::Bicubic, "バイキュービック"),
+                (ScaleFilter::Bilinear, "バイリニア"),
+                (ScaleFilter::Lanczos, "ランチョス"),
+                (ScaleFilter::Area, "エリア"),
+            ] {
+                if ui.radio(it.scale_filter == v, l).clicked() {
+                    set(self, &|i| i.scale_filter = v);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("ブレンドモード", |ui| {
+            for (v, l) in [
+                (BlendType::Normal, "通常"),
+                (BlendType::Additive, "加算"),
+                (BlendType::Subtract, "減算"),
+                (BlendType::Screen, "スクリーン"),
+                (BlendType::Multiply, "乗算"),
+                (BlendType::Lighten, "比較 (明)"),
+                (BlendType::Darken, "比較 (暗)"),
+            ] {
+                if ui.radio(it.blend == v, l).clicked() {
+                    set(self, &|i| i.blend = v);
+                    ui.close();
+                }
+            }
+        });
     }
 
     fn mixer_set_priv(&mut self, name: &str, k: &str, v: bool) {
