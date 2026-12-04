@@ -5440,7 +5440,7 @@ fn hotkeys_tab(
                     .filter(|s| {
                         s.has_audio()
                             || matches!(s.kind, SourceKind::Scene)
-                            || matches!(s.id.as_str(), "game_capture" | "ffmpeg_source")
+                            || matches!(s.id.as_str(), "game_capture" | "ffmpeg_source" | "vlc_source")
                     })
                     .map(|s| {
                         (
@@ -5461,20 +5461,34 @@ fn hotkeys_tab(
                     .and_then(|v| v.as_object())
                     .cloned()
                     .unwrap_or_default();
-                let mut list: Vec<(&str, &str)> = if is_scene {
-                    SCENE_HOTKEYS.to_vec()
+                let base: &[(&str, &str)] = if is_scene {
+                    SCENE_HOTKEYS
                 } else if audio {
-                    SOURCE_HOTKEYS_AUDIO.to_vec()
+                    SOURCE_HOTKEYS_AUDIO
                 } else {
-                    Vec::new()
+                    &[]
                 };
+                let mut list: Vec<(String, String)> =
+                    base.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
                 match sid.as_str() {
-                    "game_capture" => list.extend_from_slice(SOURCE_HOTKEYS_GAME),
-                    "ffmpeg_source" => list.extend_from_slice(SOURCE_HOTKEYS_MEDIA),
+                    "game_capture" => list.extend(SOURCE_HOTKEYS_GAME.iter().map(|(a, b)| (a.to_string(), b.to_string()))),
+                    "ffmpeg_source" | "vlc_source" => list.extend(SOURCE_HOTKEYS_MEDIA.iter().map(|(a, b)| (a.to_string(), b.to_string()))),
                     _ => {}
                 }
-                for &(k, label) in &list {
-                    let k = &k;
+                if is_scene {
+                    // obs-scene.c: per item show / hide hotkeys
+                    let items: Vec<(i64, String)> = coll
+                        .lock()
+                        .scene(&name)
+                        .map(|sc| sc.items.iter().map(|i| (i.id, i.source.clone())).collect())
+                        .unwrap_or_default();
+                    for (id, src) in items {
+                        list.push((format!("libobs.show_scene_item.{id}"), format!("'{src}' を表示")));
+                        list.push((format!("libobs.hide_scene_item.{id}"), format!("'{src}' を非表示")));
+                    }
+                }
+                for (k, label) in &list {
+                    let k = &k.as_str();
                     if row(ui, d, &name, k, label, parse_bindings(hk.get(*k))) {
                         let mut g = coll.lock();
                         let c = &mut *g;

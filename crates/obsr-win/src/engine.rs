@@ -2976,6 +2976,18 @@ fn hotkey_thread(shared: &Arc<Shared>) {
                             s.muted = muted;
                         }
                     }
+                    _ if ev.pressed
+                        && (hk.starts_with("libobs.show_scene_item.")
+                            || hk.starts_with("libobs.hide_scene_item.")) =>
+                    {
+                        let show = hk.starts_with("libobs.show_");
+                        if let Some(id) = hk.rsplit('.').next().and_then(|x| x.parse::<i64>().ok()) {
+                            let mut c = shared.collection.lock();
+                            if let Some(it) = c.scene_mut(src).and_then(|s| s.item_mut(id)) {
+                                it.visible = show;
+                            }
+                        }
+                    }
                     "OBSBasic.SelectScene" if ev.pressed => shared
                         .hotkey_events
                         .lock()
