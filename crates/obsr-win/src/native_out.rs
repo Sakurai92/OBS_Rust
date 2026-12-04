@@ -262,6 +262,7 @@ pub fn eligible(cfg: &OutputConfig) -> bool {
     });
     hw && target
         && tuning_ok
+        && cfg.tracks().len() == 1
         && fmt_ok
         && (1..=2).contains(&cfg.channels)
         && std::env::var_os("OBSR_FFMPEG_ENCODE").is_none()
@@ -339,7 +340,7 @@ impl Native {
         if !venc.hardware {
             return Err(format!("no hardware {codec:?} MFT"));
         }
-        let aenc = AacEncoder::new(cfg.sample_rate, cfg.channels as u32, cfg.audio_bitrate_kbps)
+        let aenc = AacEncoder::new(cfg.sample_rate, cfg.channels as u32, cfg.tracks()[0].1)
             .map_err(|e| format!("aac mft: {e}"))?;
         let fps = cfg.fps_num as f64 / cfg.fps_den.max(1) as f64;
         let mux = FlvMuxer::new(FlvMeta {
@@ -349,7 +350,7 @@ impl Native {
             height: cfg.height,
             fps,
             video_kbps: cfg.video_bitrate_kbps,
-            audio_kbps: cfg.audio_bitrate_kbps,
+            audio_kbps: cfg.tracks()[0].1,
             sample_rate: cfg.sample_rate,
             channels: cfg.channels as u32,
         });

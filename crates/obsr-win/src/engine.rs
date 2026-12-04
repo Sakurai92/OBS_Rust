@@ -422,6 +422,23 @@ impl EngineHandle {
                 _ => tuning.as_ref().filter(|t| t.constant_quality()).map(|t| t.cq),
             },
             tuning: tuning.clone(),
+            audio_tracks: if p.output_mode == "Advanced" {
+                match kind {
+                    OutputKind::Streaming => {
+                        let t = (p.stream_track.clamp(1, 6) - 1) as usize;
+                        vec![(t, p.track_bitrates[t])]
+                    }
+                    _ => {
+                        let v: Vec<(usize, u32)> = (0..6)
+                            .filter(|i| p.rec_tracks & (1 << i) != 0)
+                            .map(|i| (i, p.track_bitrates[i]))
+                            .collect();
+                        if v.is_empty() { vec![(0, p.track_bitrates[0])] } else { v }
+                    }
+                }
+            } else {
+                Vec::new()
+            },
         };
         cfg.validate()?;
         let gpu = self.shared.gpu_device.lock().as_ref().map(|d| d.0.clone());
@@ -2814,10 +2831,15 @@ fn audio_thread(shared: &Arc<Shared>) {
                 .values()
                 .map(|o| o.out.clone())
                 .collect();
+            // mix every track some output encodes (MEMORY: others stay freed)
+            let want: u32 = outs.iter().flat_map(|o| o.tracks.iter()).fold(0, |a, &t| a | 1 << t);
+            for t in 0..obsr_core::audio::MAX_AUDIO_MIXES {
+                m.set_track_active(t, want & (1 << t) != 0);
+            }
             let mix = m.tick();
-            if let Some(track) = mix.tracks[0] {
+            if want != 0 {
                 for o in &outs {
-                    o.write_audio(track);
+                    o.write_mix(&mix.tracks);
                 }
             }
             for s in &m.sources {

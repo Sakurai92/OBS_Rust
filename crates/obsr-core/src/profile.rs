@@ -132,6 +132,12 @@ pub struct Profile {
     /// recordEncoder.json in the profile folder)
     pub stream_tuning: EncoderTuning,
     pub rec_tuning: EncoderTuning,
+    /// [AdvOut] TrackIndex (1-based streaming track) / RecTracks (bitmask)
+    pub stream_track: u32,
+    pub rec_tracks: u32,
+    /// [AdvOut] Track1Bitrate.. / Track1Name..
+    pub track_bitrates: [u32; 6],
+    pub track_names: [String; 6],
 }
 
 /// OBS encoder properties used by advanced output mode (obs-nvenc,
@@ -259,6 +265,10 @@ impl Default for Profile {
             rec_split_size_mb: 2048,
             stream_tuning: EncoderTuning::default(),
             rec_tuning: EncoderTuning::default(),
+            stream_track: 1,
+            rec_tracks: 1,
+            track_bitrates: [160; 6],
+            track_names: Default::default(),
             rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
             stream_service_name: String::new(),
@@ -396,6 +406,17 @@ impl Profile {
         p.bind_ip = ini.get(o, "BindIP").unwrap_or("default").to_string();
         p.low_latency = b(o, "LowLatencyEnable", false);
         p.dynamic_bitrate = b(o, "DynamicBitrate", false);
+        p.stream_track = ini.get_u32("AdvOut", "TrackIndex").unwrap_or(1).clamp(1, 6);
+        p.rec_tracks = ini.get_u32("AdvOut", "RecTracks").unwrap_or(1) & 0x3f;
+        for i in 0..6 {
+            p.track_bitrates[i] = ini
+                .get_u32("AdvOut", &format!("Track{}Bitrate", i + 1))
+                .unwrap_or(160);
+            p.track_names[i] = ini
+                .get("AdvOut", &format!("Track{}Name", i + 1))
+                .unwrap_or("")
+                .to_string();
+        }
         p.replay_prefix = ini
             .get("SimpleOutput", "RecRBPrefix")
             .unwrap_or("Replay")
@@ -609,6 +630,12 @@ impl Profile {
         ini.set("Output", "BindIP", &self.bind_ip);
         ini.set("Output", "LowLatencyEnable", self.low_latency);
         ini.set("Output", "DynamicBitrate", self.dynamic_bitrate);
+        ini.set("AdvOut", "TrackIndex", self.stream_track);
+        ini.set("AdvOut", "RecTracks", self.rec_tracks);
+        for i in 0..6 {
+            ini.set("AdvOut", &format!("Track{}Bitrate", i + 1), self.track_bitrates[i]);
+            ini.set("AdvOut", &format!("Track{}Name", i + 1), &self.track_names[i]);
+        }
         ini.set("SimpleOutput", "RecRBPrefix", &self.replay_prefix);
         ini.set("SimpleOutput", "RecRBSuffix", &self.replay_suffix);
         ini.set("Video", "ColorFormat", &self.color_format);

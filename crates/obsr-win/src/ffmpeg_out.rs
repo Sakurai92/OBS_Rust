@@ -157,6 +157,9 @@ pub struct OutputConfig {
     /// Advanced output encoder settings (keyint / preset / profile / bf /
     /// VBR); bitrate and constant quality are already in the fields above.
     pub tuning: Option<obsr_core::profile::EncoderTuning>,
+    /// mixer tracks to encode (index, kbps); empty = track 1 at
+    /// `audio_bitrate_kbps` (advanced output: TrackIndex / RecTracks)
+    pub audio_tracks: Vec<(usize, u32)>,
 }
 
 impl OutputConfig {
@@ -183,6 +186,49 @@ impl OutputConfig {
             );
         }
         Ok(())
+    }
+
+    /// Mixer tracks this output encodes, with their bitrates.
+    pub fn tracks(&self) -> Vec<(usize, u32)> {
+        if self.audio_tracks.is_empty() {
+            vec![(0, self.audio_bitrate_kbps)]
+        } else {
+            self.audio_tracks.clone()
+        }
+    }
+
+    /// ffmpeg arguments with one audio socket per track (inputs 0..n are
+    /// audio, input n is the raw video).
+    pub fn args_multi(&self, ports: &[u16]) -> Vec<String> {
+        let mut a = self.args(ports[0]);
+        let tracks = self.tracks();
+        if ports.len() < 2 {
+            return a;
+        }
+        let first = format!("tcp://127.0.0.1:{}", ports[0]);
+        let Some(i) = a.iter().position(|x| *x == first) else { return a };
+        // the audio input block: from "-probesize" (10 args before -i) to the url
+        let block: Vec<String> = a[i - 11..=i].to_vec();
+        let mut ins = Vec::new();
+        for p in &ports[1..] {
+            let mut b = block.clone();
+            *b.last_mut().unwrap() = format!("tcp://127.0.0.1:{p}");
+            ins.extend(b);
+        }
+        a.splice(i + 1..i + 1, ins);
+        // maps right after the video input
+        if let Some(v) = a.iter().position(|x| x == "pipe:0") {
+            let n = ports.len();
+            let mut m = vec!["-map".to_string(), format!("{n}:v")];
+            for k in 0..n {
+                m.extend(["-map".to_string(), format!("{k}:a")]);
+            }
+            a.splice(v + 1..v + 1, m);
+        }
+        for (k, (_, kbps)) in tracks.iter().enumerate() {
+            a.extend([format!("-b:a:{k}"), format!("{kbps}k")]);
+        }
+        a
     }
 
     pub fn args(&self, audio_port: u16) -> Vec<String> {
@@ -384,7 +430,7 @@ impl OutputConfig {
                 "-c:a",
                 "aac",
                 "-b:a",
-                &format!("{}k", self.audio_bitrate_kbps),
+                &format!("{}k", self.tracks()[0].1),
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -482,7 +528,9 @@ pub struct FfmpegOutput {
     #[cfg(windows)]
     pub gpu_feed: Option<Arc<crate::native_out::GpuFeed>>,
     stdin: parking_lot::Mutex<Option<ChildStdin>>,
-    audio: parking_lot::Mutex<Option<BufWriter<TcpStream>>>,
+    audio: parking_lot::Mutex<Vec<Option<BufWriter<TcpStream>>>>,
+    /// mixer track per audio socket
+    pub tracks: Vec<usize>,
     interleave: parking_lot::Mutex<Vec<u8>>,
     channels: usize,
     failed: AtomicBool,
@@ -556,8 +604,14 @@ impl FfmpegOutput {
                 Err(e) => log::warn!("native encode unavailable, using ffmpeg: {e}"),
             }
         }
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
+        let tracks = cfg.tracks();
+        let listeners: Vec<TcpListener> = (0..tracks.len())
+            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .collect::<Result<_, _>>()?;
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(|l| l.local_addr().map(|a| a.port()))
+            .collect::<Result<_, _>>()?;
         let mut cmd = Command::new(&cfg.ffmpeg);
         let delayed = match &cfg.target {
             Target::DelayedStream { url, delay_sec } if !is_rtmp(url) => {
@@ -568,7 +622,7 @@ impl FfmpegOutput {
         let flv_out = matches!(&cfg.target,
             Target::Stream { url } | Target::DelayedStream { url, .. } if is_rtmp(url))
             || matches!(cfg.target, Target::Replay { .. });
-        cmd.args(cfg.args(port))
+        cmd.args(cfg.args_multi(&ports))
             .stdin(Stdio::piped())
             .stdout(if delayed.is_some() || flv_out {
                 Stdio::piped()
@@ -621,27 +675,31 @@ impl FfmpegOutput {
             None => (None, None, None),
         };
         let stdin = child.stdin.take();
-        // ffmpeg connects to the audio socket as its first input.
-        listener.set_nonblocking(true)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let stream = loop {
-            match listener.accept() {
-                Ok((s, _)) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() > deadline
-                        || child.try_wait().ok().flatten().is_some()
-                    {
-                        let _ = child.kill();
-                        std::thread::sleep(Duration::from_millis(200));
-                        return Err(OutputError::AudioConnect(log_lines.lock().join(" / ")));
+        // ffmpeg connects to the audio sockets as its first inputs, in order.
+        let mut streams = Vec::new();
+        for listener in &listeners {
+            listener.set_nonblocking(true)?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline
+                            || child.try_wait().ok().flatten().is_some()
+                        {
+                            let _ = child.kill();
+                            std::thread::sleep(Duration::from_millis(200));
+                            return Err(OutputError::AudioConnect(log_lines.lock().join(" / ")));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
-            }
-        };
-        stream.set_nonblocking(false)?;
-        stream.set_nodelay(true)?;
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_nodelay(true)?;
+            streams.push(Some(BufWriter::with_capacity(64 * 1024, stream)));
+        }
         Ok(Arc::new(Self {
             child: Some(child),
             #[cfg(windows)]
@@ -650,7 +708,8 @@ impl FfmpegOutput {
             gpu_feed: None,
             gpu_failed: Arc::new(AtomicBool::new(false)),
             stdin: parking_lot::Mutex::new(stdin),
-            audio: parking_lot::Mutex::new(Some(BufWriter::with_capacity(64 * 1024, stream))),
+            audio: parking_lot::Mutex::new(streams),
+            tracks: tracks.iter().map(|t| t.0).collect(),
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
             failed: AtomicBool::new(false),
@@ -767,7 +826,8 @@ impl FfmpegOutput {
             gpu_failed: failed,
             native: Some(native),
             stdin: parking_lot::Mutex::new(None),
-            audio: parking_lot::Mutex::new(None),
+            audio: parking_lot::Mutex::new(Vec::new()),
+            tracks: vec![cfg.tracks()[0].0],
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
             failed: AtomicBool::new(false),
@@ -842,12 +902,21 @@ impl FfmpegOutput {
     }
 
     /// Write one mixer tick (planar f32, `channels * AUDIO_OUTPUT_FRAMES`).
+    /// Single-track feed (track of the first socket).
     pub fn write_audio(&self, planar: &[f32]) {
+        let mut t: [Option<&[f32]>; obsr_core::audio::MAX_AUDIO_MIXES] = Default::default();
+        t[self.tracks.first().copied().unwrap_or(0)] = Some(planar);
+        self.write_mix(&t);
+    }
+
+    /// One mixer tick: every encoded track (silence for an empty mix).
+    pub fn write_mix(&self, mixes: &[Option<&[f32]>; obsr_core::audio::MAX_AUDIO_MIXES]) {
         if self.paused() {
             return;
         }
         #[cfg(windows)]
         if let Some(n) = &self.native {
+            let Some(planar) = mixes[self.tracks.first().copied().unwrap_or(0)] else { return };
             let mut n = n.lock();
             if let Err(e) = n.audio(planar) {
                 log::warn!("native audio: {e}");
@@ -857,18 +926,21 @@ impl FfmpegOutput {
             return;
         }
         let mut buf = self.interleave.lock();
-        buf.clear();
-        buf.reserve(planar.len() * 4);
-        for i in 0..AUDIO_OUTPUT_FRAMES {
-            for ch in 0..self.channels {
-                buf.extend_from_slice(&planar[ch * AUDIO_OUTPUT_FRAMES + i].to_le_bytes());
-            }
-        }
         let mut g = self.audio.lock();
-        if let Some(w) = g.as_mut() {
-            if w.write_all(&buf).is_err() {
+        for (k, w) in g.iter_mut().enumerate() {
+            let Some(wr) = w.as_mut() else { continue };
+            let planar = mixes[self.tracks.get(k).copied().unwrap_or(0)];
+            buf.clear();
+            buf.reserve(AUDIO_OUTPUT_FRAMES * self.channels * 4);
+            for i in 0..AUDIO_OUTPUT_FRAMES {
+                for ch in 0..self.channels {
+                    let v = planar.map(|p| p[ch * AUDIO_OUTPUT_FRAMES + i]).unwrap_or(0.0);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if wr.write_all(&buf).is_err() {
                 self.failed.store(true, Ordering::Relaxed);
-                *g = None;
+                *w = None;
             }
         }
     }
@@ -884,7 +956,7 @@ impl FfmpegOutput {
             n.lock().finish();
         }
         *self.stdin.lock() = None;
-        if let Some(mut w) = self.audio.lock().take() {
+        for mut w in std::mem::take(&mut *self.audio.lock()).into_iter().flatten() {
             let _ = w.flush();
             if let Ok(s) = w.into_inner() {
                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -1303,6 +1375,7 @@ mod tests {
             color: Default::default(),
             quality: None,
             tuning: None,
+            audio_tracks: Vec::new(),
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1313,6 +1386,37 @@ mod tests {
             VideoEncoder::from_obs_id("obs_nvenc_hevc_tex"),
             VideoEncoder::NvencHevc
         );
+    }
+
+    #[test]
+    fn multi_track_args() {
+        let cfg = OutputConfig {
+            ffmpeg: "ffmpeg".into(),
+            target: Target::File { path: "x.mkv".into(), format: "mkv".into() },
+            width: 1280,
+            height: 720,
+            fps_num: 30,
+            fps_den: 1,
+            sample_rate: 48000,
+            channels: 2,
+            encoder: VideoEncoder::X264,
+            video_bitrate_kbps: 4000,
+            audio_bitrate_kbps: 160,
+            color: Default::default(),
+            quality: None,
+            tuning: Some(obsr_core::profile::EncoderTuning {
+                keyint_sec: 4,
+                preset: "fast".into(),
+                ..Default::default()
+            }),
+            audio_tracks: vec![(0, 160), (2, 96)],
+        };
+        let a = cfg.args_multi(&[1, 2]).join(" ");
+        assert!(a.contains("-i tcp://127.0.0.1:1 -probesize 32 -analyzeduration 0 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:2"), "{a}");
+        assert!(a.contains("-i pipe:0 -map 2:v -map 0:a -map 1:a"), "{a}");
+        assert!(a.contains("-b:a:1 96k"), "{a}");
+        assert!(a.contains("-g 120"), "{a}");
+        assert!(a.contains("-preset fast"), "{a}");
     }
 
     /// End-to-end with the real ffmpeg binary (x264), skipped if ffmpeg is missing.
@@ -1342,6 +1446,7 @@ mod tests {
             color: Default::default(),
             quality: None,
             tuning: None,
+            audio_tracks: Vec::new(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -1408,6 +1513,7 @@ mod delay_tests {
                 color: Default::default(),
                 quality: None,
                 tuning: None,
+                audio_tracks: Vec::new(),
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];

@@ -4653,6 +4653,30 @@ impl App {
                             if p.output_mode == "Advanced" {
                                 tuning_rows(ui, &mut p.stream_tuning, d.encoder, "st");
                                 p.video_bitrate_kbps = p.stream_tuning.bitrate;
+                                ui.label("配信の音声トラック");
+                                ui.horizontal(|ui| {
+                                    for t in 1..=6u32 {
+                                        ui.radio_value(&mut p.stream_track, t, t.to_string());
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("音声トラック設定");
+                                ui.vertical(|ui| {
+                                    for i in 0..6 {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("トラック {}", i + 1));
+                                            ui.add(egui::TextEdit::singleline(&mut p.track_names[i]).desired_width(120.0).hint_text("名前"));
+                                            egui::ComboBox::from_id_salt(format!("trk{i}"))
+                                                .selected_text(format!("{} kbps", p.track_bitrates[i]))
+                                                .show_ui(ui, |ui| {
+                                                    for b in [64u32, 96, 128, 160, 192, 256, 320] {
+                                                        ui.selectable_value(&mut p.track_bitrates[i], b, b.to_string());
+                                                    }
+                                                });
+                                        });
+                                    }
+                                });
+                                ui.end_row();
                             } else {
                                 ui.label("映像ビットレート");
                                 ui.add(
@@ -4748,6 +4772,19 @@ impl App {
                                 if !same {
                                     tuning_rows(ui, &mut p.rec_tuning, cur, "rt");
                                 }
+                                ui.label("録画の音声トラック");
+                                ui.horizontal(|ui| {
+                                    for t in 0..6u32 {
+                                        let mut on = p.rec_tracks & (1 << t) != 0;
+                                        if ui.checkbox(&mut on, (t + 1).to_string()).changed() {
+                                            p.rec_tracks ^= 1 << t;
+                                            if p.rec_tracks == 0 {
+                                                p.rec_tracks = 1 << t; // at least one
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.end_row();
                                 ui.label("録画ファイルの自動分割");
                                 ui.checkbox(&mut p.rec_split, "");
                                 ui.end_row();
