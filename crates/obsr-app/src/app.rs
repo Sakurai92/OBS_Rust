@@ -1219,25 +1219,76 @@ impl App {
         }
         ui.add_space(8.0);
         ui.label("クイックトランジション");
-        for (name, label) in [("Cut", "カット"), ("Fade", "フェード (300ms)")] {
-            if ui.add_sized([110.0, 22.0], egui::Button::new(label)).clicked() {
-                let ps = self.engine.shared.collection.lock().current_scene.clone();
-                let prev = {
-                    let c = self.engine.shared.collection.lock();
-                    (c.current_transition.clone(), c.transition_duration_ms)
-                };
-                self.with_coll(|c| {
-                    c.current_transition = name.into();
-                    if name == "Fade" {
-                        c.transition_duration_ms = 300;
+        // OBS: collection "quick_transitions" [{id, name, duration, fade_to_black}]
+        let (mut qts, names): (Vec<serde_json::Value>, Vec<String>) = {
+            let c = self.engine.shared.collection.lock();
+            let q = c.extra.get("quick_transitions").and_then(|v| v.as_array()).cloned().unwrap_or_else(|| {
+                vec![
+                    serde_json::json!({"id": 1, "name": "Cut", "duration": 300, "fade_to_black": false}),
+                    serde_json::json!({"id": 2, "name": "Fade", "duration": 300, "fade_to_black": false}),
+                    serde_json::json!({"id": 3, "name": "Fade", "duration": 300, "fade_to_black": true}),
+                ]
+            });
+            let mut n = vec!["Cut".to_string(), "Fade".to_string()];
+            n.extend(c.transitions.iter().map(|t| t.name.clone()).filter(|x| x != "Cut" && x != "Fade"));
+            (q, n)
+        };
+        let before = qts.clone();
+        let mut remove = None;
+        let mut fire = None;
+        for (i, q) in qts.iter().enumerate() {
+            let name = q["name"].as_str().unwrap_or("Fade").to_string();
+            let dur = q["duration"].as_u64().unwrap_or(300);
+            let ftb = q["fade_to_black"].as_bool().unwrap_or(false);
+            let label = match (name.as_str(), ftb) {
+                ("Cut", _) => "カット".to_string(),
+                (n, true) => format!("{} ({}ms) 黒へ", if n == "Fade" { "フェード" } else { n }, dur),
+                (n, false) => format!("{} ({}ms)", if n == "Fade" { "フェード" } else { n }, dur),
+            };
+            ui.horizontal(|ui| {
+                if ui.add_sized([88.0, 22.0], egui::Button::new(label)).clicked() {
+                    fire = Some((name.clone(), dur as u32, ftb));
+                }
+                ui.menu_button("⋮", |ui| {
+                    if ui.button("削除").clicked() {
+                        remove = Some(i);
+                        ui.close();
                     }
                 });
-                self.engine.transition_to(&ps);
-                self.with_coll(|c| {
-                    c.current_transition = prev.0;
-                    c.transition_duration_ms = prev.1;
-                });
+            });
+        }
+        ui.menu_button("＋", |ui| {
+            for n in &names {
+                if ui.button(n).clicked() {
+                    let id = qts.iter().filter_map(|q| q["id"].as_i64()).max().unwrap_or(0) + 1;
+                    qts.push(serde_json::json!({"id": id, "name": n, "duration": 300, "fade_to_black": false}));
+                    ui.close();
+                }
             }
+        });
+        if let Some(i) = remove {
+            qts.remove(i);
+        }
+        if qts != before {
+            self.with_coll(|c| {
+                c.extra.insert("quick_transitions".into(), serde_json::Value::Array(qts));
+            });
+        }
+        if let Some((name, dur, ftb)) = fire {
+            let c = self.engine.shared.collection.lock();
+            let target = if ftb { String::new() } else { c.current_scene.clone() };
+            let prev = (c.current_transition.clone(), c.transition_duration_ms);
+            drop(c);
+            self.with_coll(|c| {
+                c.current_transition = name.clone();
+                c.transition_duration_ms = dur;
+            });
+            // fade to black: an empty program scene renders black
+            self.engine.transition_to(&target);
+            self.with_coll(|c| {
+                c.current_transition = prev.0;
+                c.transition_duration_ms = prev.1;
+            });
         }
         ui.add_space(8.0);
         // T-bar (OBSBasic::tBar), vertical like OBS' horizontal-layout studio mode
