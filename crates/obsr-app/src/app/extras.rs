@@ -1,38 +1,10 @@
-//! System tray, Captions (Experimental) dialog and UI language.
+//! System tray and Captions (Experimental) dialog.
 
 use super::App;
 use eframe::egui;
 use obsr_win::engine::OutputKind;
 use obsr_win::tray::{Tray, TrayCmd, TrayState};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-/// Languages offered in Settings > General (like OBS, applied on restart).
-pub const LANGS: &[(&str, &str)] = &[("ja-JP", "日本語"), ("en-US", "English")];
-
-static ENGLISH: AtomicBool = AtomicBool::new(false);
-
-/// Translate a UI string to the selected language (Japanese is the source).
-pub fn tr(s: &'static str) -> &'static str {
-    if !ENGLISH.load(Ordering::Relaxed) {
-        return s;
-    }
-    match s {
-        "ファイル(F)" => "&File",
-        "編集(E)" => "&Edit",
-        "表示(V)" => "&View",
-        "ドック(D)" => "&Docks",
-        "プロファイル(P)" => "&Profile",
-        "シーンコレクション(S)" => "&Scene Collection",
-        "ツール(T)" => "&Tools",
-        "ヘルプ(H)" => "&Help",
-        "設定" => "Settings",
-        "終了" => "Exit",
-        "字幕 (実験的)" => "Captions (Experimental)",
-        _ => s,
-    }
-    .trim_start_matches('&')
-}
 
 pub struct TrayHandle {
     tray: Tray,
@@ -49,9 +21,6 @@ pub struct CaptionsState {
 
 impl App {
     pub(super) fn tray_tick(&mut self, ctx: &egui::Context) {
-        if self.tray.is_none() {
-            ENGLISH.store(self.general.language.starts_with("en"), Ordering::Relaxed);
-        }
         if !self.general.sys_tray_enabled {
             self.tray = None;
             return;
@@ -126,7 +95,7 @@ impl App {
         }
         let mut open = true;
         let mut toggle = None;
-        egui::Window::new(tr("字幕 (実験的)"))
+        egui::Window::new("字幕 (実験的)")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

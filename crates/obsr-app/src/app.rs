@@ -6,7 +6,6 @@ mod filters_ui;
 mod frontend;
 mod general;
 mod extras;
-use extras::tr;
 mod interact;
 mod menus;
 mod missing;
@@ -1037,23 +1036,23 @@ impl App {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button(tr("ファイル(F)"), |ui| self.file_menu(ui));
-            ui.menu_button(tr("編集(E)"), |ui| self.edit_menu(ui));
-            ui.menu_button(tr("表示(V)"), |ui| self.view_menu(ui));
-            ui.menu_button(tr("ドック(D)"), |ui| self.docks_top_menu(ui));
-            ui.menu_button(tr("プロファイル(P)"), |ui| self.profile_menu(ui));
-            ui.menu_button(tr("シーンコレクション(S)"), |ui| {
+            ui.menu_button("ファイル(F)", |ui| self.file_menu(ui));
+            ui.menu_button("編集(E)", |ui| self.edit_menu(ui));
+            ui.menu_button("表示(V)", |ui| self.view_menu(ui));
+            ui.menu_button("ドック(D)", |ui| self.docks_top_menu(ui));
+            ui.menu_button("プロファイル(P)", |ui| self.profile_menu(ui));
+            ui.menu_button("シーンコレクション(S)", |ui| {
                 self.collection_menu(ui)
             });
             // OBS order: wizard, then frontend-tools / plugin entries
-            ui.menu_button(tr("ツール(T)"), |ui| {
+            ui.menu_button("ツール(T)", |ui| {
                 if ui.button("自動構成ウィザード").clicked() {
                     let p = self.engine.shared.profile.lock();
                     self.wizard = Some(wizard::Wizard::new((p.base_width, p.base_height)));
                     drop(p);
                     ui.close();
                 }
-                if ui.button(tr("字幕 (実験的)")).clicked() {
+                if ui.button("字幕 (実験的)").clicked() {
                     self.captions.open = true;
                     ui.close();
                 }
@@ -1076,7 +1075,7 @@ impl App {
                     ui.close();
                 }
             });
-            ui.menu_button(tr("ヘルプ(H)"), |ui| self.help_menu(ui));
+            ui.menu_button("ヘルプ(H)", |ui| self.help_menu(ui));
         });
     }
 
@@ -2668,10 +2667,10 @@ impl App {
                 self.save_replay();
             }
         });
-        if ui.add_sized([w, 26.0], egui::Button::new(tr("設定"))).clicked() {
+        if ui.add_sized([w, 26.0], egui::Button::new("設定")).clicked() {
             self.open_settings();
         }
-        if ui.add_sized([w, 26.0], egui::Button::new(tr("終了"))).clicked() {
+        if ui.add_sized([w, 26.0], egui::Button::new("終了")).clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -3416,15 +3415,6 @@ impl App {
                                 );
                                 ui.checkbox(&mut g.confirm_on_exit, "配信・録画中の終了時に確認する");
                             });
-                            ui.end_row();
-                            ui.label("言語");
-                            egui::ComboBox::from_id_salt("lang")
-                                .selected_text(extras::LANGS.iter().find(|l| l.0 == g.language).map(|l| l.1).unwrap_or("日本語"))
-                                .show_ui(ui, |ui| {
-                                    for (id, l) in extras::LANGS {
-                                        ui.selectable_value(&mut g.language, id.to_string(), *l);
-                                    }
-                                });
                             ui.end_row();
                             ui.label("システムトレイ");
                             ui.vertical(|ui| {

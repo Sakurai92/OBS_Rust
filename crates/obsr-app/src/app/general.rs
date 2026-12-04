@@ -41,8 +41,6 @@ pub struct GeneralSettings {
     pub process_priority: String,
     /// [BasicWindow] HideOBSWindowsFromCapture
     pub hide_from_capture: bool,
-    /// [General] Language
-    pub language: String,
     /// [BasicWindow] SysTrayEnabled / SysTrayWhenStarted / SysTrayMinimizeToTray
     pub sys_tray_enabled: bool,
     pub sys_tray_when_started: bool,
@@ -117,7 +115,6 @@ impl Default for GeneralSettings {
             mixer_red: 0x26267f,
             process_priority: "Normal".into(),
             hide_from_capture: false,
-            language: "ja-JP".into(),
             sys_tray_enabled: true,
             sys_tray_when_started: false,
             sys_tray_minimize: false,
@@ -196,7 +193,6 @@ impl GeneralSettings {
                 .unwrap_or("Normal")
                 .to_string(),
             hide_from_capture: b(w, "HideOBSWindowsFromCapture", false),
-            language: ini.get("General", "Language").unwrap_or("ja-JP").to_string(),
             sys_tray_enabled: b(w, "SysTrayEnabled", true),
             sys_tray_when_started: b(w, "SysTrayWhenStarted", false),
             sys_tray_minimize: b(w, "SysTrayMinimizeToTray", false),
@@ -246,7 +242,6 @@ impl GeneralSettings {
         ini.set("Appearance", "Theme", &self.theme);
         ini.set("General", "ProcessPriority", &self.process_priority);
         ini.set(w, "HideOBSWindowsFromCapture", self.hide_from_capture);
-        ini.set("General", "Language", &self.language);
         ini.set(w, "SysTrayEnabled", self.sys_tray_enabled);
         ini.set(w, "SysTrayWhenStarted", self.sys_tray_when_started);
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
