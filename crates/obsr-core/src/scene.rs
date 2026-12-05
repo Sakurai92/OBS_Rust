@@ -77,7 +77,7 @@ pub enum BlendType {
     Darken,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneItem {
     pub id: i64,
     /// Name of the referenced source (sources are owned by the collection).
@@ -105,6 +105,9 @@ pub struct SceneItem {
     pub box_scale: Vec2,
     pub last_width: u32,
     pub last_height: u32,
+    /// keys this port does not model (private_settings, show/hide
+    /// transitions, ...), written back unchanged
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl SceneItem {
@@ -132,6 +135,7 @@ impl SceneItem {
             box_scale: Vec2::ZERO,
             last_width: 0,
             last_height: 0,
+            extra: Default::default(),
         }
     }
 

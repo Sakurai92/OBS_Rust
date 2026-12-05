@@ -82,7 +82,7 @@ fn scale_filter_str(f: ScaleFilter) -> &'static str {
         ScaleFilter::Area => "area",
     }
 }
-fn blend_from(s: &str) -> BlendType {
+pub fn blend_from(s: &str) -> BlendType {
     match s {
         "additive" => BlendType::Additive,
         "subtract" => BlendType::Subtract,
@@ -93,7 +93,7 @@ fn blend_from(s: &str) -> BlendType {
         _ => BlendType::Normal,
     }
 }
-fn blend_str(bt: BlendType) -> &'static str {
+pub fn blend_str(bt: BlendType) -> &'static str {
     match bt {
         BlendType::Normal => "normal",
         BlendType::Additive => "additive",
@@ -201,11 +201,40 @@ fn load_item(v: &Value) -> SceneItem {
     };
     it.scale_filter = scale_filter_from(s(v, "scale_filter"));
     it.blend = blend_from(s(v, "blend_type"));
+    if let Some(o) = v.as_object() {
+        for (k, val) in o {
+            if !ITEM_KEYS.contains(&k.as_str()) {
+                it.extra.insert(k.clone(), val.clone());
+            }
+        }
+    }
     it
 }
 
+const ITEM_KEYS: &[&str] = &[
+    "name",
+    "source_uuid",
+    "id",
+    "visible",
+    "locked",
+    "rot",
+    "align",
+    "pos",
+    "scale",
+    "bounds_type",
+    "bounds_align",
+    "bounds",
+    "bounds_crop",
+    "crop_left",
+    "crop_top",
+    "crop_right",
+    "crop_bottom",
+    "scale_filter",
+    "blend_type",
+];
+
 fn save_item(it: &SceneItem, uuid: &str) -> Value {
-    json!({
+    let mut v = json!({
         "name": it.source, "source_uuid": uuid, "id": it.id,
         "visible": it.visible, "locked": it.locked, "rot": it.rot, "align": it.align.0,
         "pos": {"x": it.pos.x, "y": it.pos.y}, "scale": {"x": it.scale.x, "y": it.scale.y},
@@ -214,7 +243,13 @@ fn save_item(it: &SceneItem, uuid: &str) -> Value {
         "crop_left": it.crop.left, "crop_top": it.crop.top, "crop_right": it.crop.right, "crop_bottom": it.crop.bottom,
         "scale_filter": scale_filter_str(it.scale_filter), "blend_type": blend_str(it.blend),
         "blend_method": "default",
-    })
+    });
+    if let Some(o) = v.as_object_mut() {
+        for (k, val) in &it.extra {
+            o.entry(k.clone()).or_insert_with(|| val.clone());
+        }
+    }
+    v
 }
 
 impl SceneCollection {
@@ -416,6 +451,69 @@ impl SceneCollection {
         self.scenes.iter_mut().find(|s| s.name == name)
     }
 
+    /// Size of a group (its settings cx / cy, kept up to date by resize_group).
+    pub fn group_size(&self, name: &str) -> Option<(u32, u32)> {
+        let s = self.source(name)?;
+        Some((
+            s.setting_i64("cx")?.max(0) as u32,
+            s.setting_i64("cy")?.max(0) as u32,
+        ))
+    }
+
+    /// libobs resize_group: fit a group to the boxes of its items. The items
+    /// are moved so the top-left corner is at 0,0; returns that old corner
+    /// (in group space) and the new size when anything changed, so the
+    /// caller can move the group item to keep everything in place.
+    pub fn resize_group(
+        &mut self,
+        group: &str,
+        size_of: &dyn Fn(&SceneCollection, &str) -> (u32, u32),
+    ) -> Option<(Vec2, (u32, u32))> {
+        let sizes: Vec<(u32, u32)> = self
+            .scene(group)?
+            .items
+            .iter()
+            .map(|it| size_of(self, &it.source))
+            .collect();
+        let old = self.group_size(group);
+        let sc = self.scene_mut(group)?;
+        let (mut min, mut max) = (Vec2::new(f32::MAX, f32::MAX), Vec2::new(f32::MIN, f32::MIN));
+        for (it, &(w, h)) in sc.items.iter_mut().zip(&sizes) {
+            if it.needs_update(w, h) || it.box_scale == Vec2::ZERO {
+                it.update_transform(w, h);
+            }
+            for c in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let p = it.box_transform.apply(Vec2::new(c.0, c.1));
+                min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
+                max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
+            }
+        }
+        if sc.items.is_empty() {
+            min = Vec2::ZERO;
+            max = Vec2::ZERO;
+        }
+        let size = (
+            (max.x - min.x).ceil().max(0.0) as u32,
+            (max.y - min.y).ceil().max(0.0) as u32,
+        );
+        let moved = min.x.abs() > 0.001 || min.y.abs() > 0.001;
+        if !moved && old == Some(size) {
+            return None;
+        }
+        if moved {
+            for (it, &(w, h)) in sc.items.iter_mut().zip(&sizes) {
+                it.pos = Vec2::new(it.pos.x - min.x, it.pos.y - min.y);
+                it.update_transform(w, h);
+            }
+        }
+        if let Some(src) = self.source_mut(group) {
+            src.settings.insert("cx".into(), size.0.into());
+            src.settings.insert("cy".into(), size.1.into());
+            src.settings.insert("custom_size".into(), true.into());
+        }
+        Some((min, size))
+    }
+
     pub fn add_scene(&mut self, name: &str) {
         if self.scene(name).is_some() {
             return;
@@ -436,6 +534,86 @@ impl SceneCollection {
         for sc in &mut self.scenes {
             sc.items.retain(|i| i.source != name);
         }
+    }
+
+    /// OBSBasic::GroupItems: move items of `scene` into a new group source
+    /// (placed where the first item was in the draw order). Items keep their
+    /// canvas positions (the group item sits at 0,0 with scale 1).
+    pub fn group_items(&mut self, scene: &str, ids: &[i64], group: &str) -> Option<i64> {
+        if ids.is_empty() || self.source(group).is_some() {
+            return None;
+        }
+        let sc = self.scene_mut(scene)?;
+        let pos = sc.items.iter().position(|i| ids.contains(&i.id))?;
+        let moved: Vec<SceneItem> = sc
+            .items
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .cloned()
+            .collect();
+        sc.items.retain(|i| !ids.contains(&i.id));
+        let gid = sc.next_id;
+        sc.next_id += 1;
+        let mut gi = SceneItem::new(gid, group);
+        gi.last_width = u32::MAX;
+        sc.items.insert(pos.min(sc.items.len()), gi);
+        let mut g = Scene::new(group);
+        for (n, mut it) in moved.into_iter().enumerate() {
+            it.id = n as i64 + 1;
+            it.last_width = u32::MAX;
+            g.items.push(it);
+        }
+        g.next_id = g.items.len() as i64 + 1;
+        self.sources.push(Source::new("group", group));
+        self.scenes.push(g);
+        Some(gid)
+    }
+
+    /// OBSBasic::UngroupItems: put a group's items back into `scene` with
+    /// the group transform applied (position/scale), then delete the group.
+    pub fn ungroup(&mut self, scene: &str, group_item: i64) -> bool {
+        let Some(sc) = self.scene(scene) else {
+            return false;
+        };
+        let Some(gi) = sc.items.iter().find(|i| i.id == group_item).cloned() else {
+            return false;
+        };
+        if !matches!(
+            self.source(&gi.source).map(|s| s.kind),
+            Some(SourceKind::Group)
+        ) {
+            return false;
+        }
+        let name = gi.source.clone();
+        let children = self
+            .scene(&name)
+            .map(|g| g.items.clone())
+            .unwrap_or_default();
+        let sc = self.scene_mut(scene).unwrap();
+        let pos = sc.items.iter().position(|i| i.id == group_item).unwrap();
+        sc.items.remove(pos);
+        for (k, mut it) in children.into_iter().enumerate() {
+            it.pos = crate::Vec2::new(
+                gi.pos.x + it.pos.x * gi.scale.x,
+                gi.pos.y + it.pos.y * gi.scale.y,
+            );
+            it.scale = crate::Vec2::new(it.scale.x * gi.scale.x, it.scale.y * gi.scale.y);
+            it.rot += gi.rot;
+            it.id = sc.next_id;
+            sc.next_id += 1;
+            it.last_width = u32::MAX;
+            sc.items.insert(pos + k, it);
+        }
+        // the group source goes away if no other scene uses it
+        if !self
+            .scenes
+            .iter()
+            .any(|s| s.items.iter().any(|i| i.source == name))
+        {
+            self.scenes.retain(|s| s.name != name);
+            self.sources.retain(|s| s.name != name);
+        }
+        true
     }
 
     /// Rename a source and update every scene item that references it.
@@ -570,5 +748,53 @@ mod tests {
         let mut c = SceneCollection::from_json(SAMPLE).unwrap();
         assert!(c.rename_source("Display", "Screen"));
         assert_eq!(c.scene("Scene").unwrap().items[0].source, "Screen");
+    }
+
+    #[test]
+    fn group_and_ungroup_keep_positions() {
+        let mut c = SceneCollection::new_default("t");
+        let sc = c.current_scene.clone();
+        c.sources.push(Source::new("color_source_v3", "A"));
+        c.sources.push(Source::new("color_source_v3", "B"));
+        let (a, b) = {
+            let s = c.scene_mut(&sc).unwrap();
+            let a = s.add("A").id;
+            s.item_mut(a).unwrap().pos = crate::Vec2::new(100.0, 50.0);
+            let b = s.add("B").id;
+            (a, b)
+        };
+        let g = c.group_items(&sc, &[a, b], "Group").unwrap();
+        assert_eq!(c.scene(&sc).unwrap().items.len(), 1);
+        assert_eq!(c.scene("Group").unwrap().items.len(), 2);
+        assert!(matches!(c.source("Group").unwrap().kind, SourceKind::Group));
+        c.scene_mut(&sc).unwrap().item_mut(g).unwrap().pos = crate::Vec2::new(10.0, 0.0);
+        assert!(c.ungroup(&sc, g));
+        let s = c.scene(&sc).unwrap();
+        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.items[0].source, "A");
+        assert_eq!(s.items[0].pos, crate::Vec2::new(110.0, 50.0));
+        assert!(c.source("Group").is_none());
+    }
+
+    #[test]
+    fn group_resizes_to_items() {
+        let mut c = SceneCollection::default();
+        c.add_scene("S");
+        c.sources.push(Source::new("group", "G"));
+        c.scenes.push(Scene::new("G"));
+        for (id, x, y) in [(1, 100.0, 50.0), (2, 300.0, 250.0)] {
+            let mut it = SceneItem::new(id, "Img");
+            it.pos = Vec2::new(x, y);
+            c.scene_mut("G").unwrap().items.push(it);
+        }
+        let size = |_: &SceneCollection, _: &str| (50u32, 40u32);
+        let (min, sz) = c.resize_group("G", &size).unwrap();
+        assert_eq!((min.x, min.y), (100.0, 50.0));
+        assert_eq!(sz, (250, 240));
+        let g = c.scene("G").unwrap();
+        assert_eq!((g.items[0].pos.x, g.items[0].pos.y), (0.0, 0.0));
+        assert_eq!((g.items[1].pos.x, g.items[1].pos.y), (200.0, 200.0));
+        assert_eq!(c.group_size("G"), Some((250, 240)));
+        assert!(c.resize_group("G", &size).is_none());
     }
 }

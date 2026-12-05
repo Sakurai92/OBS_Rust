@@ -7,11 +7,32 @@
 //! Memory design differences from libobs are marked with `MEMORY:` comments.
 
 pub mod audio;
+pub mod audio_filters;
+pub mod autoconfig;
+pub mod caption;
 pub mod collection;
+pub mod color;
+pub mod flv;
+pub mod hotkey;
+pub mod importers;
+pub mod lut;
 pub mod math;
+pub mod noise_suppress;
 pub mod profile;
+pub mod python;
+pub mod replay;
+pub mod rtmp;
 pub mod scene;
+pub mod scripting;
+pub mod script_gfx;
+pub mod scripting_api;
+pub mod services;
 pub mod source;
+pub mod theme;
+pub mod transition;
+pub mod updater;
+pub mod youtube;
+pub mod video_filters;
 pub mod video_io;
 
 pub use audio::{AudioMixer, SourceAudio};

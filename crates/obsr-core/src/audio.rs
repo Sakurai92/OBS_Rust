@@ -156,11 +156,60 @@ pub fn ns_to_frames(sample_rate: u32, ns: u64) -> usize {
     ((ns as u128 * sample_rate as u128 + 500_000_000) / 1_000_000_000u128) as usize
 }
 
+/// Settings > Audio "Peak Meter Type": false = sample peak, true = true
+/// peak (4x oversampled, like libobs volmeter get_true_peak).
+pub static TRUE_PEAK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Inter-sample peak estimate: cubic (Catmull-Rom) interpolation at 1/4,
+/// 2/4, 3/4 between samples.
+pub fn true_peak(x: &[f32]) -> f32 {
+    let mut peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if x.len() < 4 {
+        return peak;
+    }
+    for w in x.windows(4) {
+        let (p0, p1, p2, p3) = (w[0], w[1], w[2], w[3]);
+        for t in [0.25f32, 0.5, 0.75] {
+            let v = 0.5
+                * (2.0 * p1
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
+            peak = peak.max(v.abs());
+        }
+    }
+    peak
+}
+
 /// Peak/magnitude meter values for one tick (per channel, in dB).
 #[derive(Clone, Debug, Default)]
 pub struct Levels {
     pub peak_db: Vec<f32>,
     pub rms_db: Vec<f32>,
+}
+
+/// Captions audio tap (OBSBasic captions: audio of one chosen source, mono).
+type CaptionSink = Box<dyn FnMut(u32, &[f32]) + Send>;
+static CAPTION_TAP: parking_lot::Mutex<Option<(String, CaptionSink)>> =
+    parking_lot::Mutex::new(None);
+
+/// Route `source`'s processed audio (downmixed to mono) to `sink(rate, samples)`;
+/// `None` removes the tap.
+pub fn set_caption_tap(t: Option<(String, CaptionSink)>) {
+    *CAPTION_TAP.lock() = t;
+}
+
+fn caption_tap(name: &str, rate: u32, planes: &[&[f32]]) {
+    let mut g = CAPTION_TAP.lock();
+    let Some((n, sink)) = g.as_mut() else { return };
+    if n != name || planes.is_empty() {
+        return;
+    }
+    let k = 1.0 / planes.len() as f32;
+    let mono: Vec<f32> = (0..planes[0].len())
+        .map(|i| planes.iter().map(|p| p[i]).sum::<f32>() * k)
+        .collect();
+    sink(rate, &mono);
 }
 
 /// Audio state of one source. Samples are planar f32 at the mixer's sample rate.
@@ -174,6 +223,8 @@ pub struct SourceAudio {
     pub mixers: u32,
     /// Balance 0..1, 0.5 = center (stereo only).
     pub balance: f32,
+    /// OBS_SOURCE_FLAG_FORCE_MONO (downmix_to_mono_planar).
+    pub force_mono: bool,
     /// Sync offset in ns (may be negative).
     pub sync_offset: i64,
     /// Timestamp of the first sample in `input`.
@@ -184,6 +235,15 @@ pub struct SourceAudio {
     out_valid: bool,
     out_start: usize,
     pub levels: Levels,
+    /// Audio filters (obs-filters), applied before volume like libobs.
+    pub filters: crate::audio_filters::AudioFilterChain,
+    /// Push-to-talk / push-to-mute.
+    pub push: crate::hotkey::PushToState,
+    /// OBS_MONITORING_TYPE: 0 none, 1 monitor only, 2 monitor and output.
+    pub monitoring: i64,
+    /// How far behind the mix clock this source's newest samples arrived
+    /// in the last tick (ns); drives adaptive audio buffering.
+    late_ns: u64,
 }
 
 /// Max samples kept per channel before dropping old audio (1 s @ 48k), mirrors MAX_BUF_SIZE intent.
@@ -199,6 +259,7 @@ impl SourceAudio {
             muted: false,
             mixers: 0x3F,
             balance: 0.5,
+            force_mono: false,
             sync_offset: 0,
             input_ts: None,
             input: (0..channels).map(|_| VecDeque::new()).collect(),
@@ -206,6 +267,10 @@ impl SourceAudio {
             out_valid: false,
             out_start: 0,
             levels: Levels::default(),
+            filters: Default::default(),
+            push: Default::default(),
+            monitoring: 0,
+            late_ns: 0,
         }
     }
 
@@ -256,12 +321,18 @@ impl SourceAudio {
     /// audio_render/mix_audio start_point handling.
     fn render(&mut self, sample_rate: u32, start: u64, end: u64) {
         self.out_valid = false;
+        self.late_ns = 0;
         let Some(in_ts) = self.input_ts else { return };
         if in_ts >= end {
             return;
         }
         // drop samples older than the tick
         if in_ts < start {
+            // samples for time already mixed: the source is behind the mix
+            // clock (obs-audio.c add_audio_buffering)
+            if !self.input[0].is_empty() {
+                self.late_ns = start - in_ts;
+            }
             let drop = ns_to_frames(sample_rate, start - in_ts).min(self.input[0].len());
             for ch in &mut self.input {
                 ch.drain(..drop);
@@ -284,32 +355,60 @@ impl SourceAudio {
         if self.output.len() != self.channels * AUDIO_OUTPUT_FRAMES {
             self.output = vec![0.0; self.channels * AUDIO_OUTPUT_FRAMES];
         }
-        let vol = if self.muted { 0.0 } else { self.volume };
+        // raw samples -> filter chain -> volume/balance (libobs order)
+        for ch in 0..self.channels {
+            let out = &mut self.output[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
+            out[..start_point].fill(0.0);
+            for (o, s) in out[start_point..]
+                .iter_mut()
+                .zip(self.input[ch].drain(..want))
+            {
+                *o = s;
+            }
+        }
+        if !self.filters.is_empty() {
+            let mut planes: Vec<&mut [f32]> = self
+                .output
+                .chunks_mut(AUDIO_OUTPUT_FRAMES)
+                .map(|c| &mut c[start_point..])
+                .collect();
+            self.filters.process(&mut planes);
+        }
+        if self.force_mono && self.channels > 1 {
+            let n = self.channels;
+            for i in start_point..AUDIO_OUTPUT_FRAMES {
+                let avg = (0..n)
+                    .map(|c| self.output[c * AUDIO_OUTPUT_FRAMES + i])
+                    .sum::<f32>()
+                    / n as f32;
+                for c in 0..n {
+                    self.output[c * AUDIO_OUTPUT_FRAMES + i] = avg;
+                }
+            }
+        }
+        let silenced = self.muted || self.push.muted(start);
+        let vol = if silenced { 0.0 } else { self.volume };
         let (bl, br) = balance_gains(self.balance);
         self.levels.peak_db.resize(self.channels, f32::NEG_INFINITY);
         self.levels.rms_db.resize(self.channels, f32::NEG_INFINITY);
         for ch in 0..self.channels {
             let g = vol
-                * if self.channels == 2 {
-                    if ch == 0 {
-                        bl
-                    } else {
-                        br
-                    }
-                } else {
-                    1.0
+                * match (self.channels, ch) {
+                    (2, 0) => bl,
+                    (2, _) => br,
+                    _ => 1.0,
                 };
-            let out = &mut self.output[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
-            out[..start_point].fill(0.0);
+            let out = &mut self.output
+                [ch * AUDIO_OUTPUT_FRAMES + start_point..(ch + 1) * AUDIO_OUTPUT_FRAMES];
             let (mut peak, mut sum) = (0f32, 0f64);
-            for (o, s) in out[start_point..]
-                .iter_mut()
-                .zip(self.input[ch].drain(..want))
-            {
-                let v = s * g;
+            for o in out.iter_mut() {
+                let v = *o * g;
                 *o = v;
                 peak = peak.max(v.abs());
                 sum += (v * v) as f64;
+            }
+            if TRUE_PEAK.load(std::sync::atomic::Ordering::Relaxed) {
+                peak = true_peak(out);
             }
             self.levels.peak_db[ch] = mul_to_db(peak);
             self.levels.rms_db[ch] = mul_to_db(((sum / want as f64).sqrt()) as f32);
@@ -349,8 +448,21 @@ pub struct AudioMixer {
     /// Bit mask of tracks that have consumers. Only these get buffers.
     active_tracks: u32,
     mixes: [Vec<f32>; MAX_AUDIO_MIXES],
+    /// MEMORY: allocated only while some source is monitored.
+    monitor: Vec<f32>,
+    monitor_valid: bool,
     next_ts: u64,
+    /// obs-audio.c total_buffering_ticks
+    buffering_ticks: u32,
+    /// [Audio] fixed buffering (OBS "LowLatencyAudioBuffering" off and
+    /// fixed mode): buffering is set to the maximum up front.
+    pub fixed_buffering: bool,
+    /// Log of buffering changes: (added ms, total ms, source).
+    pub buffering_log: Vec<(u64, u64, String)>,
 }
+
+/// obs-audio.c MAX_BUFFERING_TICKS (45 ticks of 1024 frames ~ 960 ms @ 48k).
+pub const MAX_BUFFERING_TICKS: u32 = 45;
 
 impl AudioMixer {
     pub fn new(sample_rate: u32, channels: usize) -> Self {
@@ -360,8 +472,52 @@ impl AudioMixer {
             sources: Vec::new(),
             active_tracks: 0,
             mixes: Default::default(),
+            monitor: Vec::new(),
+            monitor_valid: false,
             next_ts: 0,
+            buffering_ticks: 1,
+            fixed_buffering: false,
+            buffering_log: Vec::new(),
         }
+    }
+
+    /// Current audio buffering (how far the mix runs behind real time).
+    pub fn buffering_ns(&self) -> u64 {
+        let t = if self.fixed_buffering {
+            MAX_BUFFERING_TICKS
+        } else {
+            self.buffering_ticks
+        };
+        t as u64 * self.tick_duration_ns()
+    }
+
+    /// add_audio_buffering: grow the buffering by the ticks the latest
+    /// source needs (never shrinks, like libobs), capped at the maximum.
+    fn adapt_buffering(&mut self) {
+        if self.fixed_buffering || self.buffering_ticks >= MAX_BUFFERING_TICKS {
+            return;
+        }
+        let tick = self.tick_duration_ns();
+        let Some(src) = self.sources.iter().max_by_key(|s| s.late_ns) else {
+            return;
+        };
+        if src.late_ns == 0 {
+            return;
+        }
+        let add = (src.late_ns.div_ceil(tick) as u32)
+            .min(MAX_BUFFERING_TICKS - self.buffering_ticks)
+            .max(1);
+        self.buffering_ticks += add;
+        let entry = (
+            add as u64 * tick / 1_000_000,
+            self.buffering_ticks as u64 * tick / 1_000_000,
+            src.name.clone(),
+        );
+        log::info!(
+            "adding {} milliseconds of audio buffering, total audio buffering is now {} milliseconds (source: {})",
+            entry.0, entry.1, entry.2
+        );
+        self.buffering_log.push(entry);
     }
 
     pub fn tick_duration_ns(&self) -> u64 {
@@ -403,10 +559,46 @@ impl AudioMixer {
             }
         }
 
+        let any_monitor = self.sources.iter().any(|s| s.monitoring != 0);
+        self.monitor_valid = any_monitor;
+        if any_monitor {
+            if self.monitor.len() != size {
+                self.monitor = vec![0.0; size];
+            } else {
+                self.monitor.fill(0.0);
+            }
+        } else {
+            self.monitor = Vec::new();
+        }
         for src in &mut self.sources {
             src.render(self.sample_rate, start, end);
             if !src.out_valid {
                 continue;
+            }
+            {
+                let planes: Vec<&[f32]> = src.output.chunks(AUDIO_OUTPUT_FRAMES).collect();
+                crate::audio_filters::store_sidechain(&src.name, &planes);
+                caption_tap(&src.name, self.sample_rate, &planes);
+            }
+            if src.monitoring != 0 {
+                for ch in 0..self.channels {
+                    let sch = if src.channels == 1 {
+                        0
+                    } else if ch < src.channels {
+                        ch
+                    } else {
+                        continue;
+                    };
+                    let a = &src.output[sch * AUDIO_OUTPUT_FRAMES..(sch + 1) * AUDIO_OUTPUT_FRAMES];
+                    let m =
+                        &mut self.monitor[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
+                    for (o, s) in m[src.out_start..].iter_mut().zip(&a[src.out_start..]) {
+                        *o += *s;
+                    }
+                }
+                if src.monitoring == 1 {
+                    continue; // monitor only: not in the output tracks
+                }
             }
             for t in 0..MAX_AUDIO_MIXES {
                 let bit = 1 << t;
@@ -432,6 +624,7 @@ impl AudioMixer {
             }
         }
 
+        self.adapt_buffering();
         // clamp like audio-io's clamp_audio_output
         let mut tracks: [Option<&[f32]>; MAX_AUDIO_MIXES] = Default::default();
         for (t, m) in self.mixes.iter_mut().enumerate() {
@@ -452,8 +645,14 @@ impl AudioMixer {
         }
     }
 
+    /// Monitoring mix of the last tick (planar), if any source is monitored.
+    pub fn monitor_mix(&self) -> Option<&[f32]> {
+        self.monitor_valid.then_some(self.monitor.as_slice())
+    }
+
     pub fn allocated_bytes(&self) -> usize {
-        self.mixes.iter().map(|m| m.capacity() * 4).sum::<usize>()
+        self.monitor.capacity() * 4
+            + self.mixes.iter().map(|m| m.capacity() * 4).sum::<usize>()
             + self
                 .sources
                 .iter()
@@ -525,6 +724,17 @@ impl Resampler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn true_peak_exceeds_sample_peak() {
+        // a sine sampled off its crest: samples at ±0.7071, true peak ~1
+        let x: Vec<f32> = (0..64)
+            .map(|n| (std::f32::consts::FRAC_PI_4 + n as f32 * std::f32::consts::FRAC_PI_2).sin())
+            .collect();
+        let sp = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let tp = super::true_peak(&x);
+        assert!(sp < 0.71 && tp > 0.85, "{sp} {tp}");
+    }
+
     use super::*;
 
     #[test]
@@ -576,6 +786,21 @@ mod tests {
     }
 
     #[test]
+    fn monitor_only_is_excluded_from_tracks() {
+        let mut m = AudioMixer::new(48_000, 1);
+        m.set_track_active(0, true);
+        let mut a = SourceAudio::new("a", 1);
+        a.monitoring = 1;
+        m.sources.push(a);
+        m.set_start_time(0);
+        let samples = vec![0.5f32; 4096];
+        m.source_mut("a").unwrap().push(48_000, 0, &[&samples]);
+        let out = m.tick();
+        assert_eq!(out.tracks[0].unwrap()[10], 0.0);
+        assert_eq!(m.monitor_mix().unwrap()[10], 0.5);
+    }
+
+    #[test]
     fn resample_44k_to_48k() {
         let mut r = Resampler::new(44_100, 48_000, 1);
         let ramp: Vec<f32> = (0..44_100).map(|i| i as f32).collect();
@@ -605,5 +830,25 @@ mod tests {
         m.tick();
         // libobs: 10 * 192 KiB output buffers alone = 1.9 MiB
         assert!(m.allocated_bytes() < 300 * 1024, "{}", m.allocated_bytes());
+    }
+
+    #[test]
+    fn adaptive_buffering_grows_for_late_source() {
+        let mut m = AudioMixer::new(48_000, 1);
+        m.sources.push(SourceAudio::new("late", 1));
+        let tick = m.tick_duration_ns();
+        assert_eq!(m.buffering_ns(), tick);
+        m.set_start_time(10 * tick);
+        // data for a time 3 ticks before the mix clock
+        let samples = vec![0.1f32; AUDIO_OUTPUT_FRAMES * 4];
+        m.source_mut("late")
+            .unwrap()
+            .push(48_000, 7 * tick, &[&samples]);
+        m.tick();
+        assert_eq!(m.buffering_ns(), 4 * tick);
+        assert_eq!(m.buffering_log.len(), 1);
+        assert_eq!(m.buffering_log[0].2, "late");
+        m.fixed_buffering = true;
+        assert_eq!(m.buffering_ns(), MAX_BUFFERING_TICKS as u64 * tick);
     }
 }

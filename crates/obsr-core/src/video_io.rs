@@ -21,6 +21,9 @@ pub enum VideoFormat {
     I444,
     Bgra,
     P010,
+    I010,
+    P216,
+    P416,
 }
 
 impl VideoFormat {
@@ -33,6 +36,9 @@ impl VideoFormat {
             VideoFormat::I420 => vec![(w, h), (w2, h2), (w2, h2)],
             VideoFormat::I444 => vec![(w, h), (w, h), (w, h)],
             VideoFormat::Bgra => vec![(w * 4, h)],
+            VideoFormat::I010 => vec![(w * 2, h), (w2 * 2, h2), (w2 * 2, h2)],
+            VideoFormat::P216 => vec![(w * 2, h), (w2 * 4, h)],
+            VideoFormat::P416 => vec![(w * 2, h), (w * 4, h)],
         }
     }
     pub fn frame_bytes(self, w: u32, h: u32) -> usize {

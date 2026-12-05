@@ -17,7 +17,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -31,6 +31,20 @@ pub struct MonitorInfo {
     pub width: i32,
     pub height: i32,
     pub primary: bool,
+}
+
+/// Top-left of a monitor in virtual-desktop coordinates.
+pub fn monitor_origin(handle: isize) -> (i32, i32) {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetMonitorInfoW(HMONITOR(handle as _), &mut info).as_bool() {
+            return (info.rcMonitor.left, info.rcMonitor.top);
+        }
+    }
+    (0, 0)
 }
 
 pub fn monitors() -> Vec<MonitorInfo> {
@@ -140,22 +154,79 @@ fn window_exe(hwnd: HWND) -> Option<String> {
     }
 }
 
-/// Find the window matching an OBS `title:class:exe` id. Like OBS' default
-/// priority (WINDOW_PRIORITY_EXE): same exe + class first, then title.
+/// Find the window matching an OBS `title:class:exe` id with OBS' default
+/// priority (WINDOW_PRIORITY_EXE).
 pub fn find_window(obs_id: &str) -> Option<WindowInfo> {
+    find_window_priority(obs_id, 2)
+}
+
+/// The foreground window, if it is a capturable top-level window.
+pub fn foreground_window() -> Option<WindowInfo> {
+    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    windows().into_iter().find(|w| w.hwnd == fg.0 as isize)
+}
+
+/// C strcmp result: difference of the first differing byte.
+fn strcmp(a: &str, b: &str) -> i32 {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    for i in 0..a.len().max(b.len()) {
+        let x = *a.get(i).unwrap_or(&0) as i32;
+        let y = *b.get(i).unwrap_or(&0) as i32;
+        if x != y {
+            return x - y;
+        }
+    }
+    0
+}
+
+/// window_rating (libobs/util/windows/window-helpers.c); lower is better.
+pub fn window_rating(w: &WindowInfo, priority: i64, class: &str, title: &str, exe: &str) -> i32 {
+    const NONE: i32 = 0x7FFF_FFFF;
+    let class_matches = w.class == class;
+    let exe_matches = w.exe.eq_ignore_ascii_case(exe);
+    let title_val = strcmp(&w.title, title).abs();
+    let uwp = w.class == "Windows.UI.Core.CoreWindow";
+    let generic = matches!(
+        class,
+        "Chrome_WidgetWin_1" | "Chrome_WidgetWin_0" | "MozillaWindowClass"
+    );
+    let priority = if generic && priority == 0 {
+        1
+    } else {
+        priority
+    };
+    if uwp {
+        if priority == 2 && !exe_matches {
+            return NONE;
+        }
+        return if title_val == 0 { 0 } else { NONE };
+    }
+    match priority {
+        0 if class_matches => title_val,
+        2 if exe_matches => title_val,
+        1 if title_val == 0 => 0,
+        _ => NONE,
+    }
+}
+
+/// ms_find_window: priority 0 class, 1 title, 2 exe (window_priority).
+pub fn find_window_priority(obs_id: &str, priority: i64) -> Option<WindowInfo> {
     let mut parts = obs_id.splitn(3, ':');
     let title = decode_obs_part(parts.next()?);
     let class = decode_obs_part(parts.next().unwrap_or(""));
     let exe = decode_obs_part(parts.next().unwrap_or(""));
     let list = windows();
-    list.iter()
-        .find(|w| w.title == title && w.class == class && w.exe.eq_ignore_ascii_case(&exe))
-        .or_else(|| {
-            list.iter()
-                .find(|w| w.class == class && w.exe.eq_ignore_ascii_case(&exe))
-        })
-        .or_else(|| list.iter().find(|w| w.title == title))
-        .cloned()
+    let mut best: Option<(i32, &WindowInfo)> = None;
+    for w in &list {
+        let r = window_rating(w, priority, &class, &title, &exe);
+        if r < 0x7FFF_FFFF && best.map(|b| r < b.0).unwrap_or(true) {
+            best = Some((r, w));
+            if r == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|b| b.1.clone())
 }
 
 pub enum CaptureTarget {
@@ -309,4 +380,38 @@ pub fn resolve_monitor(
 
 pub fn hstring(s: &str) -> HSTRING {
     HSTRING::from(s)
+}
+
+#[cfg(test)]
+mod rating_tests {
+    use super::*;
+
+    #[test]
+    fn window_rating_like_obs() {
+        let w = |t: &str, c: &str, e: &str| WindowInfo {
+            hwnd: 0,
+            title: t.into(),
+            class: c.into(),
+            exe: e.into(),
+        };
+        let a = w("Game - level 2", "GameWnd", "game.exe");
+        // exe priority: same exe matches with title distance
+        assert_eq!(
+            window_rating(&a, 2, "GameWnd", "Game - level 2", "GAME.exe"),
+            0
+        );
+        assert!(window_rating(&a, 2, "x", "Game - level 1", "game.exe") > 0);
+        assert_eq!(
+            window_rating(&a, 2, "GameWnd", "Game", "other.exe"),
+            0x7FFF_FFFF
+        );
+        // title priority needs the exact title
+        assert_eq!(
+            window_rating(&a, 1, "", "Game - level 1", "game.exe"),
+            0x7FFF_FFFF
+        );
+        // class priority
+        assert!(window_rating(&a, 0, "GameWnd", "zzz", "") < 0x7FFF_FFFF);
+        assert_eq!(strcmp("abc", "abd"), -1);
+    }
 }
