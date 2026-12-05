@@ -635,7 +635,7 @@ impl EngineHandle {
         Ok(old)
     }
 
-    /// Save the replay buffer (ReplayBuffer.Save) in the background; returns the file path.
+    /// Save the replay buffer (OBSBasic.SaveReplayBuffer) in the background; returns the file path.
     pub fn save_replay(&self) -> Result<PathBuf, String> {
         if !self.is_active(OutputKind::ReplayBuffer) {
             return Err("リプレイバッファが開始されていません".into());

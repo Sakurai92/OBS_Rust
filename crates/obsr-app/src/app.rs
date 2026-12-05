@@ -1068,7 +1068,7 @@ impl App {
                 "OBSBasic.StopReplayBuffer" if self.engine.is_active(OutputKind::ReplayBuffer) => {
                     self.toggle_output(OutputKind::ReplayBuffer)
                 }
-                "ReplayBuffer.Save" => self.save_replay(),
+                "OBSBasic.SaveReplayBuffer" if self.engine.is_active(OutputKind::ReplayBuffer) => self.save_replay(),
                 "OBSBasic.Screenshot" => {
                     let p = self.engine.save_screenshot(None);
                     self.msg(format!("スクリーンショットを保存しました: {}", p.display()));

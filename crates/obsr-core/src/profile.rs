@@ -612,6 +612,7 @@ impl Profile {
             .to_string();
         if let Some(h) = ini.sections.get("Hotkeys") {
             p.hotkeys = h.clone();
+            migrate_hotkeys(&mut p.hotkeys);
         }
         let v = "Video";
         p.base_width = ini.get_u32(v, "BaseCX").unwrap_or(p.base_width);
@@ -954,5 +955,56 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&p.hotkeys["OBSBasic.StartRecording"]).unwrap();
         assert_eq!(crate::hotkey::parse_bindings(v.get("bindings")).len(), 1);
+    }
+}
+
+/// OBSBasic::InitHotkeys migrations: "OBSBasic.TogglePreviewProgram" becomes the
+/// Enable/DisablePreviewProgram pair, and the replay buffer output's
+/// "ReplayBuffer" data ("ReplayBuffer.Save" array) becomes
+/// "OBSBasic.SaveReplayBuffer" when that key has no user value.
+pub fn migrate_hotkeys(h: &mut BTreeMap<String, String>) {
+    if let Some(v) = h.remove("OBSBasic.TogglePreviewProgram") {
+        h.insert("OBSBasic.EnablePreviewProgram".into(), v.clone());
+        h.insert("OBSBasic.DisablePreviewProgram".into(), v);
+    }
+    let parse = |v: &str| serde_json::from_str::<serde_json::Value>(v).ok();
+    let old = h.remove("ReplayBuffer.Save");
+    if !h.contains_key("OBSBasic.SaveReplayBuffer") {
+        let arr = old
+            .as_deref()
+            .and_then(parse)
+            .and_then(|v| v.get("bindings").cloned())
+            .or_else(|| {
+                h.get("ReplayBuffer")
+                    .and_then(|v| parse(v))
+                    .and_then(|v| v.get("ReplayBuffer.Save").cloned())
+            })
+            .unwrap_or_else(|| serde_json::json!([]));
+        h.insert(
+            "OBSBasic.SaveReplayBuffer".into(),
+            serde_json::json!({ "bindings": arr }).to_string(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod hotkey_migrate_tests {
+    use super::*;
+    #[test]
+    fn migrates_old_hotkey_names() {
+        let mut h = BTreeMap::new();
+        h.insert("OBSBasic.TogglePreviewProgram".to_string(), "T".to_string());
+        h.insert(
+            "ReplayBuffer".to_string(),
+            r#"{"ReplayBuffer.Save":[{"key":"OBS_KEY_F9"}]}"#.to_string(),
+        );
+        migrate_hotkeys(&mut h);
+        assert_eq!(h["OBSBasic.EnablePreviewProgram"], "T");
+        assert_eq!(h["OBSBasic.DisablePreviewProgram"], "T");
+        assert!(!h.contains_key("OBSBasic.TogglePreviewProgram"));
+        assert_eq!(
+            h["OBSBasic.SaveReplayBuffer"],
+            r#"{"bindings":[{"key":"OBS_KEY_F9"}]}"#
+        );
     }
 }
