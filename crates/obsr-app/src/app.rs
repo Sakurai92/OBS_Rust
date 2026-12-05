@@ -4534,6 +4534,22 @@ impl App {
                                     }
                                 });
                             ui.end_row();
+                            ui.label("フォントサイズ");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Slider::new(&mut g.font_scale, 8..=12).step_by(2.0).show_value(false));
+                                ui.label(g.font_scale.to_string());
+                            });
+                            ui.end_row();
+                            ui.label("密度");
+                            ui.horizontal(|ui| {
+                                let cur = if (-5..=-2).contains(&g.density) { g.density } else { -4 };
+                                for (id, l) in [(-2, "クラシック"), (-3, "コンパクト"), (-4, "通常"), (-5, "快適")] {
+                                    if ui.selectable_label(cur == id, l).clicked() {
+                                        g.density = id;
+                                    }
+                                }
+                            });
+                            ui.end_row();
                             ui.label("出力");
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.enable_auto_updates, "起動時に更新を確認");

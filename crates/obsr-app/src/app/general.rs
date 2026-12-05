@@ -30,6 +30,10 @@ pub struct GeneralSettings {
     pub multiview_draw_areas: bool,
     /// [Appearance] Theme (OBS theme id; "Light" in the id = light)
     pub theme: String,
+    /// [Appearance] FontScale (8..=12, default 10)
+    pub font_scale: i32,
+    /// [Appearance] Density: QButtonGroup id (-2 classic .. -5 comfortable, default 1)
+    pub density: i32,
     /// [Accessibility] colors as OBS stores them (0x00BBGGRR)
     pub override_colors: bool,
     pub select_red: u32,
@@ -160,6 +164,8 @@ impl Default for GeneralSettings {
             multiview_draw_names: true,
             multiview_draw_areas: true,
             theme: "com.obsproject.Yami.Original".into(),
+            font_scale: 10,
+            density: 1,
             override_colors: false,
             select_red: 0x0000FF,
             mixer_green: 0x267f26,
@@ -245,6 +251,14 @@ impl GeneralSettings {
                 .get("Appearance", "Theme")
                 .unwrap_or(&d.theme)
                 .to_string(),
+            font_scale: ini
+                .get("Appearance", "FontScale")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d.font_scale),
+            density: ini
+                .get("Appearance", "Density")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d.density),
             override_colors: b("Accessibility", "OverrideColors", false),
             select_red: ini
                 .get_u32("Accessibility", "SelectRed")
@@ -337,6 +351,8 @@ impl GeneralSettings {
         ini.set(w, "MultiviewDrawNames", self.multiview_draw_names);
         ini.set(w, "MultiviewDrawAreas", self.multiview_draw_areas);
         ini.set("Appearance", "Theme", &self.theme);
+        ini.set("Appearance", "FontScale", self.font_scale);
+        ini.set("Appearance", "Density", self.density);
         ini.set("General", "ProcessPriority", &self.process_priority);
         ini.set(w, "HideOBSWindowsFromCapture", self.hide_from_capture);
         ini.set(w, "SysTrayEnabled", self.sys_tray_enabled);
@@ -428,6 +444,7 @@ pub fn theme_list() -> Vec<(String, String)> {
 pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
     use eframe::egui::{Color32, Visuals};
     ctx.set_theme(g.theme_preference());
+    apply_font_density(ctx, g);
     let themes = obsr_core::theme::scan(&crate::paths::theme_dirs());
     if !themes.contains_key(&g.theme) {
         return;
@@ -482,6 +499,36 @@ pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
         },
         v,
     );
+}
+
+/// OBSApp_Themes.cpp getPaddingForDensityId
+pub fn padding_for_density(id: i32) -> f32 {
+    match id {
+        -2 => 0.25,
+        -3 => 2.0,
+        -5 => 6.0,
+        _ => 4.0,
+    }
+}
+
+/// Appearance FontScale / Density: Yami uses font_base = 1pt * obsFontScale
+/// (10 = default) and padding_base = obsPadding, spacing = 2 + padding / 2.
+fn apply_font_density(ctx: &eframe::egui::Context, g: &GeneralSettings) {
+    use eframe::egui::{FontId, Style};
+    let k = g.font_scale.clamp(8, 12) as f32 / 10.0;
+    let pad = padding_for_density(g.density);
+    let spacing = 2.0 + pad / 2.0;
+    ctx.all_styles_mut(|st: &mut Style| {
+        let base = Style::default();
+        st.text_styles = base
+            .text_styles
+            .iter()
+            .map(|(t, f)| (t.clone(), FontId::new(f.size * k, f.family.clone())))
+            .collect();
+        st.spacing.item_spacing = eframe::egui::vec2(spacing * 2.0, spacing);
+        st.spacing.button_padding = eframe::egui::vec2(pad + 2.0, pad / 2.0 + 0.5);
+        st.spacing.interact_size.y = (14.0 * k + pad).max(14.0);
+    });
 }
 
 impl GeneralSettings {
