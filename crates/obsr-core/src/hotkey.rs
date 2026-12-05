@@ -293,6 +293,14 @@ pub const SOURCE_HOTKEYS_MEDIA: &[(&str, &str)] = &[
     ("MediaSource.Pause", "一時停止"),
     ("MediaSource.Stop", "停止"),
 ];
+/// image slide show (obs-slideshow-mk2.c)
+pub const SOURCE_HOTKEYS_SLIDESHOW: &[(&str, &str)] = &[
+    ("SlideShow.PlayPause", "再生/一時停止"),
+    ("SlideShow.Restart", "再開"),
+    ("SlideShow.Stop", "停止"),
+    ("SlideShow.NextSlide", "次のスライド"),
+    ("SlideShow.PreviousSlide", "前のスライド"),
+];
 pub const SCENE_HOTKEYS: &[(&str, &str)] = &[("OBSBasic.SelectScene", "シーンに切り替え")];
 
 #[cfg(test)]

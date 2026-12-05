@@ -3755,6 +3755,10 @@ impl App {
     }
 
     fn props_window(&mut self, ctx: &egui::Context) {
+        let canvas = {
+            let p = self.engine.shared.profile.lock();
+            format!("{}x{}", p.base_width, p.base_height)
+        };
         let Some(name) = self.props.clone() else {
             return;
         };
@@ -4174,9 +4178,90 @@ impl App {
                     });
                 }
                 id if id.starts_with("slideshow") => {
+                    // ss_properties (obs-slideshow-mk2.c), same order
+                    let combo = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, key: &str, label: &str, def: &str, opts: &[(&str, &str)]| {
+                        let cur = s.get(key).and_then(|v| v.as_str()).unwrap_or(def).to_string();
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            egui::ComboBox::from_id_salt(("ss", key))
+                                .selected_text(opts.iter().find(|o| o.0.eq_ignore_ascii_case(&cur)).map(|o| o.1).unwrap_or(&cur))
+                                .show_ui(ui, |ui| {
+                                    for (id, l) in opts {
+                                        if ui.selectable_label(cur.eq_ignore_ascii_case(id), *l).clicked() {
+                                            s.insert(key.into(), (*id).into());
+                                        }
+                                    }
+                                });
+                        });
+                    };
+                    combo(ui, &mut s, "playback_behavior", "表示の動作", "always_play", &[
+                        ("always_play", "表示されていないときにも常に再生する"),
+                        ("stop_restart", "表示されていないときは停止し、表示時に再開する"),
+                        ("pause_unpause", "表示されていないときに一時停止、表示時に一時停止を解除する"),
+                    ]);
+                    combo(ui, &mut s, "slide_mode", "スライドモード", "mode_auto", &[
+                        ("mode_auto", "自動"),
+                        ("mode_manual", "手動 (ホットキーを使用してスライドショーを制御する)"),
+                    ]);
+                    combo(ui, &mut s, "transition", "トランジション", "fade", &[
+                        ("cut", "カット"),
+                        ("fade", "フェード"),
+                        ("swipe", "スワイプ"),
+                        ("slide", "スライド"),
+                    ]);
+                    let mut slide = s.get("slide_time").and_then(|v| v.as_i64()).unwrap_or(2000);
+                    ui.horizontal(|ui| {
+                        ui.label("スライド時間間隔");
+                        if ui.add(egui::DragValue::new(&mut slide).range(50..=3_600_000).speed(50).suffix(" ms")).changed() {
+                            s.insert("slide_time".into(), slide.into());
+                        }
+                    });
+                    let mut sp = s.get("transition_speed").and_then(|v| v.as_i64()).unwrap_or(700);
+                    ui.horizontal(|ui| {
+                        ui.label("画面切替速度");
+                        if ui.add(egui::DragValue::new(&mut sp).range(0..=3_600_000).speed(50).suffix(" ms")).changed() {
+                            s.insert("transition_speed".into(), sp.into());
+                        }
+                    });
+                    // old "loop" / "randomize" migrate to playback_mode (ss_update)
+                    if !s.contains_key("playback_mode") {
+                        let m = if s.get("randomize").and_then(|v| v.as_bool()) == Some(true) {
+                            Some("random")
+                        } else {
+                            s.get("loop").and_then(|v| v.as_bool()).map(|l| if l { "loop" } else { "once" })
+                        };
+                        if let Some(m) = m {
+                            s.insert("playback_mode".into(), m.into());
+                        }
+                    }
+                    combo(ui, &mut s, "playback_mode", "再生モード", "loop", &[
+                        ("once", "1度だけ"),
+                        ("loop", "ループ (繰り返し)"),
+                        ("random", "ランダム"),
+                    ]);
+                    let mut hide = s.get("hide").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if ui.checkbox(&mut hide, "スライドショーが終わったら非表示にする").changed() {
+                        s.insert("hide".into(), hide.into());
+                    }
+                    let mut size = s.get("use_custom_size").and_then(|v| v.as_str()).unwrap_or("1920x1080").to_string();
+                    ui.horizontal(|ui| {
+                        ui.label("バウンディングサイズ/アスペクト比");
+                        let r = ui.add(egui::TextEdit::singleline(&mut size).desired_width(120.0));
+                        egui::ComboBox::from_id_salt("ss_size").selected_text("▾").show_ui(ui, |ui| {
+                            // ss_properties lists the canvas size only
+                            for o in [canvas.clone()] {
+                                if ui.selectable_label(size == o, &o).clicked() {
+                                    s.insert("use_custom_size".into(), o.into());
+                                }
+                            }
+                        });
+                        if r.changed() {
+                            s.insert("use_custom_size".into(), size.clone().into());
+                        }
+                    });
                     let mut files: Vec<serde_json::Value> = s.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                     let before = files.clone();
-                    ui.label("画像ファイル / フォルダー");
+                    ui.label("画像ファイル");
                     let mut remove = None;
                     for (i, f) in files.iter().enumerate() {
                         ui.horizontal(|ui| {
@@ -4195,7 +4280,7 @@ impl App {
                                 files.push(serde_json::json!({"value": f.display().to_string(), "hidden": false, "selected": false}));
                             }
                         }
-                        if ui.button("フォルダーを追加").clicked() {
+                        if ui.button("ディレクトリの追加").clicked() {
                             if let Some(f) = rfd::FileDialog::new().pick_folder() {
                                 files.push(serde_json::json!({"value": f.display().to_string(), "hidden": false, "selected": false}));
                             }
@@ -4204,35 +4289,6 @@ impl App {
                     if files != before {
                         s.insert("files".into(), files.into());
                     }
-                    let mut slide = s.get("slide_time").and_then(|v| v.as_i64()).unwrap_or(8000);
-                    ui.horizontal(|ui| {
-                        ui.label("スライド間の時間");
-                        if ui.add(egui::DragValue::new(&mut slide).range(50..=3_600_000).suffix(" ms")).changed() {
-                            s.insert("slide_time".into(), slide.into());
-                        }
-                    });
-                    let mut lp = s.get("loop").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut lp, "ループ").changed() {
-                        s.insert("loop".into(), lp.into());
-                    }
-                    let tr = s.get("transition").and_then(|v| v.as_str()).unwrap_or("fade").to_string();
-                    let trs = [("cut", "カット"), ("fade", "フェード"), ("swipe", "スワイプ"), ("slide", "スライド")];
-                    egui::ComboBox::from_label("トランジション")
-                        .selected_text(trs.iter().find(|t| t.0 == tr).map(|t| t.1).unwrap_or("フェード"))
-                        .show_ui(ui, |ui| {
-                            for (id, l) in trs {
-                                if ui.selectable_label(tr == id, l).clicked() {
-                                    s.insert("transition".into(), id.into());
-                                }
-                            }
-                        });
-                    let mut sp = s.get("transition_speed").and_then(|v| v.as_i64()).unwrap_or(700);
-                    ui.horizontal(|ui| {
-                        ui.label("トランジション速度");
-                        if ui.add(egui::DragValue::new(&mut sp).range(0..=3_600_000).suffix(" ms")).changed() {
-                            s.insert("transition_speed".into(), sp.into());
-                        }
-                    });
                 }
                 "browser_source" => {
                     let mut local = s.get("is_local_file").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -6325,6 +6381,7 @@ fn hotkeys_tab(
                 match sid.as_str() {
                     "game_capture" => list.extend(SOURCE_HOTKEYS_GAME.iter().map(|(a, b)| (a.to_string(), b.to_string()))),
                     "ffmpeg_source" | "vlc_source" => list.extend(SOURCE_HOTKEYS_MEDIA.iter().map(|(a, b)| (a.to_string(), b.to_string()))),
+                    x if x.starts_with("slideshow") => list.extend(obsr_core::hotkey::SOURCE_HOTKEYS_SLIDESHOW.iter().map(|(a, b)| (a.to_string(), b.to_string()))),
                     _ => {}
                 }
                 if is_scene {
@@ -6501,6 +6558,23 @@ pub(crate) fn media_controls(
         }
         if ui.button("⟲").on_hover_text("再始動").clicked() {
             m.restart();
+        }
+        // MediaControls: previous / next for playlists, slide counter
+        // instead of the seek bar for slide shows
+        if m.queue.load(Relaxed) {
+            if ui.button("⏮").on_hover_text("プレイリスト内の前").clicked() {
+                m.previous();
+            }
+            if ui.button("⏭").on_hover_text("プレイリスト内の次").clicked() {
+                m.next();
+            }
+            let total = m.slide_total.load(Relaxed);
+            if total > 0 {
+                ui.label(format!("{} / {}", m.slide.load(Relaxed) + 1, total));
+            } else {
+                ui.label("- / -");
+            }
+            return;
         }
         let dur = m.duration_ms.load(Relaxed);
         let mut cur = m.cursor_ms.load(Relaxed) as f64;

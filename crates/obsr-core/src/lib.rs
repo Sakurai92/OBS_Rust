@@ -23,6 +23,7 @@ pub mod python;
 pub mod replay;
 pub mod rtmp;
 pub mod scene;
+pub mod slideshow;
 pub mod scripting;
 pub mod script_gfx;
 pub mod scripting_api;

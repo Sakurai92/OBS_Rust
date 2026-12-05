@@ -43,6 +43,22 @@ pub struct MediaCtl {
     seek_ms: AtomicI64,
     pub cursor_ms: AtomicI64,
     pub duration_ms: AtomicI64,
+    /// set by a slide show: control calls are queued for its state machine
+    pub queue: AtomicBool,
+    pub cmds: Mutex<Vec<u8>>,
+    /// slide show "current_index" / "total_files"
+    pub slide: AtomicI64,
+    pub slide_total: AtomicI64,
+}
+
+/// Queued slide show commands.
+pub mod cmd {
+    pub const PLAY: u8 = 1;
+    pub const PAUSE: u8 = 2;
+    pub const STOP: u8 = 3;
+    pub const RESTART: u8 = 4;
+    pub const NEXT: u8 = 5;
+    pub const PREVIOUS: u8 = 6;
 }
 
 impl MediaCtl {
@@ -64,7 +80,26 @@ impl MediaCtl {
             self.state.store(state::PLAYING, Ordering::Relaxed);
         }
     }
+    fn queued(&self, c: u8) -> bool {
+        if self.queue.load(Ordering::Relaxed) {
+            self.cmds.lock().push(c);
+            true
+        } else {
+            false
+        }
+    }
+    /// obs_source_media_next (playlist / slide show)
+    pub fn next(&self) {
+        self.queued(cmd::NEXT);
+    }
+    /// obs_source_media_previous
+    pub fn previous(&self) {
+        self.queued(cmd::PREVIOUS);
+    }
     pub fn play_pause(&self, pause: bool) {
+        if self.queued(if pause { cmd::PAUSE } else { cmd::PLAY }) {
+            return;
+        }
         match (self.state(), pause) {
             (state::ENDED | state::STOPPED, false) => self.restart(),
             (state::PLAYING, true) => self.state.store(state::PAUSED, Ordering::Relaxed),
@@ -73,10 +108,16 @@ impl MediaCtl {
         }
     }
     pub fn restart(&self) {
+        if self.queued(cmd::RESTART) {
+            return;
+        }
         self.state.store(state::PLAYING, Ordering::Relaxed);
         self.seek(0);
     }
     pub fn stop(&self) {
+        if self.queued(cmd::STOP) {
+            return;
+        }
         self.state.store(state::STOPPED, Ordering::Relaxed);
         self.seek_ms.store(0, Ordering::Relaxed);
         self.cursor_ms.store(0, Ordering::Relaxed);
@@ -89,7 +130,9 @@ impl MediaCtl {
             "PAUSE" => self.play_pause(true),
             "STOP" => self.stop(),
             "RESTART" => self.restart(),
-            "NONE" | "NEXT" | "PREVIOUS" => {}
+            "NEXT" => self.next(),
+            "PREVIOUS" => self.previous(),
+            "NONE" => {}
             _ => return false,
         }
         true

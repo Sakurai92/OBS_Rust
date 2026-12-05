@@ -289,7 +289,7 @@ pub fn slideshow_transition(
     let slide = settings
         .get("slide_time")
         .and_then(|x| x.as_u64())
-        .unwrap_or(8000)
+        .unwrap_or(2000)
         .max(50);
     let tr = settings
         .get("transition_speed")
@@ -334,7 +334,7 @@ pub fn current_file(
     let slide = settings
         .get("slide_time")
         .and_then(|x| x.as_u64())
-        .unwrap_or(8000)
+        .unwrap_or(2000)
         .max(50);
     let tr = settings
         .get("transition_speed")

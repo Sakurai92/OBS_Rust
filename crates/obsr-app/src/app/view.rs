@@ -243,7 +243,7 @@ impl App {
                         .to_string()
                 };
                 match id.as_str() {
-                    "ffmpeg_source" | "vlc_source" => {
+                    x if x == "ffmpeg_source" || x == "vlc_source" || x.starts_with("slideshow") => {
                         if let Some(m) = self.engine.shared.media(&name) {
                             if super::media_controls(ui, &m, &mut self.general.media_countdown) {
                                 self.general.save();

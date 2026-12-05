@@ -1424,6 +1424,18 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
     // decoded images by path (image_source / slideshow)
     type Tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     let mut images: HashMap<PathBuf, Option<Vec<crate::image::AnimFrame>>> = HashMap::new();
+    // slide shows: name -> (settings json, files, state, active, control)
+    let mut slides: HashMap<
+        String,
+        (
+            String,
+            Vec<PathBuf>,
+            obsr_core::slideshow::Slideshow,
+            bool,
+            Arc<crate::mf_media::MediaCtl>,
+        ),
+    > = HashMap::new();
+    let mut slide_tick = now_ns();
     let t_start = now_ns();
     // media / video capture devices decoded by ffmpeg: name -> (input key, decoder, texture, serial)
     let mut media: HashMap<
@@ -1532,12 +1544,88 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             let ms = (now_ns() - t_start) / 1_000_000;
             let mut out = HashMap::new();
             let mut used = Vec::new();
+            let dt = ((now_ns() - slide_tick) as f64 / 1e9) as f32;
+            slide_tick = now_ns();
+            let shown = active_video_sources(&c);
+            slides.retain(|n, _| c.source(n).is_some_and(|s| s.id.starts_with("slideshow")));
+            let mut slide_view: HashMap<String, (Option<PathBuf>, Option<(PathBuf, f32, u8)>)> =
+                HashMap::new();
+            for src in c.sources.iter().filter(|s| s.id.starts_with("slideshow")) {
+                use obsr_core::slideshow::{Config, Slideshow};
+                let key = serde_json::to_string(&src.settings).unwrap_or_default();
+                let e = slides.entry(src.name.clone()).or_insert_with(|| {
+                    let files = crate::image::slideshow_files(&src.settings);
+                    let ss = Slideshow::new(Config::from_settings(&src.settings), files.len(), now_ns() as u64);
+                    let ctl = shared.media_ctl(&src.name);
+                    ctl.queue.store(true, std::sync::atomic::Ordering::Relaxed);
+                    (key.clone(), files, ss, false, ctl)
+                });
+                if e.0 != key {
+                    e.1 = crate::image::slideshow_files(&src.settings);
+                    e.2.update(Config::from_settings(&src.settings), e.1.len());
+                    e.0 = key;
+                }
+                let act = shown.iter().any(|n| n == &src.name);
+                if act != e.3 {
+                    if act {
+                        e.2.activate();
+                    } else {
+                        e.2.deactivate();
+                    }
+                    e.3 = act;
+                }
+                let cmds: Vec<u8> = std::mem::take(&mut *e.4.cmds.lock());
+                for k in cmds {
+                    use crate::mf_media::cmd;
+                    match k {
+                        cmd::PLAY => e.2.play_pause(false),
+                        cmd::PAUSE => e.2.play_pause(true),
+                        cmd::STOP => e.2.stop(),
+                        cmd::RESTART => e.2.restart(),
+                        cmd::NEXT => e.2.next_slide(),
+                        cmd::PREVIOUS => e.2.previous_slide(),
+                        // hotkeys (obs-slideshow-mk2.c): only while showing,
+                        // next / previous only in manual mode
+                        HK_PLAY_PAUSE if act => {
+                            let p = !e.2.paused();
+                            e.2.play_pause(p)
+                        }
+                        HK_RESTART if act => e.2.restart(),
+                        HK_STOP if act => e.2.stop(),
+                        HK_NEXT if act && e.2.manual() => e.2.next_slide(),
+                        HK_PREVIOUS if act && e.2.manual() => e.2.previous_slide(),
+                        _ => {}
+                    }
+                }
+                e.2.tick(dt);
+                use std::sync::atomic::Ordering::Relaxed;
+                e.4.state.store(e.2.state, Relaxed);
+                e.4.slide.store(e.2.current_index() as i64, Relaxed);
+                e.4.slide_total.store(e.2.total_files() as i64, Relaxed);
+                let v = e.2.view();
+                let f = |i: Option<usize>| i.and_then(|i| e.1.get(i).cloned());
+                let (to, from) = (f(v.to), f(v.from));
+                let fx = match (&to, from) {
+                    (Some(_), Some(p)) if v.progress < 1.0 && v.kind != 0 => {
+                        Some((p, v.progress, v.kind - 1))
+                    }
+                    _ => None,
+                };
+                // fading out to nothing: keep the old image until the end
+                let cur = to.or_else(|| f(v.from).filter(|_| v.progress < 1.0));
+                slide_view.insert(src.name.clone(), (cur, fx));
+            }
             for src in c
                 .sources
                 .iter()
                 .filter(|s| s.id == "image_source" || s.id.starts_with("slideshow"))
             {
-                let Some(path) = crate::image::current_file(&src.id, &src.settings, ms) else {
+                let path = if src.id.starts_with("slideshow") {
+                    slide_view.get(&src.name).and_then(|v| v.0.clone())
+                } else {
+                    crate::image::current_file(&src.id, &src.settings, ms)
+                };
+                let Some(path) = path else {
                     continue;
                 };
                 let img = images.entry(path.clone()).or_insert_with(|| {
@@ -1548,8 +1636,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 if let Some(i) = img.as_ref().and_then(|f| crate::image::anim_frame(f, ms)) {
                     out.insert(src.name.clone(), i);
                 }
-                if let Some((prev, p, kind)) = crate::image::slideshow_transition(&src.settings, ms)
-                    .filter(|_| src.id.starts_with("slideshow"))
+                if let Some((prev, p, kind)) =
+                    slide_view.get(&src.name).and_then(|v| v.1.clone())
                 {
                     let pi = images
                         .entry(prev.clone())
@@ -2639,6 +2727,13 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
 
 // ------------------------------------------------------------------ audio
 
+/// Slide show hotkeys queued on the source's control block.
+pub const HK_PLAY_PAUSE: u8 = 101;
+pub const HK_RESTART: u8 = 102;
+pub const HK_STOP: u8 = 103;
+pub const HK_NEXT: u8 = 104;
+pub const HK_PREVIOUS: u8 = 105;
+
 /// Sources visible in the program scene (recursing into nested scenes).
 fn active_video_sources(c: &SceneCollection) -> Vec<String> {
     fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<String>) {
@@ -3055,6 +3150,23 @@ fn hotkey_thread(shared: &Arc<Shared>) {
                             "MediaSource.Play" => ctl.play_pause(false),
                             "MediaSource.Pause" => ctl.play_pause(true),
                             _ => ctl.stop(),
+                        }
+                    }
+                    "SlideShow.PlayPause"
+                    | "SlideShow.Restart"
+                    | "SlideShow.Stop"
+                    | "SlideShow.NextSlide"
+                    | "SlideShow.PreviousSlide"
+                        if ev.pressed =>
+                    {
+                        if let Some(ctl) = shared.media(src) {
+                            ctl.cmds.lock().push(match hk {
+                                "SlideShow.PlayPause" => HK_PLAY_PAUSE,
+                                "SlideShow.Restart" => HK_RESTART,
+                                "SlideShow.Stop" => HK_STOP,
+                                "SlideShow.NextSlide" => HK_NEXT,
+                                _ => HK_PREVIOUS,
+                            });
                         }
                     }
                     // game_capture "Capture foreground window with hotkey"
