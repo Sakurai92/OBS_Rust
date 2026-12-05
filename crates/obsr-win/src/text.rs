@@ -34,6 +34,10 @@ pub struct TextStyle {
     /// extents_wrap: word wrap inside the custom text extents
     pub wrap: bool,
     pub antialiasing: bool,
+    /// text_ft2: black copy 4 px right / down (draw_drop_shadow)
+    pub shadow: bool,
+    /// text_ft2 custom_width (>= 100): wrap at this width, height follows
+    pub wrap_width: Option<u32>,
 }
 
 /// obs-text transform: 1 uppercase, 2 lowercase, 3 start case.
@@ -76,6 +80,9 @@ impl TextStyle {
         Self::from_source("text_gdiplus_v3", s)
     }
     pub fn from_source(id: &str, s: &Map<String, Value>) -> Self {
+        if id.starts_with("text_ft2") {
+            return Self::from_ft2(id, s);
+        }
         let font = s.get("font").and_then(|v| v.as_object());
         let fs = |k: &str| font.and_then(|f| f.get(k));
         let mut text = s
@@ -141,6 +148,57 @@ impl TextStyle {
             vertical: b("vertical", false),
             wrap: b("extents_wrap", true),
             antialiasing: b("antialiasing", true),
+            shadow: false,
+            wrap_width: None,
+        }
+    }
+
+    /// text-freetype2 settings (ft2_source_update / ft2_source_defaults):
+    /// color1 top / color2 bottom (0xAABBGGRR), black outline and drop
+    /// shadow, custom_width wrapping, from_file / text_file, log_mode.
+    fn from_ft2(id: &str, s: &Map<String, Value>) -> Self {
+        let b = |k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        let font = s.get("font").and_then(|v| v.as_object());
+        let fs = |k: &str| font.and_then(|f| f.get(k));
+        let mut text = if b("from_file", false) {
+            s.get("text_file")
+                .and_then(|v| v.as_str())
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+        } else {
+            s.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        };
+        if b("log_mode", false) {
+            text = chatlog(&text, n(s, "log_lines", 6).clamp(1, 1000) as usize);
+        }
+        let c1 = n(s, "color1", 0xFFFF_FFFF) as u32;
+        let c2 = n(s, "color2", 0xFFFF_FFFF) as u32;
+        let op = |c: u32| ((c >> 24) * 100 + 127) / 255;
+        let cw = n(s, "custom_width", 0).clamp(0, 4096) as u32;
+        Self {
+            text,
+            face: fs("face").and_then(|v| v.as_str()).unwrap_or("Arial").to_string(),
+            size: fs("size")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(obsr_core::source::text_default_size(id)) as i32,
+            flags: fs("flags").and_then(|v| v.as_i64()).unwrap_or(0),
+            color: c1 & 0xFF_FFFF,
+            opacity: op(c1),
+            bk_color: 0,
+            bk_opacity: 0,
+            align: "left".into(),
+            outline: b("outline", false),
+            outline_size: 2,
+            outline_color: 0,
+            outline_opacity: 100,
+            extents: None,
+            gradient: (c1 != c2).then(|| (c2 & 0xFF_FFFF, op(c2), 90.0)),
+            valign: "top".into(),
+            vertical: false,
+            wrap: b("word_wrap", false),
+            antialiasing: b("antialiasing", true),
+            shadow: b("drop_shadow", false),
+            wrap_width: (cw >= 100).then_some(cw),
         }
     }
 }
@@ -200,16 +258,28 @@ pub fn render(st: &TextStyle) -> (u32, u32, Vec<u8>) {
             _ => DT_LEFT,
         } | DT_NOPREFIX
             | DT_EXPANDTABS;
-        let mut rc = RECT::default();
-        DrawTextW(hdc, &mut wtext, &mut rc, fmt | DT_CALCRECT);
+        let mut rc = RECT {
+            right: st.wrap_width.map(|w| w as i32).unwrap_or(0),
+            ..Default::default()
+        };
+        let ft2_wrap = if st.wrap_width.is_some() {
+            DT_WORDBREAK | DT_EDITCONTROL
+        } else {
+            DRAW_TEXT_FORMAT(0)
+        };
+        DrawTextW(hdc, &mut wtext, &mut rc, fmt | ft2_wrap | DT_CALCRECT);
+        if let Some(ww) = st.wrap_width {
+            rc.right = ww as i32;
+        }
+        let sh = if st.shadow { 4 } else { 0 };
         let pad = if st.outline {
             st.outline_size.max(0)
         } else {
             0
         };
         let (mut w, mut h) = (
-            (rc.right + pad * 2).max(1) as u32,
-            (rc.bottom + pad * 2).max(1) as u32,
+            (rc.right + pad * 2 + sh).max(1) as u32,
+            (rc.bottom + pad * 2 + sh).max(1) as u32,
         );
         if let Some((ew, eh)) = st.extents {
             w = ew;
@@ -236,13 +306,13 @@ pub fn render(st: &TextStyle) -> (u32, u32, Vec<u8>) {
         let wrap = if st.extents.is_some() && st.wrap {
             DT_WORDBREAK
         } else {
-            DRAW_TEXT_FORMAT(0)
+            ft2_wrap
         };
         // vertical alignment inside custom extents
         let mut measure = RECT {
             left: 0,
             top: 0,
-            right: w as i32 - pad * 2,
+            right: w as i32 - pad * 2 - sh,
             bottom: 0,
         };
         DrawTextW(hdc, &mut wtext, &mut measure, fmt | wrap | DT_CALCRECT);
@@ -256,8 +326,8 @@ pub fn render(st: &TextStyle) -> (u32, u32, Vec<u8>) {
         let mut draw = RECT {
             left: pad,
             top,
-            right: w as i32 - pad,
-            bottom: h as i32 - pad,
+            right: w as i32 - pad - sh,
+            bottom: h as i32 - pad - sh,
         };
         DrawTextW(hdc, &mut wtext, &mut draw, fmt | wrap);
         let _ = GdiFlush();
@@ -322,6 +392,13 @@ pub fn compose(st: &TextStyle, w: u32, h: u32, cov: &[u8], pad: i32) -> Vec<u8> 
         };
         if st.bk_opacity > 0 {
             over(rgb(st.bk_color), st.bk_opacity as f32 / 100.0);
+        }
+        if st.shadow {
+            let (x, y) = (i as i32 % w - 4, i as i32 / w - 4);
+            if x >= 0 && y >= 0 {
+                let c = cov[(y * w + x) as usize] as f32 / 255.0;
+                over([0.0; 3], c * st.opacity as f32 / 100.0);
+            }
         }
         if !outline.is_empty() {
             over(

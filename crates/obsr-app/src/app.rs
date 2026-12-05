@@ -5779,8 +5779,134 @@ fn install_japanese_font(ctx: &egui::Context) {
 }
 
 /// Properties of the Text (GDI+) source (obs-text.cpp get_properties).
-fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_json::Value>) {
+/// obs_properties_add_font ("font": face, size, flags, style).
+fn font_ui(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::{json, Value};
+    let mut font = s
+        .get("font")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let before = font.clone();
+    let mut face = font
+        .get("face")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Arial")
+        .to_string();
+    let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(obsr_core::source::text_default_size(id));
+    let mut flags = font.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
+    ui.horizontal(|ui| {
+        ui.label("フォント");
+        if ui.text_edit_singleline(&mut face).changed() {
+            font.insert("face".into(), face.clone().into());
+        }
+        if ui
+            .add(egui::DragValue::new(&mut size).range(1..=1024))
+            .changed()
+        {
+            font.insert("size".into(), size.into());
+        }
+    });
+    ui.horizontal(|ui| {
+        for (bit, label) in [(1, "太字"), (2, "斜体"), (4, "下線"), (8, "取り消し線")] {
+            let mut on = flags & bit != 0;
+            if ui.checkbox(&mut on, label).changed() {
+                flags ^= bit;
+                font.insert("flags".into(), flags.into());
+            }
+        }
+    });
+    if font != before {
+        font.entry("style").or_insert(json!("Regular"));
+        s.insert("font".into(), Value::Object(font));
+    }
+}
+
+/// text-freetype2 ft2_source_properties, same order and labels.
+fn ft2_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_json::Value>) {
+    let b = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| {
+        s.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
+    };
+    font_ui(ui, id, s);
+    let mut from_file = b(s, "from_file", false);
+    ui.horizontal(|ui| {
+        ui.label("テキスト入力モード");
+        if ui.radio_value(&mut from_file, false, "マニュアル").changed()
+            | ui.radio_value(&mut from_file, true, "ファイルから").changed()
+        {
+            s.insert("from_file".into(), from_file.into());
+        }
+    });
+    // from_file_modified: show either the file or the text
+    if from_file {
+        let cur = s.get("text_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        ui.horizontal(|ui| {
+            ui.label("テキストファイル").on_hover_text("UTF-8 または UTF-16");
+            ui.label(&cur);
+            if ui.button("参照").clicked() {
+                if let Some(f) = rfd::FileDialog::new()
+                    .add_filter("テキストファイル", &["txt"])
+                    .pick_file()
+                {
+                    s.insert("text_file".into(), f.display().to_string().into());
+                }
+            }
+        });
+    } else {
+        let mut t = s.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        ui.label("テキスト");
+        if ui.text_edit_multiline(&mut t).changed() {
+            s.insert("text".into(), t.into());
+        }
+    }
+    for (k, label, d) in [("antialiasing", "アンチエイリアスを有効にする", true), ("log_mode", "チャットログモード", false)] {
+        let mut v = b(s, k, d);
+        if ui.checkbox(&mut v, label).changed() {
+            s.insert(k.into(), v.into());
+        }
+    }
+    let mut lines = s.get("log_lines").and_then(|v| v.as_i64()).unwrap_or(6);
+    ui.horizontal(|ui| {
+        ui.label("チャットログ行数");
+        if ui.add(egui::DragValue::new(&mut lines).range(1..=1000)).changed() {
+            s.insert("log_lines".into(), lines.into());
+        }
+    });
+    for (k, label) in [("color1", "色 1"), ("color2", "色 2")] {
+        let v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(0xFFFF_FFFF) as u32;
+        let mut c = Color32::from_rgba_unmultiplied(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8);
+        ui.horizontal(|ui| {
+            ui.label(label);
+            if ui.color_edit_button_srgba(&mut c).changed() {
+                let [r, g, bl, a] = c.to_srgba_unmultiplied();
+                let packed = (a as u32) << 24 | (bl as u32) << 16 | (g as u32) << 8 | r as u32;
+                s.insert(k.into(), (packed as i64).into());
+            }
+        });
+    }
+    for (k, label) in [("outline", "輪郭"), ("drop_shadow", "影をつける")] {
+        let mut v = b(s, k, false);
+        if ui.checkbox(&mut v, label).changed() {
+            s.insert(k.into(), v.into());
+        }
+    }
+    let mut cw = s.get("custom_width").and_then(|v| v.as_i64()).unwrap_or(0);
+    ui.horizontal(|ui| {
+        ui.label("カスタムテキスト幅");
+        if ui.add(egui::DragValue::new(&mut cw).range(0..=4096)).changed() {
+            s.insert("custom_width".into(), cw.into());
+        }
+    });
+    let mut ww = b(s, "word_wrap", false);
+    if ui.checkbox(&mut ww, "折り返し表示").changed() {
+        s.insert("word_wrap".into(), ww.into());
+    }
+}
+
+fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_json::Value>) {
+    if id.starts_with("text_ft2") {
+        return ft2_props(ui, id, s);
+    }
     let mut from_file = s
         .get("read_from_file")
         .and_then(|v| v.as_bool())
@@ -5823,44 +5949,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
             s.insert("text".into(), t.into());
         }
     }
-    let mut font = s
-        .get("font")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let before = font.clone();
-    let mut face = font
-        .get("face")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Arial")
-        .to_string();
-    let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(obsr_core::source::text_default_size(id));
-    let mut flags = font.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
-    ui.horizontal(|ui| {
-        ui.label("フォント");
-        if ui.text_edit_singleline(&mut face).changed() {
-            font.insert("face".into(), face.clone().into());
-        }
-        if ui
-            .add(egui::DragValue::new(&mut size).range(1..=1024))
-            .changed()
-        {
-            font.insert("size".into(), size.into());
-        }
-    });
-    ui.horizontal(|ui| {
-        for (bit, label) in [(1, "太字"), (2, "斜体"), (4, "下線"), (8, "取り消し線")] {
-            let mut on = flags & bit != 0;
-            if ui.checkbox(&mut on, label).changed() {
-                flags ^= bit;
-                font.insert("flags".into(), flags.into());
-            }
-        }
-    });
-    if font != before {
-        font.entry("style").or_insert(json!("Regular"));
-        s.insert("font".into(), Value::Object(font));
-    }
+    font_ui(ui, id, s);
     let color_row = |ui: &mut egui::Ui,
                      s: &mut serde_json::Map<String, serde_json::Value>,
                      ck: &str,
