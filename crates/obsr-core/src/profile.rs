@@ -93,6 +93,10 @@ pub struct Profile {
     pub replay_enabled: bool,
     /// [General] OpenStatsOnStartup (profile basic.ini)
     pub open_stats_on_startup: bool,
+    /// [Audio] MeterDecayRate (dB/s: 23.53 fast, 11.76 medium, 8.57 slow)
+    pub meter_decay_rate: f64,
+    /// [Audio] PeakMeterType 1 = true peak
+    pub true_peak: bool,
     /// FileNameWithoutSpace / RecFileNameWithoutSpace
     pub no_space_filename: bool,
     pub rec_encoder: String,
@@ -325,6 +329,8 @@ impl Default for Profile {
             simple_x264_opts: String::new(),
             replay_enabled: false,
             open_stats_on_startup: false,
+            meter_decay_rate: 23.53,
+            true_peak: false,
             no_space_filename: false,
             rec_encoder: "nvenc".into(),
             stream_encoder: "nvenc".into(),
@@ -641,6 +647,11 @@ impl Profile {
             }
         }
         p.sample_rate = ini.get_u32("Audio", "SampleRate").unwrap_or(48_000);
+        p.meter_decay_rate = ini
+            .get("Audio", "MeterDecayRate")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(23.53);
+        p.true_peak = ini.get_u32("Audio", "PeakMeterType").unwrap_or(0) == 1;
         p.monitoring_device = ini
             .get("Audio", "MonitoringDeviceId")
             .unwrap_or("default")
@@ -758,6 +769,8 @@ impl Profile {
         ini.set("Video", "FPSNum", self.fps_num);
         ini.set("Video", "FPSDen", self.fps_den);
         ini.set("Audio", "SampleRate", self.sample_rate);
+        ini.set("Audio", "MeterDecayRate", self.meter_decay_rate);
+        ini.set("Audio", "PeakMeterType", self.true_peak as u32);
         ini.set("Audio", "MonitoringDeviceId", &self.monitoring_device);
         ini.set("Output", "Mode", &self.output_mode);
         ini.set("SimpleOutput", "FilePath", &self.rec_path);

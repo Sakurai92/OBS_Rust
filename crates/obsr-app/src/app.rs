@@ -184,6 +184,8 @@ struct App {
     projectors: Vec<(u64, bool)>,
     /// SwapScenesMode: scene to put in preview once the transition stops
     pending_swap: Option<String>,
+    /// displayed meter levels with VolumeMeter decay (MeterDecayRate dB/s)
+    meter_disp: (std::collections::HashMap<String, Vec<f32>>, Instant),
     src_proj: frontend::SourceProjectors,
     /// properties dialog: source name and its settings when opened (キャンセル)
     props_orig: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -275,6 +277,7 @@ impl App {
             transform_edit: None,
             projectors: Vec::new(),
             pending_swap: None,
+            meter_disp: (std::collections::HashMap::new(), Instant::now()),
             src_proj: Default::default(),
             props_orig: None,
             ws_cfg: obsr_win::websocket::Config::default(),
@@ -1919,6 +1922,27 @@ impl App {
                 }
             }
         }
+        // hover box (OBSBasicPreview: hovered item outline in GetHoverColor)
+        if self.drag.is_none() {
+            if let Some(hp) = resp.hover_pos() {
+                let cp = to_canvas(hp);
+                let c = self.engine.shared.collection.lock();
+                if let Some(it) = c.scene(&c.current_scene).and_then(|s| {
+                    s.items.iter().rev().find(|i| i.visible && i.contains(cp))
+                }) {
+                    if Some(it.id) != self.selected_item {
+                        let hc = self.general.hover_color();
+                        let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+                            .iter()
+                            .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
+                            .collect();
+                        for i in 0..4 {
+                            painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.0, hc));
+                        }
+                    }
+                }
+            }
+        }
         // selection box
         if let Some(id) = self.selected_item {
             let c = self.engine.shared.collection.lock();
@@ -1930,8 +1954,12 @@ impl App {
                     .iter()
                     .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
                     .collect();
+                // cropped edges in GetCropColor (top, right, bottom, left)
+                let cropc = self.general.crop_color();
+                let cropped = [it.crop.top > 0, it.crop.right > 0, it.crop.bottom > 0, it.crop.left > 0];
                 for i in 0..4 {
-                    painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, selc));
+                    let ec = if cropped[i] { cropc } else { selc };
+                    painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, ec));
                     painter.rect_filled(
                         Rect::from_center_size(pts[i], EVec2::splat(6.0)),
                         0.0,
@@ -2964,8 +2992,25 @@ impl App {
             v
         };
         let all: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
-        let levels = self.engine.shared.levels.lock().clone();
-        let [cg, cy, cr] = self.general.mixer_colors();
+        let levels = {
+            // VolumeMeter: rises immediately, falls at MeterDecayRate dB/s
+            let raw = self.engine.shared.levels.lock().clone();
+            let dt = self.meter_disp.1.elapsed().as_secs_f32().min(1.0);
+            self.meter_disp.1 = Instant::now();
+            let rate = self.engine.shared.profile.lock().meter_decay_rate as f32;
+            let disp = &mut self.meter_disp.0;
+            disp.retain(|k, _| raw.contains_key(k));
+            for (k, v) in &raw {
+                let d = disp.entry(k.clone()).or_insert_with(|| v.clone());
+                d.resize(v.len(), f32::NEG_INFINITY);
+                for (o, &n) in d.iter_mut().zip(v) {
+                    let fallen = if o.is_finite() { *o - rate * dt } else { f32::NEG_INFINITY };
+                    *o = if n >= fallen { n } else if fallen < -60.0 { n } else { fallen };
+                }
+            }
+            disp.clone()
+        };
+        let [bg_g, bg_y, bg_r, cg, cy, cr] = self.general.mixer_colors();
         let vertical = self.view.mixer_vertical;
         let toolbar_h = 26.0;
         let avail_h = (ui.available_height() - toolbar_h).max(60.0);
@@ -2977,7 +3022,22 @@ impl App {
             p.rect_filled(r, 0.0, Color32::from_gray(40));
             let f = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
             let fill = f(peak);
-            for (lo, hi, col) in [(-60.0, -20.0, cg), (-20.0, -9.0, cy), (-9.0, 0.0, cr)] {
+            // VolumeMeter: background bands, then the level in the active colors
+            for (lo, hi, col, bgc) in [(-60.0, -20.0, cg, bg_g), (-20.0, -9.0, cy, bg_y), (-9.0, 0.0, cr, bg_r)] {
+                let band = |a: f32, b: f32| {
+                    if vert {
+                        Rect::from_min_max(
+                            egui::pos2(r.min.x, r.max.y - r.height() * b),
+                            egui::pos2(r.max.x, r.max.y - r.height() * a),
+                        )
+                    } else {
+                        Rect::from_min_max(
+                            egui::pos2(r.min.x + r.width() * a, r.min.y),
+                            egui::pos2(r.min.x + r.width() * b, r.max.y),
+                        )
+                    }
+                };
+                p.rect_filled(band(f(lo), f(hi)), 0.0, bgc);
                 let (a, b) = (f(lo), f(hi).min(fill));
                 if b > a {
                     let rr = if vert {
@@ -4411,20 +4471,51 @@ impl App {
                     .show(ui, |ui| match d.tab {
                         3 => {}
                         7 => {
-                            ui.checkbox(&mut g.override_colors, "カスタム色を使用");
+                            // OBSBasicSettings_A11y (ja-JP.ini の文言)
+                            ui.checkbox(&mut g.override_colors, "異なる色を使用する");
                             ui.end_row();
+                            ui.add_enabled_ui(g.override_colors, |ui| {
+                                ui.label("カラープリセット");
+                            });
+                            let presets = [(0u32, "既定"), (1, "色覚異常の代替案"), (99, "カスタム")];
+                            let mut pr = g.color_preset;
+                            ui.add_enabled_ui(g.override_colors, |ui| {
+                                egui::ComboBox::from_id_salt("a11ypreset")
+                                    .selected_text(presets.iter().find(|x| x.0 == pr).map(|x| x.1).unwrap_or("カスタム"))
+                                    .show_ui(ui, |ui| {
+                                        for (v, l) in presets {
+                                            ui.selectable_value(&mut pr, v, l);
+                                        }
+                                    });
+                            });
+                            if pr != g.color_preset {
+                                g.apply_color_preset(pr);
+                            }
+                            ui.end_row();
+                            let mut edited = false;
                             for (label, v) in [
-                                ("選択枠の色", &mut g.select_red),
-                                ("音量メーター（通常）", &mut g.mixer_green),
-                                ("音量メーター（警告）", &mut g.mixer_yellow),
-                                ("音量メーター（エラー）", &mut g.mixer_red),
+                                ("ソースの枠線 (選択時)", &mut g.select_red),
+                                ("ソースの枠線 (クロップ時)", &mut g.select_green),
+                                ("ソースの枠線 (ホバー時)", &mut g.select_blue),
+                                ("ミキサー音量バンド (-60 から -20dB)", &mut g.mixer_green),
+                                ("ミキサー音量バンド (-20 から -9dB)", &mut g.mixer_yellow),
+                                ("ミキサー音量バンド (-9 から 0dB)", &mut g.mixer_red),
+                                ("ミキサー音量バンド (-60 から -20dB) (アクティブ)", &mut g.mixer_green_active),
+                                ("ミキサー音量バンド (-20 から -9dB) (アクティブ)", &mut g.mixer_yellow_active),
+                                ("ミキサー音量バンド (-9 から 0dB) (アクティブ)", &mut g.mixer_red_active),
                             ] {
                                 ui.label(label);
                                 let mut rgb = [(*v & 0xff) as u8, (*v >> 8 & 0xff) as u8, (*v >> 16 & 0xff) as u8];
-                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                let r = ui.add_enabled_ui(g.override_colors, |ui| ui.color_edit_button_srgb(&mut rgb)).inner;
+                                if r.changed() {
                                     *v = rgb[0] as u32 | (rgb[1] as u32) << 8 | (rgb[2] as u32) << 16;
+                                    edited = true;
                                 }
                                 ui.end_row();
+                            }
+                            // editing a color switches to the custom preset
+                            if edited {
+                                g.color_preset = 99;
                             }
                         }
                         4 => {
@@ -4620,25 +4711,25 @@ impl App {
                             }
                             ui.label("ピークメーターの種類");
                             egui::ComboBox::from_id_salt("peaktype")
-                                .selected_text(if g.true_peak { "トゥルーピーク (CPU 使用率が高くなります)" } else { "サンプルピーク" })
+                                .selected_text(if p.true_peak { "トゥルーピーク (CPU 使用率が高くなります)" } else { "サンプルピーク" })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut g.true_peak, false, "サンプルピーク");
-                                    ui.selectable_value(&mut g.true_peak, true, "トゥルーピーク (CPU 使用率が高くなります)");
+                                    ui.selectable_value(&mut p.true_peak, false, "サンプルピーク");
+                                    ui.selectable_value(&mut p.true_peak, true, "トゥルーピーク (CPU 使用率が高くなります)");
                                 });
                             ui.end_row();
                             ui.label("ピークメーターの減衰率");
                             egui::ComboBox::from_id_salt("decay")
-                                .selected_text(if g.meter_decay_rate > 20.0 {
+                                .selected_text(if p.meter_decay_rate > 20.0 {
                                     "速い"
-                                } else if g.meter_decay_rate > 10.0 {
+                                } else if p.meter_decay_rate > 10.0 {
                                     "普通"
                                 } else {
                                     "遅い"
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut g.meter_decay_rate, 23.53, "速い");
-                                    ui.selectable_value(&mut g.meter_decay_rate, 11.76, "普通");
-                                    ui.selectable_value(&mut g.meter_decay_rate, 8.57, "遅い");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 23.53, "速い");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 11.76, "普通");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 8.57, "遅い");
                                 });
                             ui.end_row();
                             ui.label("");
@@ -5446,6 +5537,7 @@ impl App {
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             self.general.apply_hotkey_focus();
             self.general.apply_audio_ducking();
+            obsr_core::audio::TRUE_PEAK.store(self.engine.shared.profile.lock().true_peak, std::sync::atomic::Ordering::Relaxed);
             general::apply_theme(ctx, &self.general);
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));
