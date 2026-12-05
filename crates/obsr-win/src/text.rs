@@ -73,6 +73,9 @@ fn n(s: &Map<String, Value>, k: &str, d: i64) -> i64 {
 
 impl TextStyle {
     pub fn from_settings(s: &Map<String, Value>) -> Self {
+        Self::from_source("text_gdiplus_v3", s)
+    }
+    pub fn from_source(id: &str, s: &Map<String, Value>) -> Self {
         let font = s.get("font").and_then(|v| v.as_object());
         let fs = |k: &str| font.and_then(|f| f.get(k));
         let mut text = s
@@ -100,7 +103,7 @@ impl TextStyle {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Arial")
                 .to_string(),
-            size: fs("size").and_then(|v| v.as_i64()).unwrap_or(36) as i32,
+            size: fs("size").and_then(|v| v.as_i64()).unwrap_or(obsr_core::source::text_default_size(id)) as i32,
             flags: fs("flags").and_then(|v| v.as_i64()).unwrap_or(0),
             color: n(s, "color", 0xFFFFFF) as u32,
             opacity: n(s, "opacity", 100).clamp(0, 100) as u32,

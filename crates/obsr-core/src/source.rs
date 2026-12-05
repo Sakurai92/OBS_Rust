@@ -146,3 +146,23 @@ pub fn new_uuid() -> String {
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
     )
 }
+
+/// color_source_defaults_v1/v2/v3 (image-source/color-source.c):
+/// (color 0xAABBGGRR, width, height).
+pub fn color_source_defaults(id: &str) -> (u32, u32, u32) {
+    match id {
+        "color_source" => (0xFFFF_FFFF, 400, 400),
+        "color_source_v2" => (0xFFFF_FFFF, 1920, 1080),
+        _ => (0xFFD1_D1D1, 1920, 1080),
+    }
+}
+
+/// Default font size: text_gdiplus v1 36 / later 256 (obs-text.cpp),
+/// text_ft2_source v1 32 / v2 256 (text-freetype2.c).
+pub fn text_default_size(id: &str) -> i64 {
+    match id {
+        "text_gdiplus" => 36,
+        "text_ft2_source" => 32,
+        _ => 256,
+    }
+}

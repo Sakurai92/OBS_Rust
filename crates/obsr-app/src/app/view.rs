@@ -265,7 +265,7 @@ impl App {
                         let v = settings
                             .get("color")
                             .and_then(|v| v.as_i64())
-                            .unwrap_or(0xFFD1D1D1) as u32;
+                            .unwrap_or(obsr_core::source::color_source_defaults(&id).0 as i64) as u32;
                         let mut c = egui::Color32::from_rgba_unmultiplied(
                             v as u8,
                             (v >> 8) as u8,

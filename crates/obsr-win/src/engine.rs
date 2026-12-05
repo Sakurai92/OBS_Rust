@@ -997,10 +997,13 @@ fn source_size(
     match src.kind {
         SourceKind::Scene => canvas,
         SourceKind::Group => c.group_size(name).unwrap_or(canvas),
-        _ if src.id.starts_with("color_source") => (
-            src.setting_i64("width").unwrap_or(canvas.0 as i64).max(1) as u32,
-            src.setting_i64("height").unwrap_or(canvas.1 as i64).max(1) as u32,
-        ),
+        _ if src.id.starts_with("color_source") => {
+            let d = obsr_core::source::color_source_defaults(&src.id);
+            (
+                src.setting_i64("width").unwrap_or(d.1 as i64).max(0) as u32,
+                src.setting_i64("height").unwrap_or(d.2 as i64).max(0) as u32,
+            )
+        }
         _ => sizes.get(name).copied().unwrap_or((0, 0)),
     }
 }
@@ -1205,11 +1208,7 @@ fn flatten(
             }
             _ => {
                 let color = src.id.starts_with("color_source").then(|| {
-                    let def = if src.id == "color_source" {
-                        0xFFFFFFFFu32 as i64
-                    } else {
-                        0xFFD1D1D1u32 as i64
-                    };
+                    let def = obsr_core::source::color_source_defaults(&src.id).0 as i64;
                     (obs_color(src.setting_i64("color").unwrap_or(def)), w, h)
                 });
                 out.push(Flat {
@@ -1678,7 +1677,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 .iter()
                 .filter(|s| s.id.starts_with("text_gdiplus") || s.id.starts_with("text_ft2"))
             {
-                let st = crate::text::TextStyle::from_settings(&src.settings);
+                let st = crate::text::TextStyle::from_source(&src.id, &src.settings);
                 let e = texts.entry(src.name.clone()).or_insert((st.clone(), None));
                 if e.1.is_none() || e.0 != st {
                     let (w, h, px) = crate::text::render(&st);

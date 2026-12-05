@@ -2427,10 +2427,6 @@ impl App {
     fn add_source(&mut self, id: &str, label: &str) {
         let name = self.unique_name(label);
         let script_defaults = self.script_source_defaults(id);
-        let canvas = {
-            let p = self.engine.shared.profile.lock();
-            (p.base_width, p.base_height)
-        };
         let new_id = self.with_coll(|c| {
             let scene = c.current_scene.clone();
             if id == "scene" {
@@ -2446,12 +2442,6 @@ impl App {
                 match id {
                     "wasapi_input_capture" | "wasapi_output_capture" => {
                         s.settings.insert("device_id".into(), "default".into());
-                    }
-                    "color_source_v3" => {
-                        s.settings
-                            .insert("color".into(), (0xFFD1D1D1u32 as i64).into());
-                        s.settings.insert("width".into(), (canvas.0 as i64).into());
-                        s.settings.insert("height".into(), (canvas.1 as i64).into());
                     }
                     "monitor_capture" => {
                         s.settings.insert("capture_cursor".into(), true.into());
@@ -3931,7 +3921,8 @@ impl App {
                     });
                 }
                 id if id.starts_with("color_source") => {
-                    let v = s.get("color").and_then(|v| v.as_i64()).unwrap_or(0xFFD1D1D1u32 as i64) as u32;
+                    let cd = obsr_core::source::color_source_defaults(id);
+                    let v = s.get("color").and_then(|v| v.as_i64()).unwrap_or(cd.0 as i64) as u32;
                     let mut c = Color32::from_rgba_unmultiplied((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8, (v >> 24) as u8);
                     ui.horizontal(|ui| {
                         ui.label("色");
@@ -3942,17 +3933,17 @@ impl App {
                         }
                     });
                     for key in ["width", "height"] {
-                        let mut v = s.get(key).and_then(|v| v.as_i64()).unwrap_or(1920);
+                        let mut v = s.get(key).and_then(|v| v.as_i64()).unwrap_or(if key == "width" { cd.1 } else { cd.2 } as i64);
                         ui.horizontal(|ui| {
                             ui.label(if key == "width" { "幅" } else { "高さ" });
-                            if ui.add(egui::DragValue::new(&mut v).range(1..=16384)).changed() {
+                            if ui.add(egui::DragValue::new(&mut v).range(1..=4096)).changed() {
                                 s.insert(key.into(), v.into());
                             }
                         });
                     }
                 }
                 id if id.starts_with("text_gdiplus") || id.starts_with("text_ft2") => {
-                    text_props(ui, &mut s);
+                    text_props(ui, id, &mut s);
                 }
                 "dshow_input" => {
                     let s = &mut s;
@@ -5788,7 +5779,7 @@ fn install_japanese_font(ctx: &egui::Context) {
 }
 
 /// Properties of the Text (GDI+) source (obs-text.cpp get_properties).
-fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>) {
+fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::{json, Value};
     let mut from_file = s
         .get("read_from_file")
@@ -5843,7 +5834,7 @@ fn text_props(ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Val
         .and_then(|v| v.as_str())
         .unwrap_or("Arial")
         .to_string();
-    let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(36);
+    let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(obsr_core::source::text_default_size(id));
     let mut flags = font.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
     ui.horizontal(|ui| {
         ui.label("フォント");
