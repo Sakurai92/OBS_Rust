@@ -3085,6 +3085,26 @@ fn hotkey_thread(shared: &Arc<Shared>) {
                             s.muted = muted;
                         }
                     }
+                    // obs_source_set_monitoring_enabled: on = monitor and output
+                    "libobs.monitor-on" | "libobs.monitor-off" if ev.pressed => {
+                        let mut c = shared.collection.lock();
+                        let on = hk == "libobs.monitor-on";
+                        let s = match c.source_mut(src) {
+                            Some(s) => Some(s),
+                            None => c
+                                .global_audio
+                                .iter_mut()
+                                .find(|(_, s)| s.name == src)
+                                .map(|(_, s)| s),
+                        };
+                        if let Some(s) = s {
+                            if on && s.monitoring_type == 0 {
+                                s.monitoring_type = 2;
+                            } else if !on && s.monitoring_type != 0 {
+                                s.monitoring_type = 0;
+                            }
+                        }
+                    }
                     _ if ev.pressed
                         && (hk.starts_with("libobs.show_scene_item.")
                             || hk.starts_with("libobs.hide_scene_item.")) =>

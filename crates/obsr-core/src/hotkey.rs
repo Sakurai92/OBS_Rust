@@ -276,8 +276,10 @@ pub const FRONTEND_HOTKEYS: &[(&str, &str)] = &[
 pub const SOURCE_HOTKEYS_AUDIO: &[(&str, &str)] = &[
     ("libobs.mute", "ミュート"),
     ("libobs.unmute", "ミュート解除"),
-    ("libobs.push-to-mute", "プッシュ・トゥ・ミュート"),
-    ("libobs.push-to-talk", "プッシュ・トゥ・トーク"),
+    ("libobs.monitor-on", "モニタリングを有効化"),
+    ("libobs.monitor-off", "モニタリングを無効化"),
+    ("libobs.push-to-mute", "プッシュツーミュート"),
+    ("libobs.push-to-talk", "プッシュツートーク"),
 ];
 /// game_capture hotkey mode (obs_hotkey_pair "hotkey_start" / "hotkey_stop").
 pub const SOURCE_HOTKEYS_GAME: &[(&str, &str)] = &[
