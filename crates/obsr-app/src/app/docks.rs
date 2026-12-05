@@ -92,6 +92,7 @@ impl Docks {
 
 fn start(url: &str, size: (u32, u32)) -> BrowserSource {
     BrowserSource::start(BrowserSettings {
+        restart_when_active: false,
         url: url.to_string(),
         width: size.0,
         height: size.1,

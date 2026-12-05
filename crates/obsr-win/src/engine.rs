@@ -1836,7 +1836,15 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         .iter()
                         .map(|(n, d)| crate::browser::Cmd::event(n, d))
                         .collect();
-                    if browser_was_active.insert(name.clone(), act) != Some(act) {
+                    let was = browser_was_active.insert(name.clone(), act);
+                    // BrowserSource::SetActive: "restart_when_active" reloads
+                    if act && was == Some(false) && b.0.restart_when_active {
+                        mine.push(crate::browser::Cmd::Devtools(
+                            "Page.reload".into(),
+                            "{}".into(),
+                        ));
+                    }
+                    if was != Some(act) {
                         mine.push(crate::browser::Cmd::event(
                             "obsSourceVisibleChanged",
                             &serde_json::json!({ "visible": act }),

@@ -39,6 +39,8 @@ pub struct BrowserSettings {
     pub control_level: u8,
     /// obs-browser "reroute_audio": the page's audio goes to the source.
     pub reroute_audio: bool,
+    /// "restart_when_active": reload when the source becomes active.
+    pub restart_when_active: bool,
 }
 
 impl BrowserSettings {
@@ -81,6 +83,10 @@ impl BrowserSettings {
             control_level: num("webpage_control_level", 1).min(5) as u8,
             reroute_audio: s
                 .get("reroute_audio")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            restart_when_active: s
+                .get("restart_when_active")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         }
@@ -550,6 +556,7 @@ mod tests {
     #[test]
     fn renders_page_with_transparency() {
         let cfg = BrowserSettings {
+            restart_when_active: false,
             url: "data:text/html,<html><body><div style='width:100px;height:100px;background:rgb(255,0,0)'></div></body></html>".into(),
             width: 200,
             height: 120,
@@ -593,6 +600,7 @@ mod tests {
             window.addEventListener('obsSceneChanged',function(e){if(e.detail.name==='S2')document.body.style.background='rgb(0,0,255)';});\
             </script></body></html>";
         let cfg = BrowserSettings {
+            restart_when_active: false,
             url: format!("data:text/html,{}", html.replace('#', "%23")),
             width: 200,
             height: 120,

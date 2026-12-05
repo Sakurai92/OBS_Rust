@@ -4341,7 +4341,9 @@ impl App {
                     }
                 }
                 "browser_source" => {
-                    let mut local = s.get("is_local_file").and_then(|v| v.as_bool()).unwrap_or(false);
+                    // browser_source_get_properties (obs-browser), same order and labels
+                    let gb = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                    let mut local = gb(&s, "is_local_file", false);
                     if ui.checkbox(&mut local, "ローカルファイル").changed() {
                         s.insert("is_local_file".into(), local.into());
                     }
@@ -4353,13 +4355,13 @@ impl App {
                                 s.insert("local_file".into(), f.clone().into());
                             }
                             if ui.button("参照").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().add_filter("HTML", &["html", "htm"]).pick_file() {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
                                     s.insert("local_file".into(), p.display().to_string().into());
                                 }
                             }
                         });
                     } else {
-                        let mut u = s.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let mut u = s.get("url").and_then(|v| v.as_str()).unwrap_or("https://obsproject.com/browser-source").to_string();
                         ui.horizontal(|ui| {
                             ui.label("URL");
                             if ui.add(egui::TextEdit::singleline(&mut u).desired_width(360.0)).changed() {
@@ -4376,39 +4378,45 @@ impl App {
                             }
                         });
                     }
-                    let mut custom = s.get("fps_custom").and_then(|v| v.as_bool()).unwrap_or(false);
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut custom, "カスタムフレームレートを使用").changed() {
-                            s.insert("fps_custom".into(), custom.into());
-                        }
+                    let mut ra = gb(&s, "reroute_audio", false);
+                    if ui.checkbox(&mut ra, "OBSで音声を制御する").changed() {
+                        s.insert("reroute_audio".into(), ra.into());
+                    }
+                    // shared texture builds default fps_custom off; fps only when on
+                    let mut custom = gb(&s, "fps_custom", false);
+                    if ui.checkbox(&mut custom, "カスタムフレームレートを使用する").changed() {
+                        s.insert("fps_custom".into(), custom.into());
+                    }
+                    if custom {
                         let mut fps = s.get("fps").and_then(|v| v.as_i64()).unwrap_or(30);
-                        if ui.add_enabled(custom, egui::DragValue::new(&mut fps).range(1..=60)).changed() {
-                            s.insert("fps".into(), fps.into());
-                        }
-                    });
+                        ui.horizontal(|ui| {
+                            ui.label("FPS");
+                            if ui.add(egui::DragValue::new(&mut fps).range(1..=60)).changed() {
+                                s.insert("fps".into(), fps.into());
+                            }
+                        });
+                    }
                     let mut css = s.get("css").and_then(|v| v.as_str()).unwrap_or(obsr_win::browser::DEFAULT_CSS).to_string();
                     ui.label("カスタム CSS");
                     if ui.add(egui::TextEdit::multiline(&mut css).desired_rows(3).code_editor()).changed() {
                         s.insert("css".into(), css.into());
                     }
-                    let mut sd = s.get("shutdown").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if ui.checkbox(&mut sd, "表示されていないときにソースをシャットダウン").changed() {
-                        s.insert("shutdown".into(), sd.into());
-                    }
-                    let mut ra = s.get("reroute_audio").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if ui.checkbox(&mut ra, "OBSで音声を制御").changed() {
-                        s.insert("reroute_audio".into(), ra.into());
+                    for (k, l) in [("shutdown", "表示されていないときにソースをシャットダウンする"), ("restart_when_active", "シーンがアクティブになったときにブラウザの表示を更新する")] {
+                        let mut v = gb(&s, k, false);
+                        if ui.checkbox(&mut v, l).changed() {
+                            s.insert(k.into(), v.into());
+                        }
                     }
                     let mut lv = s.get("webpage_control_level").and_then(|v| v.as_i64()).unwrap_or(1);
                     const LEVELS: [&str; 6] = [
-                        "OBSへのアクセス権限なし",
-                        "OBSの状態の読み取りアクセス",
-                        "ユーザー情報の読み取りアクセス（現在のシーンコレクション、トランジション）",
-                        "基本的なアクセス（リプレイバッファを保存など）",
-                        "高度なアクセス（シーンの変更、リプレイバッファの開始/停止など）",
-                        "全てのアクセス（配信/録画の開始/停止など）",
+                        "OBSへのアクセス権無し",
+                        "OBSのステータス情報へのアクセス",
+                        "ユーザー情報へのアクセス (現在のシーンコレクション、トランジション)",
+                        "OBSへの基本的なアクセス (リプレイバッファの保存など。)",
+                        "OBSへの高度なアクセス (シーンの変更、リプレイバッファの開始/停止など。)",
+                        "OBSへのフルアクセス (警告なしで配信を開始/停止するなど。)",
                     ];
-                    egui::ComboBox::from_label("ページの権限")
+                    egui::ComboBox::from_label("ページ権限")
                         .selected_text(LEVELS[lv.clamp(0, 5) as usize])
                         .show_ui(ui, |ui| {
                             for (i, t) in LEVELS.iter().enumerate() {
@@ -4417,7 +4425,13 @@ impl App {
                                 }
                             }
                         });
-                    ui.label("※ Microsoft Edge WebView2 で描画します。window.obsstudio API・対話・音声（専用ブラウザプロセスのアプリ音声キャプチャ）に対応。");
+                    if ui.button("現在のページのキャッシュを更新").clicked() {
+                        self.engine
+                            .shared
+                            .browser_input
+                            .lock()
+                            .push((src.name.clone(), obsr_win::browser::Cmd::refresh_nocache()));
+                    }
                 }
                 other if self.scripts.src_types.iter().any(|t| t.0 == other) => {
                     let n = src.name.clone();
