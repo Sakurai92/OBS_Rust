@@ -1547,6 +1547,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             let dt = ((now_ns() - slide_tick) as f64 / 1e9) as f32;
             slide_tick = now_ns();
             let shown = active_video_sources(&c);
+            let showing = showing_video_sources(&c);
             slides.retain(|n, _| c.source(n).is_some_and(|s| s.id.starts_with("slideshow")));
             let mut slide_view: HashMap<String, (Option<PathBuf>, Option<(PathBuf, f32, u8)>)> =
                 HashMap::new();
@@ -1566,6 +1567,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     e.0 = key;
                 }
                 let act = shown.iter().any(|n| n == &src.name);
+                let vis = showing.iter().any(|n| n == &src.name);
                 if act != e.3 {
                     if act {
                         e.2.activate();
@@ -1586,14 +1588,14 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         cmd::PREVIOUS => e.2.previous_slide(),
                         // hotkeys (obs-slideshow-mk2.c): only while showing,
                         // next / previous only in manual mode
-                        HK_PLAY_PAUSE if act => {
+                        HK_PLAY_PAUSE if vis => {
                             let p = !e.2.paused();
                             e.2.play_pause(p)
                         }
-                        HK_RESTART if act => e.2.restart(),
-                        HK_STOP if act => e.2.stop(),
-                        HK_NEXT if act && e.2.manual() => e.2.next_slide(),
-                        HK_PREVIOUS if act && e.2.manual() => e.2.previous_slide(),
+                        HK_RESTART if vis => e.2.restart(),
+                        HK_STOP if vis => e.2.stop(),
+                        HK_NEXT if vis && e.2.manual() => e.2.next_slide(),
+                        HK_PREVIOUS if vis && e.2.manual() => e.2.previous_slide(),
                         _ => {}
                     }
                 }
@@ -1613,7 +1615,14 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 };
                 // fading out to nothing: keep the old image until the end
                 let cur = to.or_else(|| f(v.from).filter(|_| v.progress < 1.0));
-                slide_view.insert(src.name.clone(), (cur, fx));
+                // images are drawn inside the "use_custom_size" box; an
+                // invalid size gives a 0x0 source (ss_update)
+                let boxed = |p: Option<PathBuf>| {
+                    let (w, h) = e.2.cfg.size?;
+                    p.map(|p| PathBuf::from(format!("{}\u{1}{w}x{h}", p.display())))
+                };
+                let fx = fx.and_then(|(p, a, k)| boxed(Some(p)).map(|p| (p, a, k)));
+                slide_view.insert(src.name.clone(), (boxed(cur), fx));
             }
             for src in c
                 .sources
@@ -1629,7 +1638,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     continue;
                 };
                 let img = images.entry(path.clone()).or_insert_with(|| {
-                    crate::image::load_anim(&dev, &path)
+                    load_image_key(&dev, &path)
                         .map_err(|e| log::warn!("image {}: {e}", path.display()))
                         .ok()
                 });
@@ -1641,7 +1650,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 {
                     let pi = images
                         .entry(prev.clone())
-                        .or_insert_with(|| crate::image::load_anim(&dev, &prev).ok());
+                        .or_insert_with(|| load_image_key(&dev, &prev).ok());
                     if let Some((t, w, h)) =
                         pi.as_ref().and_then(|f| crate::image::anim_frame(f, ms))
                     {
@@ -2727,6 +2736,22 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
 
 // ------------------------------------------------------------------ audio
 
+/// Image cache key: a path, or "path\u{1}WxH" for a slide show box.
+fn load_image_key(
+    dev: &crate::d3d::Device,
+    key: &std::path::Path,
+) -> windows::core::Result<Vec<crate::image::AnimFrame>> {
+    let k = key.to_string_lossy();
+    if let Some((p, sz)) = k.rsplit_once('\u{1}') {
+        if let Some((w, h)) = sz.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                return crate::image::load_anim_boxed(dev, std::path::Path::new(p), w, h);
+            }
+        }
+    }
+    crate::image::load_anim(dev, key)
+}
+
 /// Slide show hotkeys queued on the source's control block.
 pub const HK_PLAY_PAUSE: u8 = 101;
 pub const HK_RESTART: u8 = 102;
@@ -2748,6 +2773,23 @@ fn active_video_sources(c: &SceneCollection) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(c, &c.current_program_scene, 0, &mut out);
+    out
+}
+
+/// obs_source_showing: in the program or the (studio) preview scene.
+fn showing_video_sources(c: &SceneCollection) -> Vec<String> {
+    let mut out = active_video_sources(c);
+    fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(sc) = c.scene(scene) else { return };
+        for it in sc.items.iter().filter(|i| i.visible) {
+            out.push(it.source.clone());
+            walk(c, &it.source, depth + 1, out);
+        }
+    }
+    walk(c, &c.current_scene, 0, &mut out);
     out
 }
 

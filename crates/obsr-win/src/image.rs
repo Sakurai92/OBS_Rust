@@ -45,6 +45,11 @@ pub fn load(dev: &Device, path: &Path) -> Result<(ID3D11Texture2D, u32, u32)> {
         let stride = w * 4;
         let mut buf = vec![0u8; (stride * h) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+        let (buf, w, h) = match BOX.with(|b| b.get()) {
+            Some((cx, cy)) => (fit_box(&buf, w, h, cx, cy), cx, cy),
+            None => (buf, w, h),
+        };
+        let stride = w * 4;
         let tex = dev.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE)?;
         dev.context
             .UpdateSubresource(&tex, 0, None, buf.as_ptr() as _, stride, 0);
@@ -92,6 +97,51 @@ unsafe fn meta_u16(q: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
     q.GetMetadataByName(windows::core::PCWSTR(wide.as_ptr()), &mut pv)
         .ok()?;
     u32::try_from(&pv).ok()
+}
+
+thread_local! {
+    static BOX: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// load_anim scaled into a cx x cy box keeping the aspect ratio, centered
+/// on transparency (slide show: obs_transition_set_scale_type ASPECT,
+/// alignment CENTER inside "use_custom_size").
+pub fn load_anim_boxed(dev: &Device, path: &Path, cx: u32, cy: u32) -> Result<Vec<AnimFrame>> {
+    BOX.with(|b| b.set(Some((cx.max(1), cy.max(1)))));
+    let r = load_anim(dev, path);
+    BOX.with(|b| b.set(None));
+    r
+}
+
+/// Bilinear aspect fit of a BGRA image into a transparent cx x cy canvas.
+pub fn fit_box(src: &[u8], w: u32, h: u32, cx: u32, cy: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (cx * cy * 4) as usize];
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let k = (cx as f32 / w as f32).min(cy as f32 / h as f32);
+    let dw = ((w as f32 * k).round() as u32).clamp(1, cx);
+    let dh = ((h as f32 * k).round() as u32).clamp(1, cy);
+    let ox = (cx - dw) / 2;
+    let oy = (cy - dh) / 2;
+    let px = |x: u32, y: u32, c: usize| src[((y * w + x) * 4) as usize + c] as f32;
+    for y in 0..dh {
+        let sy = ((y as f32 + 0.5) / k - 0.5).clamp(0.0, (h - 1) as f32);
+        let (y0, fy) = (sy.floor() as u32, sy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) / k - 0.5).clamp(0.0, (w - 1) as f32);
+            let (x0, fx) = (sx.floor() as u32, sx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            let o = (((y + oy) * cx + x + ox) * 4) as usize;
+            for c in 0..4 {
+                let a = px(x0, y0, c) * (1.0 - fx) + px(x1, y0, c) * fx;
+                let b = px(x0, y1, c) * (1.0 - fx) + px(x1, y1, c) * fx;
+                out[o + c] = (a * (1.0 - fy) + b * fy).round() as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Decode an image; GIFs return every frame (port of image-source's
@@ -182,9 +232,20 @@ pub fn load_anim(dev: &Device, path: &Path) -> Result<Vec<AnimFrame>> {
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 D3D11_BIND_SHADER_RESOURCE,
             )?;
-            dev.context
-                .UpdateSubresource(&tex, 0, None, canvas.as_ptr() as _, stride as u32, 0);
-            out.push((tex, cw, ch, if delay < 20 { 100 } else { delay }));
+            match BOX.with(|b| b.get()) {
+                Some((bx, by)) => {
+                    let boxed = fit_box(&canvas, cw, ch, bx, by);
+                    let t = dev.texture(bx, by, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE)?;
+                    dev.context
+                        .UpdateSubresource(&t, 0, None, boxed.as_ptr() as _, bx * 4, 0);
+                    out.push((t, bx, by, if delay < 20 { 100 } else { delay }));
+                }
+                None => {
+                    dev.context
+                        .UpdateSubresource(&tex, 0, None, canvas.as_ptr() as _, stride as u32, 0);
+                    out.push((tex, cw, ch, if delay < 20 { 100 } else { delay }));
+                }
+            }
             match disposal {
                 2 => {
                     for y in top..(top + fh).min(ch) {
