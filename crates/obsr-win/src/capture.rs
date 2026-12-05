@@ -415,3 +415,30 @@ mod rating_tests {
         assert_eq!(strcmp("abc", "abd"), -1);
     }
 }
+
+/// window-capture.c choose_method: automatic uses WGC for these window
+/// classes (partial: Chrome / Mozilla, or a whole-name match), else BitBlt.
+pub fn wgc_class(class: &str) -> bool {
+    const PARTIAL: &[&str] = &["chrome", "mozilla"];
+    const WHOLE: &[&str] = &[
+        "ApplicationFrameWindow",
+        "Windows.UI.Core.CoreWindow",
+        "WinUIDesktopWin32WindowClass",
+        "GAMINGSERVICESUI_HOSTING_WINDOW_CLASS",
+        "XLMAIN",
+        "PPTFrameClass",
+        "screenClass",
+        "PodiumParent",
+        "OpusApp",
+        "OMain",
+        "Framework::CFrame",
+        "rctrl_renwnd32",
+        "MSWinPub",
+        "OfficeApp-Frame",
+        "WindowsWebview2Wrapper",
+        "SDL_app",
+        "WINDOWSCLIENT",
+    ];
+    let lc = class.to_ascii_lowercase();
+    PARTIAL.iter().any(|p| lc.contains(p)) || WHOLE.iter().any(|w| w.eq_ignore_ascii_case(class))
+}

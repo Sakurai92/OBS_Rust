@@ -1334,7 +1334,10 @@ fn to_items<'a>(
                     .as_ref()
                     .and_then(|e| e.clut.as_ref())
                     .and_then(|(p, a)| get(p).map(|t| (t, *a))),
-                premultiplied: false,
+                // game_capture "premultiplied_alpha" (with transparency)
+                premultiplied: f.source_id == "game_capture"
+                    && f.settings_key.contains("\"premultiplied_alpha\":true")
+                    && f.settings_key.contains("\"allow_transparency\":true"),
             };
             // slideshow transition: draw the previous image too
             let Some((pt, pw, ph, p, kind)) = slide.get(&f.source) else {
@@ -1872,6 +1875,10 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     list.into_iter()
                         .filter(|s| matches!(s.id.as_str(), "ffmpeg_source" | "vlc_source" | "dshow_input"))
                         .filter_map(|s| {
+                            // win-dshow "active" (Activate / Deactivate button)
+                            if s.id == "dshow_input" && !s.setting_bool("active").unwrap_or(true) {
+                                return None;
+                            }
                             if s.id == "dshow_input" {
                                 // capture devices are read in-process (win-dshow)
                                 let dev =
@@ -2285,6 +2292,25 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 };
                 // OBS "method": monitor 0 auto / 1 DXGI / 2 WGC; window 0 auto / 1 BitBlt / 2 WGC
                 let method = settings.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+                // choose_method: automatic is DXGI for displays and BitBlt for
+                // windows, except window classes that need WGC
+                let method = match (f.source_id.as_str(), method) {
+                    ("monitor_capture", 0) => 1,
+                    ("window_capture", 0) => {
+                        let class = settings
+                            .get("window")
+                            .and_then(|v| v.as_str())
+                            .and_then(|w| w.split(':').nth(1))
+                            .map(|c| c.replace("#3A", ":"))
+                            .unwrap_or_default();
+                        if capture::wgc_class(&class) {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    (_, m) => m,
+                };
                 let wgc = |t| match WgcCapture::start(&dev, t, cursor) {
                     Ok(c) => Some(AnyCapture::Wgc(c)),
                     Err(e) => {
@@ -2303,11 +2329,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         }
                     }
                     (Some(CaptureTarget::Window(h)), "window_capture", 1) => {
-                        let client = settings
-                            .get("client_area")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
-                        Some(AnyCapture::Gdi(GdiCapture::start(h, cursor, client)))
+                        // BitBlt captures the client area (dc_capture on GetDC)
+                        Some(AnyCapture::Gdi(GdiCapture::start(h, cursor, true)))
                     }
                     (Some(CaptureTarget::Window(h)), "game_capture", _) => {
                         let opts = crate::game_capture::GameOptions {

@@ -3787,42 +3787,53 @@ impl App {
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
             match src.id.as_str() {
                 "monitor_capture" => {
-                    let cur = s.get("monitor_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    // duplicator_capture_properties: method, display, cursor, force SDR
+                    let m = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let methods = [(0i64, "自動"), (2, "新方式 (WGC)"), (1, "旧方式 (DXGI)")];
+                    egui::ComboBox::from_label("キャプチャ方法")
+                        .selected_text(methods.iter().find(|x| x.0 == m).map(|x| x.1).unwrap_or("自動"))
+                        .show_ui(ui, |ui| {
+                            for (v, l) in methods {
+                                if ui.selectable_label(m == v, l).clicked() {
+                                    s.insert("method".into(), v.into());
+                                }
+                            }
+                        });
+                    let cur = s.get("monitor_id").and_then(|v| v.as_str()).unwrap_or("DUMMY").to_string();
                     let cur_label = self
                         .monitors
                         .iter()
                         .find(|m| m.device == cur)
-                        .map(|m| format!("{} ({}x{})", m.device, m.width, m.height))
-                        .unwrap_or_else(|| "（既定のモニター）".into());
+                        .map(|m| format!("{}: {}x{}", m.device, m.width, m.height))
+                        .unwrap_or_else(|| "[キャプチャするディスプレイを選択]".into());
                     egui::ComboBox::from_label("ディスプレイ").selected_text(cur_label).show_ui(ui, |ui| {
+                        if ui.selectable_label(cur == "DUMMY", "[キャプチャするディスプレイを選択]").clicked() {
+                            s.insert("monitor_id".into(), "DUMMY".into());
+                        }
                         for (i, m) in self.monitors.iter().enumerate() {
-                            let l = format!("{} ({}x{}){}", m.device, m.width, m.height, if m.primary { " [プライマリ]" } else { "" });
+                            let l = format!("{}: {}x{}{}", m.device, m.width, m.height, if m.primary { " (プライマリモニター)" } else { "" });
                             if ui.selectable_label(m.device == cur, l).clicked() {
                                 s.insert("monitor_id".into(), m.device.clone().into());
                                 s.insert("monitor".into(), (i as i64).into());
                             }
                         }
                     });
-                    let m = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
-                    egui::ComboBox::from_label("キャプチャ方法")
-                        .selected_text(["自動", "DXGI 画面複製", "Windows 10 (1903以降)"][m.clamp(0, 2) as usize])
-                        .show_ui(ui, |ui| {
-                            for (i, l) in ["自動", "DXGI 画面複製", "Windows 10 (1903以降)"].iter().enumerate() {
-                                if ui.selectable_label(m == i as i64, *l).clicked() {
-                                    s.insert("method".into(), (i as i64).into());
-                                }
-                            }
-                        });
-                    if m == 1 {
-                        ui.label("※ DXGI 方式ではカーソルは描画されません");
-                    }
                     let mut cursor = s.get("capture_cursor").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
+                    if ui.checkbox(&mut cursor, "カーソルをキャプチャする").changed() {
                         s.insert("capture_cursor".into(), cursor.into());
+                    }
+                    // update_settings_visibility: force SDR only for WGC
+                    if m == 2 {
+                        let mut v = s.get("force_sdr").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ui.checkbox(&mut v, "SDRを強制する").changed() {
+                            s.insert("force_sdr".into(), v.into());
+                        }
                     }
                 }
                 "window_capture" | "game_capture" | "wasapi_process_output_capture" => {
-                    if src.id == "game_capture" {
+                    let game = src.id == "game_capture";
+                    let mut capture_window = true;
+                    if game {
                         let modes = [("any_fullscreen", "フルスクリーンアプリケーションをキャプチャ"), ("window", "特定のウィンドウをキャプチャ"), ("hotkey", "ホットキーで前面のウィンドウをキャプチャ")];
                         let m = s.get("capture_mode").and_then(|v| v.as_str()).unwrap_or("any_fullscreen").to_string();
                         egui::ComboBox::from_label("モード")
@@ -3834,43 +3845,50 @@ impl App {
                                     }
                                 }
                             });
-                        let mut t = s.get("allow_transparency").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if ui.checkbox(&mut t, "透過を許可").changed() {
-                            s.insert("allow_transparency".into(), t.into());
+                        // mode_callback: window / priority only for "window"
+                        capture_window = s.get("capture_mode").and_then(|v| v.as_str()).unwrap_or("any_fullscreen") == "window";
+                    }
+                    let wmethod = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if capture_window {
+                        let cur = s.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let cur_label = self
+                            .windows
+                            .iter()
+                            .find(|w| w.obs_id() == cur)
+                            .map(|w| format!("[{}]: {}", w.exe, w.title))
+                            .or_else(|| cur.split(':').next().map(|t| t.replace("#3A", ":")).filter(|t| !t.is_empty()))
+                            .unwrap_or_else(|| "[キャプチャするウィンドウを選択]".into());
+                        egui::ComboBox::from_label("ウィンドウ").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+                            for w in &self.windows {
+                                let id = w.obs_id();
+                                if ui.selectable_label(id == cur, format!("[{}]: {}", w.exe, w.title)).clicked() {
+                                    s.insert("window".into(), id.into());
+                                }
+                            }
+                        });
+                        if ui.button("ウィンドウ一覧を更新").clicked() {
+                            self.windows = capture::windows();
                         }
-                        let mut lf = s.get("limit_framerate").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if ui.checkbox(&mut lf, "キャプチャのフレームレートを制限する").changed() {
-                            s.insert("limit_framerate".into(), lf.into());
-                        }
-                        let rates = [(0i64, "遅い"), (1, "通常 (推奨)"), (2, "速い"), (3, "最速")];
-                        let hr = s.get("hook_rate").and_then(|v| v.as_i64()).unwrap_or(1);
-                        egui::ComboBox::from_label("フックの頻度")
-                            .selected_text(rates.iter().find(|x| x.0 == hr).map(|x| x.1).unwrap_or(rates[1].1))
+                    }
+                    if src.id == "window_capture" {
+                        // METHOD_AUTO 0 / BITBLT 1 / WGC 2, listed auto, WGC, BitBlt
+                        let methods = [(0i64, "自動"), (2, "新方式 (WGC)"), (1, "旧方式 (BitBlt)")];
+                        egui::ComboBox::from_label("キャプチャ方法")
+                            .selected_text(methods.iter().find(|x| x.0 == wmethod).map(|x| x.1).unwrap_or("自動"))
                             .show_ui(ui, |ui| {
-                                for (v, l) in rates {
-                                    if ui.selectable_label(hr == v, l).clicked() {
-                                        s.insert("hook_rate".into(), v.into());
+                                for (v, l) in methods {
+                                    if ui.selectable_label(wmethod == v, l).clicked() {
+                                        s.insert("method".into(), v.into());
                                     }
                                 }
                             });
                     }
-                    let cur = s.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let cur_label = cur.split(':').next().map(|t| t.replace("#3A", ":")).filter(|t| !t.is_empty()).unwrap_or_else(|| "（未選択）".into());
-                    egui::ComboBox::from_label("ウィンドウ").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
-                        for w in &self.windows {
-                            let id = w.obs_id();
-                            if ui.selectable_label(id == cur, format!("[{}]: {}", w.exe, w.title)).clicked() {
-                                s.insert("window".into(), id.into());
-                                s.insert("capture_mode".into(), "window".into());
-                            }
-                        }
-                    });
-                    if ui.button("ウィンドウ一覧を更新").clicked() {
-                        self.windows = capture::windows();
-                    }
-                    if src.id != "wasapi_process_output_capture" {
-                        // window_priority: 0 class, 1 title, 2 exe (OBS default)
-                        let pr = [(1, "ウィンドウのタイトルに一致"), (0, "同じ種類のウィンドウに一致"), (2, "同じ実行ファイルのウィンドウに一致")];
+                    if src.id != "wasapi_process_output_capture" && capture_window {
+                        let pr = [
+                            (1, "ウィンドウのタイトルに一致する必要があります"),
+                            (0, "タイトルに一致、そうでなければ同じ種類のウィンドウを見つける"),
+                            (2, "タイトルに一致、そうでなければ同じ実行可能ファイルのウィンドウを見つける"),
+                        ];
                         let cur = s.get("priority").and_then(|v| v.as_i64()).unwrap_or(2);
                         egui::ComboBox::from_label("ウィンドウの一致優先順位")
                             .selected_text(pr.iter().find(|x| x.0 == cur).map(|x| x.1).unwrap_or(pr[2].1))
@@ -3882,26 +3900,56 @@ impl App {
                                 }
                             });
                     }
-                    let mut cursor = s.get("cursor").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut cursor, "カーソルをキャプチャ").changed() {
-                        s.insert("cursor".into(), cursor.into());
-                    }
-                    if src.id == "window_capture" {
-                        let m = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
-                        egui::ComboBox::from_label("キャプチャ方法")
-                            .selected_text(["自動", "BitBlt", "Windows 10 (1903以降)"][m.clamp(0, 2) as usize])
+                    let check = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str, d: bool| {
+                        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                        if ui.checkbox(&mut v, l).changed() {
+                            s.insert(k.into(), v.into());
+                        }
+                    };
+                    if game {
+                        // game_capture_properties order
+                        check(ui, &mut s, "sli_compatibility", "SLI/Crossfire キャプチャモード (遅い)", false);
+                        check(ui, &mut s, "allow_transparency", "透過を許可", false);
+                        check(ui, &mut s, "premultiplied_alpha", "乗算済みアルファ", false);
+                        check(ui, &mut s, "limit_framerate", "キャプチャのフレームレートを制限する", false);
+                        check(ui, &mut s, "capture_cursor", "カーソルをキャプチャする", true);
+                        check(ui, &mut s, "anti_cheat_hook", "アンチチート互換性フックを使用する", true);
+                        check(ui, &mut s, "capture_overlays", "サードパーティ製のオーバーレイ (Steamなど) をキャプチャする", false);
+                        let rates = [(0i64, "低速"), (1, "通常 (推奨)"), (2, "高速"), (3, "最速")];
+                        let hr = s.get("hook_rate").and_then(|v| v.as_i64()).unwrap_or(1);
+                        egui::ComboBox::from_label("フック速度")
+                            .selected_text(rates.iter().find(|x| x.0 == hr).map(|x| x.1).unwrap_or(rates[1].1))
                             .show_ui(ui, |ui| {
-                                for (i, l) in ["自動", "BitBlt", "Windows 10 (1903以降)"].iter().enumerate() {
-                                    if ui.selectable_label(m == i as i64, *l).clicked() {
-                                        s.insert("method".into(), (i as i64).into());
+                                for (v, l) in rates {
+                                    if ui.selectable_label(hr == v, l).clicked() {
+                                        s.insert("hook_rate".into(), v.into());
                                     }
                                 }
                             });
-                        if m == 1 {
-                            let mut ca = s.get("client_area").and_then(|v| v.as_bool()).unwrap_or(true);
-                            if ui.checkbox(&mut ca, "クライアント領域").changed() {
-                                s.insert("client_area".into(), ca.into());
-                            }
+                        let sp = s.get("rgb10a2_space").and_then(|v| v.as_str()).unwrap_or("srgb").to_string();
+                        egui::ComboBox::from_label("RGB10A2 色空間")
+                            .selected_text(if sp == "2100pq" { "Rec. 2100 (PQ)" } else { "sRGB" })
+                            .show_ui(ui, |ui| {
+                                for (v, l) in [("srgb", "sRGB"), ("2100pq", "Rec. 2100 (PQ)")] {
+                                    if ui.selectable_label(sp == v, l).clicked() {
+                                        s.insert("rgb10a2_space".into(), v.into());
+                                    }
+                                }
+                            });
+                    } else if src.id == "window_capture" {
+                        // update_settings_visibility uses the chosen method:
+                        // automatic is BitBlt unless the window class is a WGC one
+                        let cls = s.get("window").and_then(|v| v.as_str()).unwrap_or("").split(':').nth(1).unwrap_or("").to_string();
+                        let wmethod = if wmethod == 0 { if obsr_win::capture::wgc_class(&cls) { 2 } else { 1 } } else { wmethod };
+                        if wmethod == 1 || wmethod == 2 {
+                            check(ui, &mut s, "cursor", "カーソルをキャプチャする", true);
+                        }
+                        if wmethod == 1 {
+                            check(ui, &mut s, "compatibility", "マルチアダプターの互換性", false);
+                        }
+                        if wmethod == 2 {
+                            check(ui, &mut s, "client_area", "クライアント領域", true);
+                            check(ui, &mut s, "force_sdr", "SDRを強制する", false);
                         }
                     }
                 }
@@ -3919,6 +3967,12 @@ impl App {
                             }
                         }
                     });
+                    // win-wasapi: input default off, output default on
+                    let d = src.id == "wasapi_output_capture";
+                    let mut t = s.get("use_device_timing").and_then(|v| v.as_bool()).unwrap_or(d);
+                    if ui.checkbox(&mut t, "デバイスのタイムスタンプを使用する").changed() {
+                        s.insert("use_device_timing".into(), t.into());
+                    }
                 }
                 id if id.starts_with("color_source") => {
                     let cd = obsr_core::source::color_source_defaults(id);
@@ -3980,13 +4034,17 @@ impl App {
                     };
                     pick_dev(ui, s, "video_device_id", "デバイス", &self.dshow.0);
                     let dev = gs(s, "video_device_id", "");
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!dev.is_empty(), egui::Button::new("ビデオの設定")).clicked() {
-                            obsr_win::mf_capture::configure_dialog(&dev);
-                        }
-                    });
+                    // win-dshow: activate / deactivate, video config, crossbar config
+                    let active = gb(s, "active", true);
+                    if ui.button(if active { "無効化" } else { "有効化" }).clicked() {
+                        s.insert("active".into(), (!active).into());
+                    }
+                    if ui.add_enabled(!dev.is_empty(), egui::Button::new("ビデオの設定")).clicked() {
+                        obsr_win::mf_capture::configure_dialog(&dev);
+                    }
+                    let _ = ui.add_enabled(false, egui::Button::new("クロスバーの設定"));
                     let mut deact = gb(s, "deactivate_when_not_showing", false);
-                    if ui.checkbox(&mut deact, "表示されていないときに非アクティブにする").changed() {
+                    if ui.checkbox(&mut deact, "表示されていないときは無効にする").changed() {
                         s.insert("deactivate_when_not_showing".into(), deact.into());
                     }
                     combo(ui, s, "res_type", "解像度/FPS タイプ", &[(0.into(), "デバイスの既定値".into()), (1.into(), "カスタム".into())], 0.into());
@@ -4014,7 +4072,7 @@ impl App {
                             });
                         });
                         let size = r.split_once('x').and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
-                        let mut fps: Vec<(serde_json::Value, String)> = vec![(serde_json::json!(-1), "出力 FPS に合わせる".into()), (serde_json::json!(0), "最高 FPS".into())];
+                        let mut fps: Vec<(serde_json::Value, String)> = vec![(serde_json::json!(-1), "出力FPSに合わせる".into()), (serde_json::json!(0), "最高FPS".into())];
                         let mut ivs: Vec<i64> = modes.iter().filter(|m| Some((m.width, m.height)) == size && m.interval_100ns > 0).map(|m| m.interval_100ns).collect();
                         ivs.sort();
                         ivs.dedup();
@@ -4033,20 +4091,21 @@ impl App {
                     combo(ui, s, "color_space", "色空間", &[("default".into(), "既定".into()), ("709".into(), "Rec. 709".into()), ("601".into(), "Rec. 601".into()), ("2100PQ".into(), "Rec. 2100 (PQ)".into()), ("2100HLG".into(), "Rec. 2100 (HLG)".into())], "default".into());
                     combo(ui, s, "color_range", "色範囲", &[("default".into(), "既定".into()), ("partial".into(), "リミテッド".into()), ("full".into(), "フル".into())], "default".into());
                     combo(ui, s, "buffering", "バッファリング", &[(0.into(), "自動検出".into()), (1.into(), "有効".into()), (2.into(), "無効".into())], 0.into());
+                    ui.label("ⓘ").on_hover_text("有効の場合、最も正確で滑らかな再生を可能にするために映像/音声のデータをバッファしますが、遅延は増加します。\nビデオキャプチャカードでバッファリングを使用する場合は、最良の結果を得るためにカードとプログラムに同じフレームレートを設定することを推奨します。\n\n無効の場合、再生の遅延は最小になりますが、フレーム再生の精度が落ちます。\nこれは顔カメラや、コンソールで再生してプログラムのプレビューウィンドウを使用したい場合に最適です。\n\n自動検出 (既定) ではデバイスに遅延がある場合は有効にし、遅延がない場合は無効にします。");
                     let mut flip = gb(s, "flip_vertically", false);
-                    if ui.checkbox(&mut flip, "上下反転").changed() {
+                    if ui.checkbox(&mut flip, "垂直方向に反転").changed() {
                         s.insert("flip_vertically".into(), flip.into());
                     }
                     let mut rot = gb(s, "autorotation", true);
-                    if ui.checkbox(&mut rot, "カメラからの回転データを適用する（対応している場合）").changed() {
+                    if ui.checkbox(&mut rot, "カメラから回転データを適用する (ある場合)").changed() {
                         s.insert("autorotation".into(), rot.into());
                     }
                     let mut hw = gb(s, "hw_decode", false);
-                    if ui.checkbox(&mut hw, "ハードウェアデコードを使用する（利用可能な場合）").changed() {
+                    if ui.checkbox(&mut hw, "利用可能な場合はハードウェアデコードを使用する").changed() {
                         s.insert("hw_decode".into(), hw.into());
                     }
                     ui.separator();
-                    combo(ui, s, "audio_output_mode", "音声出力モード", &[(0.into(), "音声のみキャプチャ".into()), (1.into(), "デスクトップ音声に出力 (DirectSound)".into()), (2.into(), "デスクトップ音声に出力 (WaveOut)".into())], 0.into());
+                    combo(ui, s, "audio_output_mode", "音声出力モード", &[(0.into(), "音声のみをキャプチャ".into()), (1.into(), "デスクトップ音声出力 (DirectSound)".into()), (2.into(), "デスクトップ音声出力 (WaveOut)".into())], 0.into());
                     let mut custom_audio = gb(s, "use_custom_audio_device", false);
                     if ui.checkbox(&mut custom_audio, "カスタム音声デバイスを使用する").changed() {
                         s.insert("use_custom_audio_device".into(), custom_audio.into());

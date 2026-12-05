@@ -727,16 +727,16 @@ fn list_items(id: &str, prop: &str, settings: &Map<String, Value>) -> Option<Vec
         .collect(),
         ("window_capture", "method") => [
             ("Automatic", 0),
-            ("BitBlt (Windows 7 and up)", 1),
             ("Windows 10 (1903 and up)", 2),
+            ("BitBlt (Windows 7 and up)", 1),
         ]
         .iter()
         .map(|(n, v)| item(n.to_string(), (*v).into()))
         .collect(),
         ("monitor_capture", "method") => [
             ("Automatic", 0),
-            ("DXGI Desktop Duplication", 1),
             ("Windows 10 (1903 and up)", 2),
+            ("DXGI Desktop Duplication", 1),
         ]
         .iter()
         .map(|(n, v)| item(n.to_string(), (*v).into()))
