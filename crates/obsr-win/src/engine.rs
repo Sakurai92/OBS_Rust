@@ -1358,6 +1358,11 @@ fn to_items<'a>(
             let mut cur = item;
             match kind {
                 0 => cur.opacity *= p,
+                // transition to nothing (slide show end / stop): fade out
+                3 => {
+                    cur.opacity *= 1.0 - p;
+                    return Some(vec![cur]);
+                }
                 _ => {
                     // clip by cropping: previous leaves to the left (slide) or stays
                     // (swipe); the new image enters from the right
@@ -1613,8 +1618,12 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     }
                     _ => None,
                 };
-                // fading out to nothing: keep the old image until the end
-                let cur = to.or_else(|| f(v.from).filter(|_| v.progress < 1.0));
+                // to nothing (do_transition to_null): the old image fades out
+                let out_fx = (to.is_none() && v.progress < 1.0 && v.kind != 0)
+                    .then(|| f(v.from))
+                    .flatten();
+                let fx = fx.or_else(|| out_fx.clone().map(|p| (p, v.progress, 3)));
+                let cur = to.or(out_fx);
                 // images are drawn inside the "use_custom_size" box; an
                 // invalid size gives a 0x0 source (ss_update)
                 let boxed = |p: Option<PathBuf>| {
