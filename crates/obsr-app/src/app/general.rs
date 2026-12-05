@@ -37,6 +37,14 @@ pub struct GeneralSettings {
     pub mixer_green: u32,
     pub mixer_yellow: u32,
     pub mixer_red: u32,
+    /// [Accessibility] ColorPreset (0 default, 1 color blind, 99 custom),
+    /// SelectGreen (crop), SelectBlue (hover), Mixer*Active
+    pub color_preset: u32,
+    pub select_green: u32,
+    pub select_blue: u32,
+    pub mixer_green_active: u32,
+    pub mixer_yellow_active: u32,
+    pub mixer_red_active: u32,
     /// [General] ProcessPriority: High, AboveNormal, Normal, BelowNormal, Idle
     pub process_priority: String,
     /// [BasicWindow] HideOBSWindowsFromCapture
@@ -74,29 +82,59 @@ pub fn bgr(v: u32) -> eframe::egui::Color32 {
 }
 
 impl GeneralSettings {
+    /// OBSBasic::GetSelectionColor / GetCropColor / GetHoverColor
     pub fn selection_color(&self) -> eframe::egui::Color32 {
         if self.override_colors {
             bgr(self.select_red)
         } else {
-            eframe::egui::Color32::from_rgb(255, 64, 64)
+            eframe::egui::Color32::from_rgb(255, 0, 0)
         }
     }
-    /// (green, yellow, red) meter colors
-    pub fn mixer_colors(&self) -> [eframe::egui::Color32; 3] {
+    pub fn crop_color(&self) -> eframe::egui::Color32 {
         if self.override_colors {
-            [
-                bgr(self.mixer_green),
-                bgr(self.mixer_yellow),
-                bgr(self.mixer_red),
-            ]
+            bgr(self.select_green)
         } else {
-            use eframe::egui::Color32;
-            [
-                Color32::from_rgb(70, 200, 90),
-                Color32::from_rgb(220, 200, 60),
-                Color32::from_rgb(220, 60, 60),
-            ]
+            eframe::egui::Color32::from_rgb(0, 255, 0)
         }
+    }
+    pub fn hover_color(&self) -> eframe::egui::Color32 {
+        if self.override_colors {
+            bgr(self.select_blue)
+        } else {
+            eframe::egui::Color32::from_rgb(0, 127, 255)
+        }
+    }
+    /// OBSBasicSettings_A11y presets (LoadA11ySettings)
+    pub fn apply_color_preset(&mut self, preset: u32) {
+        self.color_preset = preset;
+        let (sr, sg, sb, mg, my, mr, mga, mya, mra) = match preset {
+            0 => (0x0000FF, 0x00FF00, 0xFF7F00, 0x267f26, 0x267f7f, 0x26267f, 0x4cff4c, 0x4cffff, 0x4c4cff),
+            1 => (0x3349F9, 0xFF56C9, 0xB09B44, 0x4A1A60, 0x1F2C97, 0x675B28, 0x742E94, 0x3349F9, 0xBEAC63),
+            _ => return,
+        };
+        self.select_red = sr;
+        self.select_green = sg;
+        self.select_blue = sb;
+        self.mixer_green = mg;
+        self.mixer_yellow = my;
+        self.mixer_red = mr;
+        self.mixer_green_active = mga;
+        self.mixer_yellow_active = mya;
+        self.mixer_red_active = mra;
+    }
+    /// Meter band colors: [background green, yellow, red, foreground
+    /// (active) green, yellow, red] (VolumeMeter; Mixer* / Mixer*Active)
+    pub fn mixer_colors(&self) -> [eframe::egui::Color32; 6] {
+        let d = Self::default();
+        let c = if self.override_colors { self } else { &d };
+        [
+            bgr(c.mixer_green),
+            bgr(c.mixer_yellow),
+            bgr(c.mixer_red),
+            bgr(c.mixer_green_active),
+            bgr(c.mixer_yellow_active),
+            bgr(c.mixer_red_active),
+        ]
     }
 }
 
@@ -130,6 +168,12 @@ impl Default for GeneralSettings {
             mixer_green: 0x267f26,
             mixer_yellow: 0x267f7f,
             mixer_red: 0x26267f,
+            color_preset: 0,
+            select_green: 0x00FF00,
+            select_blue: 0xFF7F00,
+            mixer_green_active: 0x4cff4c,
+            mixer_yellow_active: 0x4cffff,
+            mixer_red_active: 0x4c4cff,
             process_priority: "Normal".into(),
             hide_from_capture: false,
             sys_tray_enabled: true,
@@ -219,6 +263,12 @@ impl GeneralSettings {
             mixer_red: ini
                 .get_u32("Accessibility", "MixerRed")
                 .unwrap_or(d.mixer_red),
+            color_preset: ini.get_u32("Accessibility", "ColorPreset").unwrap_or(d.color_preset),
+            select_green: ini.get_u32("Accessibility", "SelectGreen").unwrap_or(d.select_green),
+            select_blue: ini.get_u32("Accessibility", "SelectBlue").unwrap_or(d.select_blue),
+            mixer_green_active: ini.get_u32("Accessibility", "MixerGreenActive").unwrap_or(d.mixer_green_active),
+            mixer_yellow_active: ini.get_u32("Accessibility", "MixerYellowActive").unwrap_or(d.mixer_yellow_active),
+            mixer_red_active: ini.get_u32("Accessibility", "MixerRedActive").unwrap_or(d.mixer_red_active),
             process_priority: ini
                 .get("General", "ProcessPriority")
                 .unwrap_or("Normal")
@@ -277,6 +327,12 @@ impl GeneralSettings {
         ini.set("Accessibility", "MixerGreen", self.mixer_green);
         ini.set("Accessibility", "MixerYellow", self.mixer_yellow);
         ini.set("Accessibility", "MixerRed", self.mixer_red);
+        ini.set("Accessibility", "ColorPreset", self.color_preset);
+        ini.set("Accessibility", "SelectGreen", self.select_green);
+        ini.set("Accessibility", "SelectBlue", self.select_blue);
+        ini.set("Accessibility", "MixerGreenActive", self.mixer_green_active);
+        ini.set("Accessibility", "MixerYellowActive", self.mixer_yellow_active);
+        ini.set("Accessibility", "MixerRedActive", self.mixer_red_active);
         ini.set(
             w,
             "TransitionOnDoubleClick",
