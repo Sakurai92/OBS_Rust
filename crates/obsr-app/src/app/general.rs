@@ -24,7 +24,6 @@ pub struct GeneralSettings {
     pub transition_on_double_click: bool,
     pub projector_always_on_top: bool,
     /// [Audio] PeakMeterType 0 = sample peak, 1 = true peak; MeterDecayRate
-    pub meter_decay_rate: f32,
     /// [Video] RenderDelay? (not OBS: OBS has none) -> General "ShowMultiviewMouseOver"
     pub multiview_layout: u32,
     pub multiview_draw_names: bool,
@@ -56,7 +55,6 @@ pub struct GeneralSettings {
     /// [General] HotkeyFocusType
     pub hotkey_focus: String,
     /// [Audio] PeakMeterType (1 = true peak)
-    pub true_peak: bool,
     /// [General] BrowserHWAccel
     pub browser_hw_accel: bool,
     pub overflow_hidden: bool,
@@ -158,7 +156,6 @@ impl Default for GeneralSettings {
             studio_portrait_layout: false,
             transition_on_double_click: false,
             projector_always_on_top: false,
-            meter_decay_rate: 23.53,
             multiview_layout: 0,
             multiview_draw_names: true,
             multiview_draw_areas: true,
@@ -180,7 +177,6 @@ impl Default for GeneralSettings {
             sys_tray_when_started: false,
             sys_tray_minimize: false,
             hotkey_focus: "NeverDisableHotkeys".into(),
-            true_peak: false,
             browser_hw_accel: true,
             overflow_hidden: false,
             studio_labels: true,
@@ -242,7 +238,6 @@ impl GeneralSettings {
                 d.transition_on_double_click,
             ),
             projector_always_on_top: b(w, "ProjectorAlwaysOnTop", d.projector_always_on_top),
-            meter_decay_rate: f("Audio", "MeterDecayRate", d.meter_decay_rate),
             multiview_layout: ini.get_u32(w, "MultiviewLayout").unwrap_or(0),
             multiview_draw_names: b(w, "MultiviewDrawNames", d.multiview_draw_names),
             multiview_draw_areas: b(w, "MultiviewDrawAreas", d.multiview_draw_areas),
@@ -282,7 +277,6 @@ impl GeneralSettings {
                 .unwrap_or("NeverDisableHotkeys")
                 .to_string(),
             browser_hw_accel: b("General", "BrowserHWAccel", true),
-            true_peak: ini.get_u32("Audio", "PeakMeterType").unwrap_or(0) == 1,
             overflow_hidden: b(w, "OverflowHidden", false),
             studio_labels: b(w, "StudioModeLabels", true),
             projector_hide_cursor: b(w, "HideProjectorCursor", false),
@@ -339,7 +333,6 @@ impl GeneralSettings {
             self.transition_on_double_click,
         );
         ini.set(w, "ProjectorAlwaysOnTop", self.projector_always_on_top);
-        ini.set("Audio", "MeterDecayRate", self.meter_decay_rate);
         ini.set(w, "MultiviewLayout", self.multiview_layout);
         ini.set(w, "MultiviewDrawNames", self.multiview_draw_names);
         ini.set(w, "MultiviewDrawAreas", self.multiview_draw_areas);
@@ -350,7 +343,6 @@ impl GeneralSettings {
         ini.set(w, "SysTrayWhenStarted", self.sys_tray_when_started);
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
         ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
-        ini.set("Audio", "PeakMeterType", self.true_peak as u32);
         ini.set("General", "BrowserHWAccel", self.browser_hw_accel);
         ini.set(w, "OverflowHidden", self.overflow_hidden);
         ini.set(w, "StudioModeLabels", self.studio_labels);
@@ -372,7 +364,6 @@ impl GeneralSettings {
     }
 
     pub fn apply_hotkey_focus(&self) {
-        obsr_core::audio::TRUE_PEAK.store(self.true_peak, std::sync::atomic::Ordering::Relaxed);
         obsr_win::hotkeys::FOCUS_MODE.store(
             match self.hotkey_focus.as_str() {
                 "DisableHotkeysInFocus" => 1,

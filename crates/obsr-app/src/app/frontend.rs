@@ -135,6 +135,7 @@ impl App {
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             self.general.apply_hotkey_focus();
             self.general.apply_audio_ducking();
+            obsr_core::audio::TRUE_PEAK.store(self.engine.shared.profile.lock().true_peak, std::sync::atomic::Ordering::Relaxed);
             if self.general.preview_program_mode {
                 self.set_studio(true);
             }

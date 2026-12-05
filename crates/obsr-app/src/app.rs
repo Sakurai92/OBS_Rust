@@ -184,6 +184,8 @@ struct App {
     projectors: Vec<(u64, bool)>,
     /// SwapScenesMode: scene to put in preview once the transition stops
     pending_swap: Option<String>,
+    /// displayed meter levels with VolumeMeter decay (MeterDecayRate dB/s)
+    meter_disp: (std::collections::HashMap<String, Vec<f32>>, Instant),
     src_proj: frontend::SourceProjectors,
     /// properties dialog: source name and its settings when opened (キャンセル)
     props_orig: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -275,6 +277,7 @@ impl App {
             transform_edit: None,
             projectors: Vec::new(),
             pending_swap: None,
+            meter_disp: (std::collections::HashMap::new(), Instant::now()),
             src_proj: Default::default(),
             props_orig: None,
             ws_cfg: obsr_win::websocket::Config::default(),
@@ -2989,7 +2992,24 @@ impl App {
             v
         };
         let all: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
-        let levels = self.engine.shared.levels.lock().clone();
+        let levels = {
+            // VolumeMeter: rises immediately, falls at MeterDecayRate dB/s
+            let raw = self.engine.shared.levels.lock().clone();
+            let dt = self.meter_disp.1.elapsed().as_secs_f32().min(1.0);
+            self.meter_disp.1 = Instant::now();
+            let rate = self.engine.shared.profile.lock().meter_decay_rate as f32;
+            let disp = &mut self.meter_disp.0;
+            disp.retain(|k, _| raw.contains_key(k));
+            for (k, v) in &raw {
+                let d = disp.entry(k.clone()).or_insert_with(|| v.clone());
+                d.resize(v.len(), f32::NEG_INFINITY);
+                for (o, &n) in d.iter_mut().zip(v) {
+                    let fallen = if o.is_finite() { *o - rate * dt } else { f32::NEG_INFINITY };
+                    *o = if n >= fallen { n } else if fallen < -60.0 { n } else { fallen };
+                }
+            }
+            disp.clone()
+        };
         let [bg_g, bg_y, bg_r, cg, cy, cr] = self.general.mixer_colors();
         let vertical = self.view.mixer_vertical;
         let toolbar_h = 26.0;
@@ -4691,25 +4711,25 @@ impl App {
                             }
                             ui.label("ピークメーターの種類");
                             egui::ComboBox::from_id_salt("peaktype")
-                                .selected_text(if g.true_peak { "トゥルーピーク (CPU 使用率が高くなります)" } else { "サンプルピーク" })
+                                .selected_text(if p.true_peak { "トゥルーピーク (CPU 使用率が高くなります)" } else { "サンプルピーク" })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut g.true_peak, false, "サンプルピーク");
-                                    ui.selectable_value(&mut g.true_peak, true, "トゥルーピーク (CPU 使用率が高くなります)");
+                                    ui.selectable_value(&mut p.true_peak, false, "サンプルピーク");
+                                    ui.selectable_value(&mut p.true_peak, true, "トゥルーピーク (CPU 使用率が高くなります)");
                                 });
                             ui.end_row();
                             ui.label("ピークメーターの減衰率");
                             egui::ComboBox::from_id_salt("decay")
-                                .selected_text(if g.meter_decay_rate > 20.0 {
+                                .selected_text(if p.meter_decay_rate > 20.0 {
                                     "速い"
-                                } else if g.meter_decay_rate > 10.0 {
+                                } else if p.meter_decay_rate > 10.0 {
                                     "普通"
                                 } else {
                                     "遅い"
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut g.meter_decay_rate, 23.53, "速い");
-                                    ui.selectable_value(&mut g.meter_decay_rate, 11.76, "普通");
-                                    ui.selectable_value(&mut g.meter_decay_rate, 8.57, "遅い");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 23.53, "速い");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 11.76, "普通");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 8.57, "遅い");
                                 });
                             ui.end_row();
                             ui.label("");
@@ -5517,6 +5537,7 @@ impl App {
             obsr_win::process::hide_from_capture(self.general.hide_from_capture);
             self.general.apply_hotkey_focus();
             self.general.apply_audio_ducking();
+            obsr_core::audio::TRUE_PEAK.store(self.engine.shared.profile.lock().true_peak, std::sync::atomic::Ordering::Relaxed);
             general::apply_theme(ctx, &self.general);
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));
