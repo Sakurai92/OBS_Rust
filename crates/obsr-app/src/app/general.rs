@@ -150,7 +150,7 @@ impl Default for GeneralSettings {
             screen_snapping: true,
             center_snapping: false,
             source_snapping: true,
-            snap_distance: 10.0,
+            snap_distance: 5.0,
             confirm_on_exit: true,
             enable_auto_updates: true,
             studio_portrait_layout: false,

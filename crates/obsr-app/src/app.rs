@@ -4570,7 +4570,7 @@ impl App {
                                     ui.checkbox(&mut g.screen_snapping, "画面の端にスナップ");
                                     ui.checkbox(&mut g.center_snapping, "画面の中央にスナップ");
                                     ui.checkbox(&mut g.source_snapping, "他のソースにスナップ");
-                                    ui.add(egui::Slider::new(&mut g.snap_distance, 1.0..=50.0).text("スナップ感度"));
+                                    ui.add(egui::Slider::new(&mut g.snap_distance, 0.0..=99.9).step_by(0.5).fixed_decimals(1).text("スナップ感度"));
                                 });
                             });
                             ui.end_row();
