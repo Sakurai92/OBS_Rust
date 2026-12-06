@@ -4561,13 +4561,14 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut d.tab, 4, "一般");
+                    ui.selectable_value(&mut d.tab, 8, "外観");
                     ui.selectable_value(&mut d.tab, 0, "配信");
                     ui.selectable_value(&mut d.tab, 1, "出力");
                     ui.selectable_value(&mut d.tab, 5, "音声");
                     ui.selectable_value(&mut d.tab, 2, "映像");
                     ui.selectable_value(&mut d.tab, 3, "ホットキー");
                     ui.selectable_value(&mut d.tab, 7, "アクセシビリティ");
-                    ui.selectable_value(&mut d.tab, 6, "詳細");
+                    ui.selectable_value(&mut d.tab, 6, "詳細設定");
                 });
                 ui.separator();
                 if d.tab == 3 {
@@ -4582,7 +4583,7 @@ impl App {
                     );
                     ui.ctx().request_repaint();
                 }
-                let theme_list = if d.tab == 4 { general::theme_list() } else { Vec::new() };
+                let theme_list = if d.tab == 8 { general::theme_list() } else { Vec::new() };
                 let p = &mut d.profile;
                 let g = &mut d.general;
                 egui::Grid::new("settings")
@@ -4638,7 +4639,8 @@ impl App {
                                 g.color_preset = 99;
                             }
                         }
-                        4 => {
+                        8 => {
+                            // OBSBasicSettings appearancePage
                             ui.label("テーマ");
                             egui::ComboBox::from_id_salt("theme")
                                 .selected_text(
@@ -4670,23 +4672,25 @@ impl App {
                                 }
                             });
                             ui.end_row();
+                        }
+                        4 => {
                             ui.label("出力");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut g.enable_auto_updates, "起動時に更新を確認");
-                                ui.checkbox(&mut g.warn_before_start_stream, "配信開始時に確認ダイアログを表示");
-                                ui.checkbox(&mut g.warn_before_stop_stream, "配信停止時に確認ダイアログを表示");
-                                ui.checkbox(&mut g.warn_before_stop_record, "録画停止時に確認ダイアログを表示");
-                                ui.checkbox(&mut g.record_when_streaming, "配信時に自動的に録画");
+                                ui.checkbox(&mut g.enable_auto_updates, "起動時に自動的に更新を確認する");
+                                ui.checkbox(&mut g.warn_before_start_stream, "配信を開始するときに確認ダイアログを表示する");
+                                ui.checkbox(&mut g.warn_before_stop_stream, "配信を停止するときに確認ダイアログを表示する");
+                                ui.checkbox(&mut g.warn_before_stop_record, "録画を停止するときに確認ダイアログを表示する");
+                                ui.checkbox(&mut g.record_when_streaming, "配信時に自動的に録画する");
                                 ui.add_enabled(
                                     g.record_when_streaming,
-                                    egui::Checkbox::new(&mut g.keep_recording_when_stream_stops, "配信停止時も録画を継続"),
+                                    egui::Checkbox::new(&mut g.keep_recording_when_stream_stops, "配信が停止しても録画を継続する"),
                                 );
-                                ui.checkbox(&mut g.replay_when_streaming, "配信時にリプレイバッファを自動的に開始");
+                                ui.checkbox(&mut g.replay_when_streaming, "配信時に自動的にリプレイバッファを開始する");
                                 ui.add_enabled(
                                     g.replay_when_streaming,
-                                    egui::Checkbox::new(&mut g.keep_replay_when_stream_stops, "配信停止時もリプレイバッファを継続"),
+                                    egui::Checkbox::new(&mut g.keep_replay_when_stream_stops, "配信停止時にリプレイバッファをアクティブにしておく"),
                                 );
-                                ui.checkbox(&mut g.confirm_on_exit, "配信・録画中の終了時に確認する");
+                                ui.checkbox(&mut g.confirm_on_exit, "終了時にアクティブな出力の警告を表示する");
                                 ui.checkbox(&mut p.open_stats_on_startup, "起動時に統計ダイアログを開く");
                             });
                             ui.end_row();
@@ -4694,39 +4698,39 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.sys_tray_enabled, "有効");
                                 ui.add_enabled_ui(g.sys_tray_enabled, |ui| {
-                                    ui.checkbox(&mut g.sys_tray_when_started, "起動時にトレイへ最小化");
-                                    ui.checkbox(&mut g.sys_tray_minimize, "最小化時にタスクバーではなくトレイに格納");
+                                    ui.checkbox(&mut g.sys_tray_when_started, "起動時にシステムトレイへ最小化する");
+                                    ui.checkbox(&mut g.sys_tray_minimize, "タスクバーの代わりにシステムトレイに常に最小化する");
                                 });
                             });
                             ui.end_row();
                             ui.label("スナップ");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut g.snapping_enabled, "ソースの配置をスナップ");
+                                ui.checkbox(&mut g.snapping_enabled, "ソース配置のスナップ");
                                 ui.add_enabled_ui(g.snapping_enabled, |ui| {
-                                    ui.checkbox(&mut g.screen_snapping, "画面の端にスナップ");
-                                    ui.checkbox(&mut g.center_snapping, "画面の中央にスナップ");
-                                    ui.checkbox(&mut g.source_snapping, "他のソースにスナップ");
+                                    ui.checkbox(&mut g.screen_snapping, "画面の端にソースをスナップする");
+                                    ui.checkbox(&mut g.center_snapping, "水平方向および垂直方向の中心にソースをスナップする");
+                                    ui.checkbox(&mut g.source_snapping, "他のソースにソースをスナップする");
                                     ui.add(egui::Slider::new(&mut g.snap_distance, 0.0..=99.9).step_by(0.5).fixed_decimals(1).text("スナップ感度"));
                                 });
                             });
                             ui.end_row();
                             ui.label("スタジオモード");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut g.transition_on_double_click, "シーンのダブルクリックでトランジション");
-                                ui.checkbox(&mut g.studio_portrait_layout, "縦型レイアウト");
-                                ui.checkbox(&mut g.studio_labels, "プレビュー/番組のラベルを表示");
+                                ui.checkbox(&mut g.transition_on_double_click, "ダブルクリックしたときにシーンに遷移する");
+                                ui.checkbox(&mut g.studio_portrait_layout, "縦長/垂直レイアウトを有効にする");
+                                ui.checkbox(&mut g.studio_labels, "プレビュー/プログラム ラベルを表示する");
                             });
                             ui.end_row();
                             ui.label("プレビュー");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut g.overflow_hidden, "はみ出し領域を非表示");
-                                ui.add_enabled(!g.overflow_hidden, egui::Checkbox::new(&mut g.overflow_always_visible, "はみ出し領域を常に表示"));
-                                ui.add_enabled(!g.overflow_hidden, egui::Checkbox::new(&mut g.overflow_selection_hidden, "非表示のソースもはみ出し領域を表示"));
+                                ui.checkbox(&mut g.overflow_hidden, "オーバーフローを非表示にする");
+                                ui.add_enabled(!g.overflow_hidden, egui::Checkbox::new(&mut g.overflow_always_visible, "オーバーフローを常に表示する"));
+                                ui.add_enabled(!g.overflow_hidden, egui::Checkbox::new(&mut g.overflow_selection_hidden, "ソースが表示されていない場合もオーバーフローを表示する"));
                             });
                             ui.end_row();
                             ui.label("プロジェクター");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut g.projector_always_on_top, "常に手前に表示");
+                                ui.checkbox(&mut g.projector_always_on_top, "プロジェクターを常に手前に表示する");
                                 ui.checkbox(&mut g.projector_hide_cursor, "プロジェクター上のカーソルを非表示にする");
                                 ui.checkbox(&mut g.save_projectors, "終了時にプロジェクターを保存する");
                             });
@@ -4734,8 +4738,8 @@ impl App {
                             ui.label("マルチビュー");
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.multiview_mouse_switch, "クリックするとシーンを切り替える");
-                                ui.checkbox(&mut g.multiview_draw_names, "シーン名を表示");
-                                ui.checkbox(&mut g.multiview_draw_areas, "セーフエリアを表示");
+                                ui.checkbox(&mut g.multiview_draw_names, "シーン名を表示する");
+                                ui.checkbox(&mut g.multiview_draw_areas, "セーフエリアを描画する (EBU R95)");
                                 egui::ComboBox::from_id_salt("mvl")
                                     .selected_text(MULTIVIEW_LAYOUTS[g.multiview_layout as usize % MULTIVIEW_LAYOUTS.len()].1)
                                     .show_ui(ui, |ui| {
@@ -4847,25 +4851,25 @@ impl App {
                             }
                             ui.label("ピークメーターの種類");
                             egui::ComboBox::from_id_salt("peaktype")
-                                .selected_text(if p.true_peak { "トゥルーピーク (CPU 使用率が高くなります)" } else { "サンプルピーク" })
+                                .selected_text(if p.true_peak { "トゥルーピーク (CPU使用率高い)" } else { "サンプルピーク" })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut p.true_peak, false, "サンプルピーク");
-                                    ui.selectable_value(&mut p.true_peak, true, "トゥルーピーク (CPU 使用率が高くなります)");
+                                    ui.selectable_value(&mut p.true_peak, true, "トゥルーピーク (CPU使用率高い)");
                                 });
                             ui.end_row();
-                            ui.label("ピークメーターの減衰率");
+                            ui.label("減衰率");
                             egui::ComboBox::from_id_salt("decay")
                                 .selected_text(if p.meter_decay_rate > 20.0 {
                                     "速い"
                                 } else if p.meter_decay_rate > 10.0 {
-                                    "普通"
+                                    "中 (タイプ I PPM)"
                                 } else {
-                                    "遅い"
+                                    "遅い (タイプ II PPM)"
                                 })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut p.meter_decay_rate, 23.53, "速い");
-                                    ui.selectable_value(&mut p.meter_decay_rate, 11.76, "普通");
-                                    ui.selectable_value(&mut p.meter_decay_rate, 8.57, "遅い");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 11.76, "中 (タイプ I PPM)");
+                                    ui.selectable_value(&mut p.meter_decay_rate, 8.57, "遅い (タイプ II PPM)");
                                 });
                             ui.end_row();
                             ui.label("");
@@ -4873,7 +4877,7 @@ impl App {
                             ui.end_row();
                         }
                         6 => {
-                            ui.label("色フォーマット");
+                            ui.label("カラーフォーマット");
                             const FORMATS: [(&str, &str); 8] = [
                                 ("NV12", "NV12 (8-bit, 4:2:0, 2 プレーン)"),
                                 ("I420", "I420 (8-bit, 4:2:0, 3 プレーン)"),
@@ -4918,10 +4922,10 @@ impl App {
                                     ui.selectable_value(&mut p.color_range, "Full".to_string(), "フル");
                                 });
                             ui.end_row();
-                            ui.label("SDR ホワイトレベル");
+                            ui.label("SDRホワイトレベル");
                             ui.add(egui::DragValue::new(&mut p.sdr_white_level).range(80..=480).suffix(" nits"));
                             ui.end_row();
-                            ui.label("HDR 公称ピークレベル");
+                            ui.label("HDR公称ピークレベル");
                             ui.add(egui::DragValue::new(&mut p.hdr_nominal_peak).range(400..=10000).suffix(" nits"));
                             ui.end_row();
                             {
@@ -4942,7 +4946,7 @@ impl App {
                                     ui.end_row();
                                 }
                             }
-                            ui.label("自動的に MP4 へリマックス");
+                            ui.label("自動的に mp4 に再多重化する");
                             ui.checkbox(&mut p.auto_remux, "");
                             ui.end_row();
                             ui.label("プロセスの優先度");
@@ -4964,13 +4968,13 @@ impl App {
                             ui.label("レンダラー");
                             ui.label("Direct3D 11");
                             ui.end_row();
-                            ui.label("OBS をキャプチャから隠す");
+                            ui.label("スクリーンキャプチャからOBSウィンドウを非表示にする");
                             ui.checkbox(&mut g.hide_from_capture, "");
                             ui.end_row();
                             ui.label("ソース");
                             ui.checkbox(&mut g.browser_hw_accel, "ブラウザソースのハードウェアアクセラレーションを有効にする (再起動が必要)");
                             ui.end_row();
-                            ui.label("ホットキーのフォーカス動作");
+                            ui.label("ホットキーフォーカスの動作");
                             let hf = [
                                 ("NeverDisableHotkeys", "ホットキーを無効にしない"),
                                 ("DisableHotkeysInFocus", "OBS がフォーカスされている時は無効にする"),
@@ -4984,7 +4988,7 @@ impl App {
                                     }
                                 });
                             ui.end_row();
-                            ui.label("録画ファイル名の書式");
+                            ui.label("ファイル名書式設定");
                             ui.add(egui::TextEdit::singleline(&mut p.filename_format).desired_width(280.0));
                             ui.end_row();
                             ui.label("");
@@ -5000,7 +5004,7 @@ impl App {
                             ui.label("");
                             ui.checkbox(&mut p.overwrite_if_exists, "ファイルが存在する場合は上書きする");
                             ui.end_row();
-                            ui.label("リプレイバッファのファイル名");
+                            ui.label("リプレイバッファのファイル名の接頭辞");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut p.replay_prefix).desired_width(100.0).hint_text("接頭辞"));
                                 ui.add(egui::TextEdit::singleline(&mut p.replay_suffix).desired_width(100.0).hint_text("接尾辞"));
@@ -5019,7 +5023,7 @@ impl App {
                             ui.label("ネットワーク");
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label("IP アドレスにバインド");
+                                    ui.label("IPにバインド");
                                     let mut ip = if p.bind_ip == "default" { String::new() } else { p.bind_ip.clone() };
                                     if ui.add(egui::TextEdit::singleline(&mut ip).desired_width(140.0).hint_text("既定")).changed() {
                                         p.bind_ip = if ip.trim().is_empty() { "default".into() } else { ip.trim().to_string() };
@@ -5041,8 +5045,8 @@ impl App {
                                             }
                                         });
                                 });
-                                ui.checkbox(&mut p.dynamic_bitrate, "輻輳を管理するためにビットレートを動的に変更する");
-                                ui.checkbox(&mut p.low_latency, "低遅延モードを有効にする");
+                                ui.checkbox(&mut p.dynamic_bitrate, "輻輳を管理するためにビットレートを動的に変更する (ベータ版)");
+                                ui.checkbox(&mut p.low_latency, "TCPペーシングを有効にする");
                             });
                             ui.end_row();
                         }
@@ -5107,7 +5111,7 @@ impl App {
                                 if sv.max_video_bitrate.is_some() || sv.max_audio_bitrate.is_some() {
                                     ui.end_row();
                                     ui.label("");
-                                    ui.checkbox(&mut p.ignore_recommended, "配信サービスの推奨設定を無視する");
+                                    ui.checkbox(&mut p.ignore_recommended, "配信サービスの推奨設定値を無視する");
                                 }
                                 if let Some(max) = sv.max_video_bitrate {
                                     if !p.ignore_recommended {
@@ -5166,7 +5170,7 @@ impl App {
                             {
                                 youtube::account_rows(ui);
                             }
-                            ui.label("配信遅延");
+                            ui.label("遅延配信");
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut p.delay_enable, "有効");
                                 ui.add_enabled(
@@ -5286,7 +5290,7 @@ impl App {
                             ui.label("リプレイバッファ");
                             ui.checkbox(&mut p.replay_enabled, "リプレイバッファを有効にする");
                             ui.end_row();
-                            ui.label("リプレイバッファの最大時間");
+                            ui.label("最大リプレイ時間");
                             ui.add(
                                 egui::DragValue::new(&mut p.replay_buffer_seconds)
                                     .range(1..=21600)
@@ -5302,10 +5306,10 @@ impl App {
                             ui.end_row();
                             ui.label("出力モード");
                             egui::ComboBox::from_id_salt("outmode")
-                                .selected_text(if p.output_mode == "Advanced" { "詳細" } else { "基本" })
+                                .selected_text(if p.output_mode == "Advanced" { "詳細設定" } else { "基本" })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut p.output_mode, "Simple".to_string(), "基本");
-                                    ui.selectable_value(&mut p.output_mode, "Advanced".to_string(), "詳細");
+                                    ui.selectable_value(&mut p.output_mode, "Advanced".to_string(), "詳細設定");
                                 });
                             ui.end_row();
                             if p.output_mode != "Advanced" {
@@ -5347,10 +5351,10 @@ impl App {
                                 ui.end_row();
                                 if p.ff.enabled {
                                     let f = &mut p.ff;
-                                    ui.label("FFmpeg 出力の種類");
+                                    ui.label("FFmpeg出力の種類");
                                     ui.horizontal(|ui| {
                                         ui.radio_value(&mut f.to_file, true, "ファイルに出力");
-                                        ui.radio_value(&mut f.to_file, false, "URL に出力");
+                                        ui.radio_value(&mut f.to_file, false, "URLに出力");
                                     });
                                     ui.end_row();
                                     if f.to_file {
@@ -5375,7 +5379,7 @@ impl App {
                                     ui.label("コンテナフォーマット");
                                     ui.add(egui::TextEdit::singleline(&mut f.format).desired_width(140.0).hint_text("既定 (拡張子から)"));
                                     ui.end_row();
-                                    ui.label("マルチプレクサー設定");
+                                    ui.label("マルチプレクサーの設定 (ある場合)");
                                     ui.add(egui::TextEdit::singleline(&mut f.mux_custom).desired_width(280.0).hint_text("key=value ..."));
                                     ui.end_row();
                                     ui.label("映像ビットレート");
@@ -5433,7 +5437,7 @@ impl App {
                                     }
                                 });
                                 ui.end_row();
-                                ui.label("録画ファイルの自動分割");
+                                ui.label("自動ファイル分割");
                                 ui.checkbox(&mut p.rec_split, "");
                                 ui.end_row();
                                 if p.rec_split {
