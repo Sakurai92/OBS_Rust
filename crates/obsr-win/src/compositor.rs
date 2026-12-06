@@ -37,6 +37,7 @@ cbuffer Item : register(b0) {
     float4 misc;     // x: 1 force opaque / 2 premultiplied, y: deinterlace mode, z: field (0 top / 1 bottom), w: HDR canvas multiplier
     float4 hdr0;     // x: HDR (scRGB) source, y: tonemap 0 default / 1 Reinhard / 2 maxRGB, z: SDR white / 80, w: input max / 80
     float4 hdr1;     // x: output max / 80, y: HDR canvas
+    float4 samp4;    // x: 2 bicubic / 3 lanczos (libobs bicubic_scale / lanczos_scale.effect)
 };
 // output conversion (libobs format_conversion.effect)
 cbuffer Conv : register(b1) {
@@ -145,6 +146,62 @@ float4 yadif(float2 here, float th, float tw) {
 
 // Port of libobs/data/deinterlace_*.effect (discard / retro / blend /
 // linear / yadif).
+// bicubic_scale.effect weight4 (B=0, C=0.75)
+float4 bc_weight4(float x) {
+    return float4(
+        ((-0.75 * x + 1.5) * x - 0.75) * x,
+        (1.25 * x - 2.25) * x * x + 1.0,
+        ((-1.25 * x + 1.5) * x + 0.75) * x,
+        (0.75 * x - 0.75) * x * x);
+}
+float4 sample_bicubic(float2 uv) {
+    float w, h;
+    tex.GetDimensions(w, h);
+    float2 dim = float2(w, h);
+    float2 pos = uv * dim;
+    float2 pos1 = floor(pos - 0.5) + 0.5;
+    float2 f = pos - pos1;
+    float4 rt = bc_weight4(f.x);
+    float4 ct = bc_weight4(f.y);
+    float4 acc = 0.0;
+    [unroll] for (int j = -1; j <= 2; j++) {
+        float4 row = 0.0;
+        [unroll] for (int k = -1; k <= 2; k++) {
+            float2 p = (pos1 + float2(k, j)) / dim;
+            row += tex.SampleLevel(samp, p, 0) * rt[k + 1];
+        }
+        acc += row * ct[j + 1];
+    }
+    return acc;
+}
+// lanczos_scale.effect (a = 3, 6x6 taps)
+float lz_w(float x) {
+    x = abs(x);
+    if (x < 0.00001) return 1.0;
+    if (x >= 3.0) return 0.0;
+    float px = 3.14159265 * x;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+float4 sample_lanczos(float2 uv) {
+    float w, h;
+    tex.GetDimensions(w, h);
+    float2 dim = float2(w, h);
+    float2 pos = uv * dim;
+    float2 pos1 = floor(pos - 0.5) + 0.5;
+    float2 f = pos - pos1;
+    float4 acc = 0.0;
+    float tw = 0.0;
+    [unroll] for (int j = -2; j <= 3; j++) {
+        float wy = lz_w(f.y - j);
+        [unroll] for (int k = -2; k <= 3; k++) {
+            float wt = lz_w(f.x - k) * wy;
+            acc += tex.SampleLevel(samp, (pos1 + float2(k, j)) / dim, 0) * wt;
+            tw += wt;
+        }
+    }
+    return acc / max(tw, 0.00001);
+}
+
 float4 deint(float2 uv) {
     uint w, h;
     tex.GetDimensions(w, h);
@@ -240,7 +297,11 @@ float4 ps_item(VOut i) : SV_Target {
         x = (1.0 - hdr1.w) * (x * x * x * x * x) + hdr1.w * x;
         uv.x = uvrect.x + (x * 0.5 + 0.5) * w;
     }
-    float4 c = textured ? (misc.y > 0.5 ? deint(uv) : tex.Sample(samp, uv)) : color;
+    float4 c = !textured ? color
+        : misc.y > 0.5 ? deint(uv)
+        : samp4.x > 2.5 ? sample_lanczos(uv)
+        : samp4.x > 1.5 ? sample_bicubic(uv)
+        : tex.Sample(samp, uv);
     if (textured && misc.x > 1.5)
         c.rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; // premultiplied layer
     else if (textured && misc.x > 0.5)
@@ -357,6 +418,7 @@ struct ItemCb {
     misc: [f32; 4],
     hdr0: [f32; 4],
     hdr1: [f32; 4],
+    samp4: [f32; 4],
 }
 
 /// One filter pass (obs_source_process_filter): rendered into its own
@@ -1044,6 +1106,11 @@ impl Compositor {
             &self.point
         } else {
             &self.linear
+        };
+        cbd.samp4[0] = match it.filter {
+            ScaleFilter::Bicubic => 2.0,
+            ScaleFilter::Lanczos => 3.0,
+            _ => 0.0,
         };
         unsafe {
             ctx.UpdateSubresource(&self.cb, 0, None, &cbd as *const _ as _, 0, 0);

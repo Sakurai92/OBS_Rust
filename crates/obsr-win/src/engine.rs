@@ -1211,6 +1211,9 @@ fn flatten(
         // scale_filter draws with its own sampling (point stays point)
         let filter = match scaled.map(|_| effect_sampling) {
             Some(0) => ScaleFilter::Point,
+            Some(2) => ScaleFilter::Bicubic,
+            Some(3) => ScaleFilter::Lanczos,
+            Some(4) => ScaleFilter::Area,
             Some(_) => ScaleFilter::Bilinear,
             None => it.scale_filter,
         };
