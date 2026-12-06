@@ -76,9 +76,10 @@ impl FfmpegVideoIn {
 
     /// With an optional video filter (e.g. deinterlacing).
     pub fn start_vf(ffmpeg: &Path, input: &[String], vf: Option<&str>) -> std::io::Result<Self> {
+        let (input, _) = split_track(input);
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "info", "-nostdin"])
-            .args(input)
+            .args(&input)
             .args(["-map", "0:v:0"]);
         if let Some(vf) = vf {
             cmd.args(["-vf", vf]);
@@ -167,6 +168,26 @@ impl Drop for FfmpegVideoIn {
     }
 }
 
+/// Marker carrying the audio stream index (vlc-video "Audio Track") among
+/// the input arguments.
+const TRACK_MARK: &str = "\u{2}atrack=";
+
+fn split_track(input: &[String]) -> (Vec<String>, u32) {
+    let mut t = 0;
+    let v = input
+        .iter()
+        .filter(|a| match a.strip_prefix(TRACK_MARK) {
+            Some(n) => {
+                t = n.parse().unwrap_or(0);
+                false
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    (v, t)
+}
+
 /// Audio decode: interleaved f32 at `rate`/`channels`, delivered as planar.
 pub struct FfmpegAudioIn {
     child: Child,
@@ -181,10 +202,12 @@ impl FfmpegAudioIn {
         channels: usize,
         mut sink: Box<dyn FnMut(u64, &[&[f32]]) + Send>,
     ) -> std::io::Result<Self> {
+        let (input, track) = split_track(input);
+        let map = format!("0:a:{track}?");
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-            .args(input)
-            .args(["-map", "0:a:0?", "-vn", "-f", "f32le"])
+            .args(&input)
+            .args(["-map", map.as_str(), "-vn", "-f", "f32le"])
             .args([
                 "-ar",
                 &rate.to_string(),
@@ -306,6 +329,10 @@ pub fn input_args(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> O
                 "-i".into(),
                 list.to_string_lossy().into_owned(),
             ]);
+            let track = s.get("track").and_then(|v| v.as_i64()).unwrap_or(1).max(1) - 1;
+            if track > 0 {
+                a.push(format!("{TRACK_MARK}{track}"));
+            }
             Some(a)
         }
         "dshow_input" => {

@@ -362,6 +362,19 @@ impl EngineHandle {
                 } else {
                     format!("{}/{}", p.stream_server.trim_end_matches('/'), p.stream_key)
                 };
+                // rtmp_custom "Use authentication": rtmp://user:pass@host/app
+                let url = if p.stream_service_type == "rtmp_custom"
+                    && p.stream_use_auth
+                    && !p.stream_username.is_empty()
+                    && url.starts_with("rtmp")
+                {
+                    match url.split_once("://") {
+                        Some((sch, rest)) => format!("{sch}://{}:{}@{rest}", p.stream_username, p.stream_password),
+                        None => url,
+                    }
+                } else {
+                    url
+                };
                 if p.stream_service_type == "whip_custom" {
                     (
                         Target::Whip {
@@ -1880,10 +1893,16 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     // win-dshow keeps the device open while the source exists
                     // unless "Deactivate when not showing" is checked
                     for s in &c.sources {
-                        if s.id == "dshow_input"
-                            && !s
-                                .setting_bool("deactivate_when_not_showing")
-                                .unwrap_or(false)
+                        // vlc-video "Visibility Behavior": always_play keeps
+                        // playing while hidden; pause_unpause keeps the reader
+                        // (and its position) instead of restarting on show
+                        let vlc_keep = s.id == "vlc_source"
+                            && s.setting_str("playback_behavior").unwrap_or("stop_restart") != "stop_restart";
+                        if (vlc_keep
+                            || s.id == "dshow_input"
+                                && !s
+                                    .setting_bool("deactivate_when_not_showing")
+                                    .unwrap_or(false))
                             && !list.iter().any(|x| x.name == s.name)
                         {
                             list.push(s.clone());
@@ -1929,6 +1948,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                                         path,
                                         looping.to_string(),
                                         speed.to_string(),
+                                        // ffmpeg_source "YUV Color Range"
+                                        s.settings.get("color_range").and_then(|v| v.as_i64()).unwrap_or(0).to_string(),
                                     ],
                                 ));
                             }
@@ -1979,6 +2000,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                             &args[1],
                             args[2] == "true",
                             args.get(3).and_then(|v| v.parse().ok()).unwrap_or(100),
+                            args.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
                             shared.media_ctl(name),
                         ) {
                             Ok(v) => Some(crate::mf_capture::VideoIn::Media(v)),

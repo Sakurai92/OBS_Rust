@@ -350,6 +350,7 @@ impl MfMediaVideo {
         path: &str,
         looping: bool,
         speed: u32,
+        range: i64,
         ctl: Arc<MediaCtl>,
     ) -> Result<Self, String> {
         let frame = Arc::new(Mutex::new(None));
@@ -364,8 +365,21 @@ impl MfMediaVideo {
                 let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
                 let out = unsafe { MFCreateMediaType()? };
                 unsafe {
+                    // color_range 1 partial / 2 full: override the decoder's
+                    // nominal range before RGB conversion
+                    if range == 1 || range == 2 {
+                        if let Ok(native) = r.GetNativeMediaType(stream, 0) {
+                            let v = if range == 1 { MFNominalRange_16_235 } else { MFNominalRange_0_255 };
+                            let _ = native.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, v.0 as u32);
+                            let _ = r.SetCurrentMediaType(stream, None, &native);
+                        }
+                    }
                     out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                     out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+                    if range == 1 || range == 2 {
+                        let v = if range == 1 { MFNominalRange_16_235 } else { MFNominalRange_0_255 };
+                        let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, v.0 as u32);
+                    }
                     r.SetCurrentMediaType(stream, None, &out)?;
                 }
                 Ok(r)
@@ -712,6 +726,6 @@ mod tests {
 
     #[test]
     fn rejects_missing_file() {
-        assert!(MfMediaVideo::start("C:\\nope\\missing.mp4", false, 100, MediaCtl::new()).is_err());
+        assert!(MfMediaVideo::start("C:\\nope\\missing.mp4", false, 100, 0, MediaCtl::new()).is_err());
     }
 }

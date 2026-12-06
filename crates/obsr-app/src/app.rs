@@ -5258,6 +5258,21 @@ impl App {
                                 ui.data_mut(|d| d.insert_temp(id, show));
                             }
                             ui.end_row();
+                            if p.stream_service_type == "rtmp_custom" {
+                                // OBSBasicSettings useAuth / authUsername / authPw
+                                ui.label("");
+                                ui.checkbox(&mut p.stream_use_auth, "認証を使用する");
+                                ui.end_row();
+                                if p.stream_use_auth {
+                                    ui.label("ユーザー名");
+                                    ui.add(egui::TextEdit::singleline(&mut p.stream_username).desired_width(320.0))
+                                        .on_hover_text("RIST: srp_ユーザー名 を入力します。\nRTMP: ユーザー名 を入力します。\nSRT: 使用しません。");
+                                    ui.end_row();
+                                    ui.label("パスワード");
+                                    ui.add(egui::TextEdit::singleline(&mut p.stream_password).password(true).desired_width(320.0));
+                                    ui.end_row();
+                                }
+                            }
                             if p.stream_service_type == "rtmp_common"
                                 && youtube::is_youtube(&p.stream_service_name)
                             {
@@ -6469,18 +6484,28 @@ fn hotkeys_tab(
             d.capturing = None;
         }
     }
-    // OBS: "フィルター" (action / source name) and "キーで検索"
+    // OBSBasicSettings hotkeyFilterSearch ("絞り込み": action / source name)
+    // and hotkeyFilterInput ("ホットキーで絞り込み": the bound key)
     let fid = egui::Id::NULL.with("obsr_hk_filter");
+    let kid = egui::Id::NULL.with("obsr_hk_filter_key");
     let mut filter: String = ui.data(|x| x.get_temp(fid)).unwrap_or_default();
+    let mut kfilter: String = ui.data(|x| x.get_temp(kid)).unwrap_or_default();
     ui.horizontal(|ui| {
-        ui.label("フィルター");
-        ui.add(egui::TextEdit::singleline(&mut filter).desired_width(240.0).hint_text("操作名・ソース名・キー"));
-        if ui.small_button("✖").clicked() {
+        ui.label("絞り込み");
+        ui.add(egui::TextEdit::singleline(&mut filter).desired_width(200.0));
+        ui.label("ホットキーで絞り込み");
+        ui.add(egui::TextEdit::singleline(&mut kfilter).desired_width(140.0));
+        if ui.button("リセット").clicked() {
             filter.clear();
+            kfilter.clear();
         }
     });
-    ui.data_mut(|x| x.insert_temp(fid, filter.clone()));
+    ui.data_mut(|x| {
+        x.insert_temp(fid, filter.clone());
+        x.insert_temp(kid, kfilter.clone());
+    });
     let filter = filter.to_lowercase();
+    let kfilter = kfilter.to_lowercase();
     let row = |ui: &mut egui::Ui,
                d: &mut SettingsDraft,
                target: &str,
@@ -6488,12 +6513,12 @@ fn hotkeys_tab(
                label: &str,
                cur: Vec<KeyCombo>|
      -> bool {
-        if !filter.is_empty() {
+        if !filter.is_empty() && !label.to_lowercase().contains(&filter) && !target.to_lowercase().contains(&filter) {
+            return false;
+        }
+        if !kfilter.is_empty() {
             let keys = cur.iter().map(|k| k.label()).collect::<Vec<_>>().join(" ").to_lowercase();
-            if !label.to_lowercase().contains(&filter)
-                && !target.to_lowercase().contains(&filter)
-                && !keys.contains(&filter)
-            {
+            if !keys.contains(&kfilter) {
                 return false;
             }
         }

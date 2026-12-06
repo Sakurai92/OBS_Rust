@@ -182,7 +182,12 @@ impl Paths {
         } else {
             serde_json::json!({
                 "type": "rtmp_custom",
-                "settings": {"server": p.stream_server, "key": p.stream_key, "use_auth": false}
+                "settings": if p.stream_use_auth {
+                    serde_json::json!({"server": p.stream_server, "key": p.stream_key, "use_auth": true,
+                        "username": p.stream_username, "password": p.stream_password})
+                } else {
+                    serde_json::json!({"server": p.stream_server, "key": p.stream_key, "use_auth": false})
+                }
             })
         };
         std::fs::write(

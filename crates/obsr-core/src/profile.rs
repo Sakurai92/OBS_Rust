@@ -108,6 +108,10 @@ pub struct Profile {
     pub replay_buffer_mb: u32,
     pub stream_server: String,
     pub stream_key: String,
+    /// service.json rtmp_custom "use_auth" / "username" / "password"
+    pub stream_use_auth: bool,
+    pub stream_username: String,
+    pub stream_password: String,
     /// service.json "type": rtmp_common, rtmp_custom or whip_custom
     pub stream_service_type: String,
     /// rtmp_common: service name (settings.service)
@@ -340,6 +344,9 @@ impl Default for Profile {
             replay_buffer_mb: 512,
             stream_server: String::new(),
             stream_key: String::new(),
+            stream_use_auth: false,
+            stream_username: String::new(),
+            stream_password: String::new(),
             filename_format: DEFAULT_FILENAME_FORMAT.into(),
             overwrite_if_exists: false,
             replay_prefix: "Replay".into(),
@@ -754,6 +761,10 @@ impl Profile {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            let sv = |k: &str| svc.pointer(&format!("/settings/{k}")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            p.stream_use_auth = svc.pointer("/settings/use_auth").and_then(|x| x.as_bool()).unwrap_or(false);
+            p.stream_username = sv("username");
+            p.stream_password = sv("password");
         }
         p
     }
