@@ -632,6 +632,11 @@ pub mod dbr {
 /// (bind IP, low latency, IP family: 0 both / 4 IPv4 only / 6 IPv6 only)
 pub static NETWORK: Mutex<(Option<std::net::IpAddr>, bool, u8)> = Mutex::new((None, false, 0));
 
+/// Advanced > Network "Enable network optimizations" (NewSocketLoopEnable).
+/// OBS' Windows socket loop sizes SO_SNDBUF from the ideal send backlog;
+/// a large send buffer is used here instead.
+pub static NEW_SOCKET_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn ip_family_code(s: &str) -> u8 {
     match s {
         "IPv4 Only" => 4,
@@ -662,6 +667,8 @@ fn tcp_connect(host: &str, port: u16) -> io::Result<TcpStream> {
         if low_latency {
             // small send buffer so congestion is seen (and frames dropped) early
             let _ = sock.set_send_buffer_size(64 * 1024);
+        } else if NEW_SOCKET_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
         }
         match sock.connect_timeout(&addr.into(), Duration::from_secs(10)) {
             Ok(()) => return Ok(sock.into()),

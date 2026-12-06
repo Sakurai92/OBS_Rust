@@ -953,6 +953,7 @@ impl App {
                 p.low_latency,
                 obsr_core::rtmp::ip_family_code(&p.ip_family),
             );
+            obsr_core::rtmp::NEW_SOCKET_LOOP.store(p.new_socket_loop, std::sync::atomic::Ordering::Relaxed);
             obsr_core::rtmp::dbr::ENABLED
                 .store(p.dynamic_bitrate, std::sync::atomic::Ordering::Relaxed);
         }
@@ -5139,7 +5140,8 @@ impl App {
                                         });
                                 });
                                 ui.checkbox(&mut p.dynamic_bitrate, "輻輳を管理するためにビットレートを動的に変更する (ベータ版)");
-                                ui.checkbox(&mut p.low_latency, "TCPペーシングを有効にする");
+                                ui.checkbox(&mut p.new_socket_loop, "ネットワークの最適化を有効にする");
+                                ui.checkbox(&mut p.low_latency, "TCPペーシングを有効にする").on_hover_text("遅延の影響を受けやすいネットワーク上の他のアプリケーションに対応するため、RTMP出力の伝送速度を制限します。\n接続が不安定な場合、コマ落ちするリスクを高めることがあります。");
                             });
                             ui.end_row();
                         }
@@ -5459,6 +5461,9 @@ impl App {
                                 ui.end_row();
                                 if p.ff.enabled {
                                     let f = &mut p.ff;
+                                    ui.label("");
+                                    ui.colored_label(Color32::YELLOW, "カスタム出力 (FFmpeg) は保護機能なしで提供されています。\n録画種別 \"標準\" の使用を検討してください。");
+                                    ui.end_row();
                                     ui.label("FFmpeg出力の種類");
                                     ui.horizontal(|ui| {
                                         ui.radio_value(&mut f.to_file, true, "ファイルに出力");
@@ -5480,7 +5485,7 @@ impl App {
                                         ui.add(egui::TextEdit::singleline(&mut f.extension).desired_width(80.0));
                                         ui.end_row();
                                     } else {
-                                        ui.label("URL");
+                                        ui.label("ファイルパス または URL");
                                         ui.add(egui::TextEdit::singleline(&mut f.url).desired_width(280.0));
                                         ui.end_row();
                                     }
@@ -5499,7 +5504,7 @@ impl App {
                                     ui.label("映像エンコーダ");
                                     ui.add(egui::TextEdit::singleline(&mut f.vencoder).desired_width(160.0).hint_text("libx264 / h264_nvenc ..."));
                                     ui.end_row();
-                                    ui.label("映像エンコーダ設定");
+                                    ui.label("映像エンコーダ設定 (ある場合)");
                                     ui.add(egui::TextEdit::singleline(&mut f.vcustom).desired_width(280.0).hint_text("key=value ..."));
                                     ui.end_row();
                                     ui.label("音声ビットレート");
@@ -5508,7 +5513,7 @@ impl App {
                                     ui.label("音声エンコーダ");
                                     ui.add(egui::TextEdit::singleline(&mut f.aencoder).desired_width(160.0).hint_text("aac / libopus ..."));
                                     ui.end_row();
-                                    ui.label("音声エンコーダ設定");
+                                    ui.label("音声エンコーダ設定 (ある場合)");
                                     ui.add(egui::TextEdit::singleline(&mut f.acustom).desired_width(280.0).hint_text("key=value ..."));
                                     ui.end_row();
                                 }
