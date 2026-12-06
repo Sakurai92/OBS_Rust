@@ -84,8 +84,11 @@ pub struct VideoEffect {
     /// uv scroll per second (texture widths per second)
     pub scroll: [f32; 2],
     pub scroll_limit: bool,
+    /// scroll_filter "loop" (false: no wrap, the image moves out)
+    pub scroll_loop: bool,
     pub extra_crop: Crop,
-    /// mask_filter(_v2): (image path, 0 = alpha mask, 1 = color mask, color rgba)
+    /// mask_filter(_v2): (image path, 0 alpha mask / 1 color mask / 2 multiply /
+    /// 3 add / 4 subtract, color rgba)
     pub mask: Option<(String, u8, [f32; 4])>,
     /// clut_filter: (LUT image path, amount)
     pub clut: Option<(String, f32)>,
@@ -116,6 +119,7 @@ impl Default for VideoEffect {
             sharpness: 0.0,
             scroll: [0.0; 2],
             scroll_limit: false,
+            scroll_loop: true,
             extra_crop: Crop::default(),
             mask: None,
             clut: None,
@@ -327,7 +331,18 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                 let w = src_w.max(1) as f32;
                 let h = src_h.max(1) as f32;
                 e.scroll = [num(s, "speed_x", 0.0) / w, num(s, "speed_y", 0.0) / h];
-                e.scroll_limit = boolean(s, "limit_size", false);
+                // limit_cx / limit_cy: a cx x cy window of the scrolled image
+                // (shown by cropping; a window larger than the source is not tiled)
+                e.scroll_limit = boolean(s, "limit_cx", false) || boolean(s, "limit_cy", false);
+                if boolean(s, "limit_cx", false) {
+                    let cx = int(s, "cx", 100).clamp(1, 8192) as u32;
+                    e.extra_crop.right += src_w.saturating_sub(cx);
+                }
+                if boolean(s, "limit_cy", false) {
+                    let cy = int(s, "cy", 100).clamp(1, 8192) as u32;
+                    e.extra_crop.bottom += src_h.saturating_sub(cy);
+                }
+                e.scroll_loop = boolean(s, "loop", true);
             }
             "mask_filter" | "mask_filter_v2" => {
                 let path = s.get("image_path").and_then(|v| v.as_str()).unwrap_or("");
@@ -342,7 +357,13 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                         // v1 opacity is 0..100
                         c[3] = (num(s, "opacity", 100.0) / 100.0).min(1.0);
                     }
-                    let kind = if ty.contains("alpha") { 0 } else { 1 };
+                    let kind = match ty {
+                        t if t.contains("mask_alpha") => 0,
+                        t if t.contains("blend_mul") => 2,
+                        t if t.contains("blend_add") => 3,
+                        t if t.contains("blend_sub") => 4,
+                        _ => 1,
+                    };
                     e.mask = Some((path.to_string(), kind, c));
                 }
             }
@@ -363,12 +384,21 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                 }
             }
             "hdr_tonemap_filter" => {
-                e.tonemap = Some((
-                    int(s, "transform", 0).clamp(0, 1) as u8,
-                    num(s, "sdr_white_level", 300.0),
-                    num(s, "hdr_input_maximum", 4000.0),
-                    num(s, "hdr_output_maximum", 1000.0),
-                ));
+                // hdr-tonemap-filter.c: 0 SDR Reinhard / 1 HDR maxRGB /
+                // 2 SDR maxRGB (sdr_input/output_maximum_nits)
+                let t = int(s, "transform", 0).clamp(0, 2) as u8;
+                let (inm, outm) = if t == 2 {
+                    (
+                        num(s, "sdr_input_maximum_nits", 1000.0),
+                        num(s, "sdr_output_maximum_nits", 300.0),
+                    )
+                } else {
+                    (
+                        num(s, "hdr_input_maximum_nits", 4000.0),
+                        num(s, "hdr_output_maximum_nits", 1000.0),
+                    )
+                };
+                e.tonemap = Some((t, num(s, "sdr_white_level_nits", 300.0), inm, outm));
             }
             "gpu_delay" => {
                 e.delay_ms = int(s, "delay_ms", 0).clamp(0, 500) as u32;

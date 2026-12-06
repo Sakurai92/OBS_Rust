@@ -23,8 +23,12 @@ enum P {
     ),
     /// key, label (image file path)
     Path(&'static str, &'static str),
-    /// key, label (free text)
-    Text(&'static str, &'static str),
+    /// integer list: key, label, options, default
+    IChoice(&'static str, &'static str, &'static [(i64, &'static str)], i64),
+    /// editable list: key, label, suggestions, default
+    Combo(&'static str, &'static str, &'static [&'static str], &'static str),
+    /// OBS_TEXT_INFO
+    Info(&'static str),
 }
 
 pub struct Spec {
@@ -38,7 +42,7 @@ const KEY_TYPES: &[(&str, &str)] = &[
     ("green", "緑"),
     ("blue", "青"),
     ("magenta", "マゼンタ"),
-    ("custom", "カスタム"),
+    ("custom", "カスタム色"),
 ];
 
 pub const SPECS: &[Spec] = &[
@@ -53,11 +57,11 @@ pub const SPECS: &[Spec] = &[
         label: "ノイズゲート",
         audio: true,
         props: &[
-            P::Num("close_threshold", "閉じる閾値 (dB)", -96.0, 0.0, -32.0, 1.0),
-            P::Num("open_threshold", "開く閾値 (dB)", -96.0, 0.0, -26.0, 1.0),
-            P::Int("attack_time", "アタックタイム (ms)", 0, 10000, 25),
-            P::Int("hold_time", "ホールドタイム (ms)", 0, 10000, 200),
-            P::Int("release_time", "リリースタイム (ms)", 0, 10000, 150),
+            P::Num("close_threshold", "閉鎖しきい値 (dB)", -96.0, 0.0, -32.0, 1.0),
+            P::Num("open_threshold", "開放しきい値 (dB)", -96.0, 0.0, -26.0, 1.0),
+            P::Int("attack_time", "動作開始時間 (ms)", 0, 10000, 25),
+            P::Int("hold_time", "保持時間 (ms)", 0, 10000, 200),
+            P::Int("release_time", "解除時間 (ms)", 0, 10000, 150),
         ],
     },
     Spec {
@@ -65,8 +69,8 @@ pub const SPECS: &[Spec] = &[
         label: "コンプレッサー",
         audio: true,
         props: &[
-            P::Num("ratio", "比率 (X:1)", 1.0, 32.0, 10.0, 0.5),
-            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -18.0, 0.1),
+            P::Num("ratio", "比率 (:1)", 1.0, 32.0, 10.0, 0.5),
+            P::Num("threshold", "しきい値 (dB)", -60.0, 0.0, -18.0, 0.1),
             P::Int("attack_time", "アタックタイム (ms)", 1, 500, 6),
             P::Int("release_time", "リリースタイム (ms)", 1, 1000, 60),
             P::Num("output_gain", "出力ゲイン (dB)", -32.0, 32.0, 0.0, 0.1),
@@ -77,7 +81,7 @@ pub const SPECS: &[Spec] = &[
         label: "リミッター",
         audio: true,
         props: &[
-            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -6.0, 0.1),
+            P::Num("threshold", "しきい値 (dB)", -60.0, 0.0, -6.0, 0.1),
             P::Int("release_time", "リリースタイム (ms)", 1, 1000, 60),
         ],
     },
@@ -86,8 +90,14 @@ pub const SPECS: &[Spec] = &[
         label: "エキスパンダー",
         audio: true,
         props: &[
-            P::Num("ratio", "比率 (X:1)", 1.0, 20.0, 2.0, 0.1),
-            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -40.0, 0.1),
+            P::Choice(
+                "presets",
+                "プリセット",
+                &[("expander", "エキスパンダー"), ("gate", "ゲート")],
+                "expander",
+            ),
+            P::Num("ratio", "比率 (:1)", 1.0, 20.0, 2.0, 0.1),
+            P::Num("threshold", "しきい値 (dB)", -60.0, 0.0, -40.0, 0.1),
             P::Int("attack_time", "アタックタイム (ms)", 1, 100, 10),
             P::Int("release_time", "リリースタイム (ms)", 1, 1000, 50),
             P::Num("output_gain", "出力ゲイン (dB)", -32.0, 32.0, 0.0, 0.1),
@@ -104,12 +114,12 @@ pub const SPECS: &[Spec] = &[
         label: "アップワードコンプレッサー",
         audio: true,
         props: &[
-            P::Num("ratio", "比率 (X:1)", 0.0, 1.0, 0.5, 0.01),
-            P::Num("threshold", "閾値 (dB)", -60.0, 0.0, -20.0, 0.1),
+            P::Num("ratio", "比率 (:1)", 0.0, 1.0, 0.5, 0.01),
+            P::Num("threshold", "しきい値 (dB)", -60.0, 0.0, -20.0, 0.1),
             P::Int("attack_time", "アタックタイム (ms)", 1, 100, 10),
             P::Int("release_time", "リリースタイム (ms)", 1, 1000, 50),
             P::Num("output_gain", "出力ゲイン (dB)", -32.0, 32.0, 0.0, 0.1),
-            P::Num("knee_width", "ニー幅 (dB)", 0.0, 20.0, 10.0, 1.0),
+            P::Num("knee_width", "ニー (Knee) (dB)", 0.0, 20.0, 10.0, 1.0),
         ],
     },
     Spec {
@@ -117,14 +127,14 @@ pub const SPECS: &[Spec] = &[
         label: "3バンドイコライザー",
         audio: true,
         props: &[
-            P::Num("low", "低音 (dB)", -20.0, 20.0, 0.0, 0.1),
-            P::Num("mid", "中音 (dB)", -20.0, 20.0, 0.0, 0.1),
-            P::Num("high", "高音 (dB)", -20.0, 20.0, 0.0, 0.1),
+            P::Num("low", "低 (dB)", -20.0, 20.0, 0.0, 0.1),
+            P::Num("mid", "中 (dB)", -20.0, 20.0, 0.0, 0.1),
+            P::Num("high", "高 (dB)", -20.0, 20.0, 0.0, 0.1),
         ],
     },
     Spec {
         id: "invert_polarity_filter",
-        label: "極性反転",
+        label: "極性を反転する",
         audio: true,
         props: &[],
     },
@@ -137,23 +147,23 @@ pub const SPECS: &[Spec] = &[
                 "method",
                 "方式",
                 &[
-                    ("speex", "Speex (低CPU, 低品質)"),
-                    ("rnnoise", "RNNoise (高品質, 高CPU)"),
+                    ("speex", "Speex (CPU使用率低め、低品質)"),
+                    ("rnnoise", "RNNoise (高品質、CPU使用率高め)"),
                     ("denoiser", "NVIDIA ノイズ除去"),
                     ("dereverb", "NVIDIA 室内エコー除去"),
                     ("dereverb_denoiser", "NVIDIA ノイズ除去 + 室内エコー除去"),
                 ],
                 "rnnoise",
             ),
-            P::Int("suppress_level", "抑制レベル (dB, Speex)", -60, 0, -30),
-            P::Num("intensity", "強度 (NVIDIA)", 0.0, 1.0, 1.0, 0.01),
+            P::Int("suppress_level", "抑制レベル (dB)", -60, 0, -30),
+            P::Num("intensity", "抑制強度", 0.0, 1.0, 1.0, 0.01),
         ],
     },
     Spec {
         id: "async_delay_filter",
-        label: "映像/音声の遅延（非同期）",
+        label: "映像の遅延 (非同期)",
         audio: true,
-        props: &[P::Int("delay_ms", "遅延 (ms)", 0, 20000, 0)],
+        props: &[P::Int("delay_ms", "遅延時間 (ms)", 0, 20000, 0)],
     },
     Spec {
         id: "color_filter_v2",
@@ -162,12 +172,12 @@ pub const SPECS: &[Spec] = &[
         props: &[
             P::Num("gamma", "ガンマ", -3.0, 3.0, 0.0, 0.01),
             P::Num("contrast", "コントラスト", -4.0, 4.0, 0.0, 0.01),
-            P::Num("brightness", "明るさ", -1.0, 1.0, 0.0, 0.0001),
+            P::Num("brightness", "輝度", -1.0, 1.0, 0.0, 0.0001),
             P::Num("saturation", "彩度", -1.0, 5.0, 0.0, 0.01),
             P::Num("hue_shift", "色相シフト", -180.0, 180.0, 0.0, 0.01),
             P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.0001),
-            P::Color("color_multiply", "乗算する色", 0x00FFFFFF),
-            P::Color("color_add", "加算する色", 0x00000000),
+            P::Color("color_multiply", "色の乗算", 0x00FFFFFF),
+            P::Color("color_add", "色の加算", 0x00000000),
         ],
     },
     Spec {
@@ -175,7 +185,7 @@ pub const SPECS: &[Spec] = &[
         label: "クロマキー",
         audio: false,
         props: &[
-            P::Choice("key_color_type", "キーの色の種類", KEY_TYPES, "green"),
+            P::Choice("key_color_type", "色キーの種類", KEY_TYPES, "green"),
             P::Color("key_color", "キーの色", 0x00FF00),
             P::Int("similarity", "類似性 (1-1000)", 1, 1000, 400),
             P::Int("smoothness", "滑らかさ (1-1000)", 1, 1000, 80),
@@ -190,13 +200,13 @@ pub const SPECS: &[Spec] = &[
         props: &[
             P::Choice(
                 "key_color_type",
-                "キーの色の種類",
+                "色キーの種類",
                 &[
                     ("green", "緑"),
                     ("blue", "青"),
                     ("red", "赤"),
                     ("magenta", "マゼンタ"),
-                    ("custom", "カスタム"),
+                    ("custom", "カスタム色"),
                 ],
                 "green",
             ),
@@ -208,13 +218,13 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         id: "luma_key_filter_v2",
-        label: "ルマキー",
+        label: "ルミナンスキー",
         audio: false,
         props: &[
             P::Num("luma_max", "最大輝度", 0.0, 1.0, 1.0, 0.0001),
-            P::Num("luma_max_smooth", "最大輝度の平滑化", 0.0, 1.0, 0.0, 0.0001),
+            P::Num("luma_max_smooth", "最大輝度グラデーション", 0.0, 1.0, 0.0, 0.0001),
             P::Num("luma_min", "最小輝度", 0.0, 1.0, 0.0, 0.0001),
-            P::Num("luma_min_smooth", "最小輝度の平滑化", 0.0, 1.0, 0.0, 0.0001),
+            P::Num("luma_min_smooth", "最小輝度グラデーション", 0.0, 1.0, 0.0, 0.0001),
         ],
     },
     Spec {
@@ -230,33 +240,39 @@ pub const SPECS: &[Spec] = &[
         props: &[
             P::Num("speed_x", "水平速度", -500.0, 500.0, 0.0, 1.0),
             P::Num("speed_y", "垂直速度", -500.0, 500.0, 0.0, 1.0),
+            P::Bool("limit_cx", "幅を制限する", false),
+            P::Int("cx", "幅", 1, 8192, 100),
+            P::Bool("limit_cy", "高さを制限する", false),
+            P::Int("cy", "高さ", 1, 8192, 100),
+            P::Bool("loop", "ループ (繰り返し)", true),
         ],
     },
     Spec {
         id: "mask_filter_v2",
-        label: "イメージマスク/ブレンド",
+        label: "イメージ マスク/ブレンド",
         audio: false,
         props: &[
             P::Choice(
                 "type",
-                "種類",
+                "種別",
                 &[
-                    (
-                        "mask_alpha_filter.effect",
-                        "アルファマスク (アルファチャンネル)",
-                    ),
-                    ("mask_color_filter.effect", "アルファマスク (色チャンネル)"),
+                    ("mask_color_filter.effect", "アルファマスク (カラーチャンネル)"),
+                    ("mask_alpha_filter.effect", "アルファマスク (アルファチャンネル)"),
+                    ("blend_mul_filter.effect", "合成 (乗算)"),
+                    ("blend_add_filter.effect", "合成 (加算)"),
+                    ("blend_sub_filter.effect", "合成 (減算)"),
                 ],
                 "mask_color_filter.effect",
             ),
             P::Path("image_path", "パス"),
             P::Color("color", "色", 0xFFFFFFFF),
-            P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.01),
+            P::Num("opacity", "不透明度", 0.0, 1.0, 1.0, 0.0001),
+            P::Bool("stretch", "画像を拡大 (アスペクト比を破棄)", false),
         ],
     },
     Spec {
         id: "clut_filter",
-        label: "LUTを適用",
+        label: "LUT を適用",
         audio: false,
         props: &[
             P::Path("image_path", "パス"),
@@ -267,7 +283,31 @@ pub const SPECS: &[Spec] = &[
         id: "scale_filter",
         label: "スケーリング/アスペクト比",
         audio: false,
-        props: &[P::Text("resolution", "解像度 (例: 1280x720)")],
+        props: &[
+            P::Choice(
+                "sampling",
+                "スケールフィルタ",
+                &[
+                    ("point", "ポイント"),
+                    ("bilinear", "バイリニア"),
+                    ("bicubic", "バイキュービック"),
+                    ("lanczos", "ランチョス"),
+                    ("area", "エリア"),
+                ],
+                "bicubic",
+            ),
+            P::Combo(
+                "resolution",
+                "解像度",
+                &[
+                    "未設定", "基本 (キャンバス) 解像度", "16:9", "16:10", "4:3", "1:1",
+                    "1920x1080", "1600x900", "1280x720", "1024x768", "960x540", "800x600",
+                    "640x480", "640x360", "320x240",
+                ],
+                "未設定",
+            ),
+            P::Bool("undistort", "超広角からスケーリングするときに画像の中心を歪めない", false),
+        ],
     },
     Spec {
         id: "vst_filter",
@@ -279,39 +319,25 @@ pub const SPECS: &[Spec] = &[
         id: "gpu_delay",
         label: "レンダリング遅延",
         audio: false,
-        props: &[P::Int("delay_ms", "遅延 (ミリ秒)", 0, 500, 0)],
+        props: &[P::Int("delay_ms", "遅延時間 (ms)", 0, 500, 0)],
     },
     Spec {
         id: "hdr_tonemap_filter",
-        label: "HDR トーンマッピング (上書き)",
+        label: "HDRトーンマッピング (上書き)",
         audio: false,
         props: &[
-            P::Choice(
+            P::Info("OBSは HDR から SDR への トーンマッピング を自動的に実行します。 このフィルタは特定のソースに対してさらなる制御が必要な場合にのみ使用してください。\nこのフィルタは SDRソース には影響しません。"),
+            P::IChoice(
                 "transform",
-                "モード",
-                &[
-                    ("0", "SDR: Maxrgb"),
-                    ("1", "HDR: Maxrgb"),
-                    ("2", "SDR: Reinhard"),
-                ],
-                "0",
+                "トーン変換",
+                &[(0, "SDR: Reinhard"), (1, "HDR: Maxrgb"), (2, "SDR: Maxrgb")],
+                0,
             ),
-            P::Num(
-                "sdr_white_level_nits",
-                "SDR 白レベル (nits)",
-                80.0,
-                480.0,
-                300.0,
-                1.0,
-            ),
-            P::Num(
-                "hdr_input_maximum_nits",
-                "HDR 最大入力 (nits)",
-                5.0,
-                10000.0,
-                4000.0,
-                1.0,
-            ),
+            P::Int("sdr_white_level_nits", "SDR ホワイトレベル (nits)", 80, 480, 300),
+            P::Int("hdr_input_maximum_nits", "HDR 入力最大値 (nits)", 5, 10000, 4000),
+            P::Int("hdr_output_maximum_nits", "HDR 出力最大値 (nits)", 5, 10000, 1000),
+            P::Int("sdr_input_maximum_nits", "SDR 入力最大値 (nits)", 5, 10000, 1000),
+            P::Int("sdr_output_maximum_nits", "SDR 出力最大値 (nits)", 5, 10000, 300),
         ],
     },
     Spec {
@@ -324,8 +350,8 @@ pub const SPECS: &[Spec] = &[
             P::Int("top", "上", 0, 8192, 0),
             P::Int("right", "右", 0, 8192, 0),
             P::Int("bottom", "下", 0, 8192, 0),
-            P::Int("cx", "幅（相対的でない時）", 0, 8192, 0),
-            P::Int("cy", "高さ（相対的でない時）", 0, 8192, 0),
+            P::Int("cx", "幅", 0, 8192, 0),
+            P::Int("cy", "高さ", 0, 8192, 0),
         ],
     },
 ];
@@ -353,9 +379,77 @@ fn filters_mut<'a>(c: &'a mut SceneCollection, name: &str) -> Option<&'a mut Vec
         .map(|(_, s)| &mut s.filters)
 }
 
-fn props_ui(ui: &mut egui::Ui, props: &[P], s: &mut Map<String, Value>) {
+fn key_of(p: &P) -> &'static str {
+    match *p {
+        P::Num(k, ..) | P::Int(k, ..) | P::Bool(k, ..) | P::Color(k, ..) | P::Choice(k, ..) => k,
+        P::Path(k, _) | P::IChoice(k, ..) | P::Combo(k, ..) => k,
+        P::Info(_) => "",
+    }
+}
+
+/// The obs_property_set_modified_callback visibility rules of obs-filters.
+fn visible(id: &str, k: &str, s: &Map<String, Value>) -> bool {
+    let b = |k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+    let st = |k: &str, d: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+    match (id, k) {
+        ("chroma_key_filter_v2" | "chroma_key_filter" | "color_key_filter_v2" | "color_key_filter", "key_color") => {
+            st("key_color_type", "green") == "custom"
+        }
+        ("crop_filter", "right" | "bottom") => b("relative", true),
+        ("crop_filter", "cx" | "cy") => !b("relative", true),
+        ("scroll_filter", "cx") => b("limit_cx", false),
+        ("scroll_filter", "cy") => b("limit_cy", false),
+        ("hdr_tonemap_filter", _) => {
+            let t = s.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
+            match k {
+                "sdr_white_level_nits" | "hdr_input_maximum_nits" => t != 2,
+                "hdr_output_maximum_nits" => t == 1,
+                "sdr_input_maximum_nits" | "sdr_output_maximum_nits" => t == 2,
+                _ => true,
+            }
+        }
+        ("noise_suppress_filter_v2" | "noise_suppress_filter", "suppress_level") => st("method", "rnnoise") == "speex",
+        ("noise_suppress_filter_v2" | "noise_suppress_filter", "intensity") => !matches!(st("method", "rnnoise").as_str(), "speex" | "rnnoise"),
+        ("sdr_on_hdr_filter", "power") => st("gamma", "srgb") == "power",
+        _ => true,
+    }
+}
+
+fn props_ui(ui: &mut egui::Ui, id: &str, props: &[P], s: &mut Map<String, Value>) {
     for p in props {
+        if !visible(id, key_of(p), s) {
+            continue;
+        }
         ui.horizontal(|ui| match *p {
+            P::Info(t) => {
+                ui.label(t);
+            }
+            P::IChoice(k, l, opts, d) => {
+                let cur = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+                egui::ComboBox::from_label(l)
+                    .selected_text(opts.iter().find(|o| o.0 == cur).map(|o| o.1).unwrap_or(""))
+                    .show_ui(ui, |ui| {
+                        for (v, lab) in opts {
+                            if ui.selectable_label(cur == *v, *lab).clicked() {
+                                s.insert(k.to_string(), (*v).into());
+                            }
+                        }
+                    });
+            }
+            P::Combo(k, l, opts, d) => {
+                ui.label(l);
+                let mut v = s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+                if ui.text_edit_singleline(&mut v).changed() {
+                    s.insert(k.to_string(), v.clone().into());
+                }
+                egui::ComboBox::from_id_salt(k).selected_text("").width(20.0).show_ui(ui, |ui| {
+                    for o in opts {
+                        if ui.selectable_label(v == *o, *o).clicked() {
+                            s.insert(k.to_string(), (*o).into());
+                        }
+                    }
+                });
+            }
             P::Num(k, l, min, max, d, step) => {
                 ui.label(l);
                 let mut v = s.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
@@ -410,7 +504,7 @@ fn props_ui(ui: &mut egui::Ui, props: &[P], s: &mut Map<String, Value>) {
                         }
                     });
             }
-            P::Path(k, l) | P::Text(k, l) => {
+            P::Path(k, l) => {
                 let mut v = s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 ui.label(l);
                 if ui.text_edit_singleline(&mut v).changed() {
@@ -554,7 +648,7 @@ impl App {
                         ui.separator();
                         match spec(&f.id) {
                             Some(sp) => {
-                                props_ui(ui, sp.props, &mut f.settings);
+                                props_ui(ui, sp.id, sp.props, &mut f.settings);
                                 if f.id == "vst_filter" {
                                     let cur = f.settings.get("plugin_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let label = std::path::Path::new(&cur)
@@ -595,10 +689,10 @@ impl App {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("none")
                                         .to_string();
-                                    egui::ComboBox::from_label("サイドチェーン/ダッキングのソース")
-                                        .selected_text(if cur == "none" { "なし".to_string() } else { cur.clone() })
+                                    egui::ComboBox::from_label("サイドチェイン/ダッキングソース")
+                                        .selected_text(if cur == "none" { "未設定".to_string() } else { cur.clone() })
                                         .show_ui(ui, |ui| {
-                                            if ui.selectable_label(cur == "none", "なし").clicked() {
+                                            if ui.selectable_label(cur == "none", "未設定").clicked() {
                                                 f.settings.insert("sidechain_source".into(), "none".into());
                                             }
                                             for n in &audio_names {

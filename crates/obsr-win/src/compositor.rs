@@ -227,7 +227,11 @@ float4 ps_item(VOut i) : SV_Target {
     float2 uv = i.uv;
     if (textured && any(scroll.xy != 0.0)) {
         float2 size = uvrect.zw - uvrect.xy;
-        uv = uvrect.xy + frac((uv - uvrect.xy) / size + scroll.xy) * size;
+        float2 p = (uv - uvrect.xy) / size + scroll.xy;
+        // scroll_filter without "loop": border addressing (transparent outside)
+        if (hdr1.z > 0.5 && (any(p < 0.0) || any(p > 1.0)))
+            return float4(0.0, 0.0, 0.0, 0.0);
+        uv = uvrect.xy + (hdr1.z > 0.5 ? p : frac(p)) * size;
     }
     float4 c = textured ? (misc.y > 0.5 ? deint(uv) : tex.Sample(samp, uv)) : color;
     if (textured && misc.x > 1.5)
@@ -242,7 +246,16 @@ float4 ps_item(VOut i) : SV_Target {
         float2 muv = (i.uv - uvrect.xy) / max(uvrect.zw - uvrect.xy, 0.00001);
         float4 m = masktex.Sample(samp, muv);
         if (maskp.y < 0.5) c.a *= m.a;
-        else { c.rgb *= m.rgb * maskc.rgb; c.a *= maskc.a; }
+        else if (maskp.y < 1.5) { c.rgb *= m.rgb * maskc.rgb; c.a *= maskc.a; }
+        else {
+            // blend_mul / blend_add / blend_sub_filter.effect: the image
+            // (times color) combined with the source, alpha from the image
+            float4 r = m * maskc;
+            if (maskp.y < 2.5) r.rgb = saturate(r.rgb * c.rgb);
+            else if (maskp.y < 3.5) r.rgb = saturate(r.rgb + c.rgb);
+            else r.rgb = saturate(r.rgb - c.rgb);
+            c = r;
+        }
     }
     if (lumap.x > 0.5) {
         float l = lumatex.Sample(samp, i.pos.xy / canvas.xy).r;
@@ -257,7 +270,12 @@ float4 ps_item(VOut i) : SV_Target {
         int tm = (int)(hdr0.y + 0.5);
         if (tm == 2)
             l = maxrgb_eetf(l, hdr0.w, hdr1.x);
-        if (hdr1.y > 0.5) {
+        if (tm == 3) {
+            // PSMaxrgbSdr: maxRGB to the output peak, which becomes SDR white
+            l = maxrgb_eetf(l, hdr0.w, hdr1.x);
+            float3 v = pow(saturate(l / hdr1.x), 1.0 / 2.4);
+            c.rgb = hdr1.y > 0.5 ? srgb_to_linear(v) * hdr0.z : v;
+        } else if (hdr1.y > 0.5) {
             if (tm == 1)
                 l = reinhard(l / hdr0.z) * hdr0.z;
             c.rgb = l;
@@ -959,8 +977,14 @@ impl Compositor {
             cbd.keyc = e.key_color;
             cbd.misc[0] = e.opaque as i32 as f32;
             cbd.luma = e.luma;
-            let off = |speed: f32| (speed as f64 * it.time).rem_euclid(1.0) as f32;
+            // scroll_filter_tick: wraps with "loop", else stops at 1
+            let lp = e.scroll_loop;
+            let off = |speed: f32| {
+                let v = speed as f64 * it.time;
+                (if lp { v.rem_euclid(1.0) } else { v.min(1.0) }) as f32
+            };
             cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
+            cbd.hdr1[2] = (!lp) as i32 as f32;
         }
         if it.premultiplied {
             cbd.misc[0] = 2.0;
