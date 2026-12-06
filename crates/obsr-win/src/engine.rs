@@ -1670,6 +1670,13 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 let Some(path) = path else {
                     continue;
                 };
+                // image_source "unload": free the image while it is not shown
+                if src.id == "image_source"
+                    && src.setting_bool("unload").unwrap_or(false)
+                    && !showing.contains(&src.name)
+                {
+                    continue;
+                }
                 let img = images.entry(path.clone()).or_insert_with(|| {
                     load_image_key(&dev, &path)
                         .map_err(|e| log::warn!("image {}: {e}", path.display()))

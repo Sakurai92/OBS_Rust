@@ -4677,7 +4677,7 @@ impl App {
                     );
                     ui.ctx().request_repaint();
                 }
-                let theme_list = if d.tab == 8 { general::theme_list() } else { Vec::new() };
+                let theme_list = if d.tab == 8 { general::theme_tree() } else { Vec::new() };
                 let p = &mut d.profile;
                 let g = &mut d.general;
                 egui::Grid::new("settings")
@@ -4735,20 +4735,49 @@ impl App {
                         }
                         8 => {
                             // OBSBasicSettings appearancePage
+                            // OBSBasicSettings_Appearance: base theme + variant ("スタイル")
+                            let base_of = |id: &str| {
+                                theme_list
+                                    .iter()
+                                    .find(|b| b.id == id || b.variants.iter().any(|v| v.0 == id))
+                                    .map(|b| b.id.clone())
+                                    .unwrap_or_else(|| id.to_string())
+                            };
+                            let cur_base = base_of(&g.theme);
                             ui.label("テーマ");
                             egui::ComboBox::from_id_salt("theme")
-                                .selected_text(
-                                    theme_list
-                                        .iter()
-                                        .find(|t| t.0 == g.theme)
-                                        .map(|t| t.1.clone())
-                                        .unwrap_or_else(|| g.theme.clone()),
-                                )
+                                .selected_text(theme_list.iter().find(|b| b.id == cur_base).map(|b| b.name.clone()).unwrap_or_else(|| cur_base.clone()))
                                 .show_ui(ui, |ui| {
-                                    for (id, l) in &theme_list {
-                                        ui.selectable_value(&mut g.theme, id.clone(), l);
+                                    for b in &theme_list {
+                                        if ui.selectable_label(b.id == cur_base, &b.name).clicked() && b.id != cur_base {
+                                            // first the variant sharing the base file (Default), else the first one
+                                            g.theme = b
+                                                .variants
+                                                .iter()
+                                                .find(|v| v.0.ends_with(".Original"))
+                                                .or(b.variants.first())
+                                                .map(|v| v.0.clone())
+                                                .unwrap_or_else(|| b.id.clone());
+                                        }
                                     }
                                 });
+                            ui.end_row();
+                            ui.label("スタイル");
+                            let vars: Vec<(String, String)> = theme_list.iter().find(|b| b.id == cur_base).map(|b| b.variants.clone()).unwrap_or_default();
+                            ui.add_enabled_ui(!vars.is_empty(), |ui| {
+                                egui::ComboBox::from_id_salt("theme_variant")
+                                    .selected_text(
+                                        vars.iter()
+                                            .find(|v| v.0 == g.theme)
+                                            .map(|v| v.1.clone())
+                                            .unwrap_or_else(|| "利用可能なスタイルはありません".into()),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for (id, l) in &vars {
+                                            ui.selectable_value(&mut g.theme, id.clone(), l);
+                                        }
+                                    });
+                            });
                             ui.end_row();
                             ui.label("フォントサイズ");
                             ui.horizontal(|ui| {

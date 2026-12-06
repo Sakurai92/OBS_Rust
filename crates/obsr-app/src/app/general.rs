@@ -407,36 +407,52 @@ impl GeneralSettings {
     }
 }
 
-pub const THEMES: [(&str, &str); 3] = [
-    ("com.obsproject.Yami.Original", "Yami (ダーク)"),
-    ("com.obsproject.Yami.Light", "Light (ライト)"),
-    ("com.obsproject.System", "システム"),
-];
+/// One base theme and its variants ("Styles"), as OBSBasicSettings lists them.
+pub struct ThemeBase {
+    pub id: String,
+    pub name: String,
+    /// (variant id, name), sorted by name
+    pub variants: Vec<(String, String)>,
+}
 
-/// Built-in themes plus every .obt/.ovt found on disk: (id, label).
-pub fn theme_list() -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = THEMES
-        .iter()
-        .map(|(a, b)| (a.to_string(), b.to_string()))
-        .collect();
+/// Base themes (InitAppearancePage) with their variants (LoadThemeList):
+/// the shipped Yami / System plus every .obt/.ovt found on disk.
+pub fn theme_tree() -> Vec<ThemeBase> {
+    let yami = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let mut bases = vec![
+        ThemeBase {
+            id: "com.obsproject.Yami".into(),
+            name: "Yami".into(),
+            variants: yami(&[
+                ("com.obsproject.Yami.Acri", "Acri"),
+                ("com.obsproject.Yami.Classic", "Classic"),
+                ("com.obsproject.Yami.Original", "Default"),
+                ("com.obsproject.Yami.Grey", "Grey"),
+                ("com.obsproject.Yami.Light", "Light"),
+                ("com.obsproject.Yami.Rachni", "Rachni"),
+            ]),
+        },
+        ThemeBase { id: "com.obsproject.System".into(), name: "System".into(), variants: Vec::new() },
+    ];
     let found = obsr_core::theme::scan(&crate::paths::theme_dirs());
-    let mut extra: Vec<_> = found
-        .values()
-        .filter(|t| !v.iter().any(|(id, _)| *id == t.id))
-        .map(|t| {
-            (
-                t.id.clone(),
-                if t.name.is_empty() {
-                    t.id.clone()
-                } else {
-                    t.name.clone()
-                },
-            )
-        })
-        .collect();
-    extra.sort();
-    v.extend(extra);
-    v
+    for t in found.values().filter(|t| t.extends.is_none()) {
+        if !bases.iter().any(|b| b.id == t.id) {
+            bases.push(ThemeBase { id: t.id.clone(), name: if t.name.is_empty() { t.id.clone() } else { t.name.clone() }, variants: Vec::new() });
+        }
+    }
+    for t in found.values() {
+        if let Some(p) = &t.extends {
+            if let Some(b) = bases.iter_mut().find(|b| &b.id == p) {
+                if !b.variants.iter().any(|v| v.0 == t.id) {
+                    b.variants.push((t.id.clone(), if t.name.is_empty() { t.id.clone() } else { t.name.clone() }));
+                }
+            }
+        }
+    }
+    for b in &mut bases {
+        b.variants.sort_by_key(|v| v.1.to_lowercase());
+    }
+    bases
 }
 
 /// Apply the theme: light/dark base plus the colors from the OBS theme
