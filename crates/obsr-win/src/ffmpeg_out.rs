@@ -169,6 +169,19 @@ pub struct OutputConfig {
     pub custom: Option<obsr_core::profile::FfOutput>,
     /// advanced output "Rescale Output" (encoder-side scaling)
     pub rescale: Option<(u32, u32)>,
+    /// Enhanced Broadcasting: video tracks (track 0 first), encoded from
+    /// the output frames and sent as Enhanced RTMP multitrack.
+    pub multitrack: Vec<MultitrackVideo>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultitrackVideo {
+    pub width: u32,
+    pub height: u32,
+    pub kbps: u32,
+    pub keyint_sec: u32,
+    /// obs_encoder_set_frame_rate_divisor
+    pub fps_div: u32,
 }
 
 impl OutputConfig {
@@ -1514,6 +1527,7 @@ mod tests {
             audio_tracks: Vec::new(),
             custom: None,
             rescale: None,
+            multitrack: Vec::new(),
         };
         let a = cfg.args(5000).join(" ");
         assert!(a.contains("-c:v h264_nvenc"));
@@ -1550,6 +1564,7 @@ mod tests {
             audio_tracks: vec![(0, 160), (2, 96)],
             custom: None,
             rescale: None,
+            multitrack: Vec::new(),
         };
         let a = cfg.args_multi(&[1, 2]).join(" ");
         assert!(a.contains("-i tcp://127.0.0.1:1 -probesize 32 -analyzeduration 0 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:2"), "{a}");
@@ -1609,6 +1624,7 @@ mod tests {
             audio_tracks: Vec::new(),
             custom: None,
             rescale: None,
+            multitrack: Vec::new(),
         };
         let out = FfmpegOutput::start(&cfg).unwrap();
         let y = vec![128u8; 320 * 240];
@@ -1678,6 +1694,7 @@ mod delay_tests {
                 audio_tracks: Vec::new(),
                 custom: None,
                 rescale: None,
+                multitrack: Vec::new(),
             };
             let out = FfmpegOutput::start(&cfg).unwrap();
             let y = vec![100u8; 160 * 120];

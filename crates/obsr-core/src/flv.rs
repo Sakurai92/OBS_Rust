@@ -151,6 +151,8 @@ pub struct FlvMuxer {
     sent_video_header: bool,
     sent_audio_header: bool,
     base_ms: Option<i64>,
+    /// multitrack video track id (Enhanced RTMP); 0 = the default track
+    track: u8,
 }
 
 impl FlvMuxer {
@@ -160,7 +162,21 @@ impl FlvMuxer {
             sent_video_header: false,
             sent_audio_header: false,
             base_ms: None,
+            track: 0,
         }
+    }
+
+    /// An extra video track of a multitrack stream (flv_packet_ex idx > 0),
+    /// on the same time base as track 0.
+    pub fn track(meta: FlvMeta, idx: u8, base_ms: i64) -> Self {
+        let mut m = Self::new(meta);
+        m.track = idx;
+        m.base_ms = Some(base_ms);
+        m
+    }
+
+    pub fn base_ms(&self) -> Option<i64> {
+        self.base_ms
     }
 
     pub fn file_header() -> Vec<u8> {
@@ -209,6 +225,9 @@ impl FlvMuxer {
     /// One encoded access unit (Annex-B). `dts_ms`/`pts_ms` in ms.
     /// Emits the sequence header before the first keyframe.
     pub fn video(&mut self, annexb: &[u8], key: bool, dts_ms: i64, pts_ms: i64) -> Vec<FlvTag> {
+        if self.track > 0 {
+            return self.video_track(annexb, key, dts_ms, pts_ms);
+        }
         let codec = self.meta.codec;
         let mut out = Vec::new();
         let nals = annexb_nals(annexb);
@@ -265,6 +284,57 @@ impl FlvMuxer {
             ts,
             data: d,
         });
+        out
+    }
+
+    /// flv_packet_ex with idx > 0: FRAME_HEADER_EX | PACKETTYPE_MULTITRACK,
+    /// MULTITRACKTYPE_ONE_TRACK | type, FourCC, trackId.
+    fn video_track(&mut self, annexb: &[u8], key: bool, dts_ms: i64, pts_ms: i64) -> Vec<FlvTag> {
+        let codec = self.meta.codec;
+        let fourcc: &[u8; 4] = match codec {
+            VideoCodec::H264 => b"avc1",
+            VideoCodec::Hevc => b"hvc1",
+        };
+        let ft: u8 = if key { 1 } else { 2 };
+        let track = self.track;
+        let head = move |ptype: u8| {
+            let mut d = vec![0x80 | ft << 4 | 6, ptype];
+            d.extend_from_slice(fourcc);
+            d.push(track);
+            d
+        };
+        let mut out = Vec::new();
+        let nals = annexb_nals(annexb);
+        let find = |t: u8| nals.iter().find(|n| codec.nal_type(n) == t).copied();
+        if !self.sent_video_header {
+            let record = match codec {
+                VideoCodec::H264 => match (find(7), find(8)) {
+                    (Some(sps), Some(pps)) => avcc_record(sps, pps),
+                    _ => return out,
+                },
+                VideoCodec::Hevc => match (find(32), find(33), find(34)) {
+                    (Some(vps), Some(sps), Some(pps)) => hvcc_record(vps, sps, pps, self.meta.bit_depth),
+                    _ => return out,
+                },
+            };
+            let mut d = head(0); // SequenceStart
+            d.extend(record);
+            let ts = self.ts(dts_ms);
+            out.push(FlvTag { typ: msg::VIDEO, ts, data: d });
+            self.sent_video_header = true;
+        }
+        let ts = self.ts(dts_ms);
+        let cts = (pts_ms - dts_ms) as i32;
+        // PACKETTYPE_FRAMESX when there is no composition offset
+        let mut d = head(if cts == 0 { 3 } else { 1 });
+        if cts != 0 {
+            d.extend_from_slice(&cts.to_be_bytes()[1..]);
+        }
+        for n in nals.iter().filter(|n| !codec.is_header_nal(codec.nal_type(n))) {
+            d.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            d.extend_from_slice(n);
+        }
+        out.push(FlvTag { typ: msg::VIDEO, ts, data: d });
         out
     }
 
@@ -390,5 +460,37 @@ mod tests {
         assert!(!t[1].is_config());
         assert_eq!(&t[1].data[1..5], b"hvc1");
         assert_eq!(&t[1].data[8..], &[0, 0, 0, 3, 0x26, 0x01, 0xaf]);
+    }
+}
+
+#[cfg(test)]
+mod multitrack_tests {
+    use super::*;
+
+    #[test]
+    fn track_tags_carry_track_id() {
+        let meta = FlvMeta {
+            codec: VideoCodec::H264,
+            bit_depth: 8,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            video_kbps: 1000,
+            audio_kbps: 160,
+            sample_rate: 48000,
+            channels: 2,
+        };
+        let mut m = FlvMuxer::track(meta, 2, 0);
+        // SPS, PPS, IDR
+        let au = [0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88];
+        let t = m.video(&au, true, 0, 0);
+        assert_eq!(t.len(), 2);
+        // ex header | key | multitrack, one-track | SequenceStart, 'avc1', id 2
+        assert_eq!(&t[0].data[..7], &[0x80 | 0x10 | 6, 0, b'a', b'v', b'c', b'1', 2]);
+        assert!(t[0].is_config());
+        // FramesX (no composition offset)
+        assert_eq!(&t[1].data[..7], &[0x80 | 0x10 | 6, 3, b'a', b'v', b'c', b'1', 2]);
+        assert!(!t[1].is_config());
+        assert_eq!(t[1].frame_type(), 1);
     }
 }

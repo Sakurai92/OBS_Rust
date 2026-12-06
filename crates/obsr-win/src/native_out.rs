@@ -221,6 +221,23 @@ pub struct Native {
     caption_clear_at: Option<i64>,
     /// current video bitrate (dynamic bitrate)
     kbps: u32,
+    /// multitrack: (source frame size, track 0 size) when track 0 is scaled
+    main_scale: Option<((u32, u32), (u32, u32))>,
+    /// multitrack video tracks 1.. (Enhanced RTMP trackId)
+    extra: Vec<ExtraTrack>,
+    /// frame rate divisor of track 0
+    main_div: u32,
+    /// size of the frames handed to `video()`
+    src: (u32, u32),
+}
+
+struct ExtraTrack {
+    enc: H264Encoder,
+    mux: FlvMuxer,
+    width: u32,
+    height: u32,
+    div: u32,
+    frame: i64,
 }
 
 /// Captions waiting for the next video packet of the stream output.
@@ -296,6 +313,17 @@ impl Native {
         let (codec, depth) = codec_of(cfg).ok_or("codec")?;
         let mut texture = false;
         let mut venc = None;
+        // multitrack: track 0 may differ from the output size and every
+        // track is scaled on the CPU from system-memory frames
+        let multi = !cfg.multitrack.is_empty();
+        let (enc_w, enc_h, enc_kbps, enc_keyint) = match cfg.multitrack.first() {
+            Some(t) => (t.width, t.height, t.kbps, t.keyint_sec.max(1)),
+            None => (cfg.width, cfg.height, cfg.video_bitrate_kbps, cfg.keyint_sec()),
+        };
+        let fps_of = |div: u32| (cfg.fps_num, cfg.fps_den.max(1) * div.max(1));
+        let main_div = cfg.multitrack.first().map(|t| t.fps_div.max(1)).unwrap_or(1);
+        let (fnum, fden) = fps_of(main_div);
+        let gpu = if multi { None } else { gpu };
         if let Some(dev) = gpu {
             match crate::mf_encode::device_manager(&dev.device).and_then(|m| {
                 H264Encoder::new(&H264Settings {
@@ -303,12 +331,12 @@ impl Native {
                     ten_bit: depth == 10,
                     color: cfg.color.space,
                     full_range: cfg.color.full_range,
-                    width: cfg.width,
-                    height: cfg.height,
-                    fps_num: cfg.fps_num,
-                    fps_den: cfg.fps_den,
-                    kbps: cfg.video_bitrate_kbps,
-                    keyint_sec: cfg.keyint_sec(),
+                    width: enc_w,
+                    height: enc_h,
+                    fps_num: fnum,
+                    fps_den: fden,
+                    kbps: enc_kbps,
+                    keyint_sec: enc_keyint,
                     hardware: true,
                     d3d: Some(m),
                 })
@@ -328,12 +356,12 @@ impl Native {
                 ten_bit: depth == 10,
                 color: cfg.color.space,
                 full_range: cfg.color.full_range,
-                width: cfg.width,
-                height: cfg.height,
-                fps_num: cfg.fps_num,
-                fps_den: cfg.fps_den,
-                kbps: cfg.video_bitrate_kbps,
-                keyint_sec: cfg.keyint_sec(),
+                width: enc_w,
+                height: enc_h,
+                fps_num: fnum,
+                fps_den: fden,
+                kbps: enc_kbps,
+                keyint_sec: enc_keyint,
                 hardware: true,
                 d3d: None,
             })
@@ -345,13 +373,51 @@ impl Native {
         let aenc = AacEncoder::new(cfg.sample_rate, cfg.channels as u32, cfg.tracks()[0].1)
             .map_err(|e| format!("aac mft: {e}"))?;
         let fps = cfg.fps_num as f64 / cfg.fps_den.max(1) as f64;
+        let meta = |w: u32, h: u32, div: u32, kbps: u32| FlvMeta {
+            codec,
+            bit_depth: depth,
+            width: w,
+            height: h,
+            fps: fps / div.max(1) as f64,
+            video_kbps: kbps,
+            audio_kbps: cfg.tracks()[0].1,
+            sample_rate: cfg.sample_rate,
+            channels: cfg.channels as u32,
+        };
+        let mut extra = Vec::new();
+        for (i, t) in cfg.multitrack.iter().enumerate().skip(1) {
+            let (n, d) = fps_of(t.fps_div);
+            let enc = H264Encoder::new(&H264Settings {
+                codec,
+                ten_bit: depth == 10,
+                color: cfg.color.space,
+                full_range: cfg.color.full_range,
+                width: t.width,
+                height: t.height,
+                fps_num: n,
+                fps_den: d,
+                kbps: t.kbps,
+                keyint_sec: t.keyint_sec.max(1),
+                hardware: true,
+                d3d: None,
+            })
+            .map_err(|e| format!("track {i}: {e}"))?;
+            extra.push(ExtraTrack {
+                enc,
+                mux: FlvMuxer::track(meta(t.width, t.height, t.fps_div, t.kbps), i as u8, 0),
+                width: t.width,
+                height: t.height,
+                div: t.fps_div.max(1),
+                frame: 0,
+            });
+        }
         let mux = FlvMuxer::new(FlvMeta {
             codec,
             bit_depth: depth,
-            width: cfg.width,
-            height: cfg.height,
-            fps,
-            video_kbps: cfg.video_bitrate_kbps,
+            width: enc_w,
+            height: enc_h,
+            fps: fps / main_div as f64,
+            video_kbps: enc_kbps,
             audio_kbps: cfg.tracks()[0].1,
             sample_rate: cfg.sample_rate,
             channels: cfg.channels as u32,
@@ -374,8 +440,14 @@ impl Native {
             ),
             hevc: matches!(codec, VideoCodec::Hevc),
             caption_clear_at: None,
-            kbps: cfg.video_bitrate_kbps,
+            kbps: enc_kbps,
+            main_scale: ((enc_w, enc_h) != (cfg.width, cfg.height)).then_some(((cfg.width, cfg.height), (enc_w, enc_h))),
+            extra,
+            main_div,
+            src: (cfg.width, cfg.height),
         };
+        // the stream's time base starts at 0 ms for every track
+        me.mux = FlvMuxer::track(meta(enc_w, enc_h, main_div, enc_kbps), 0, 0);
         if me.captions {
             obsr_core::rtmp::dbr::start(cfg.video_bitrate_kbps);
         }
@@ -452,14 +524,50 @@ impl Native {
         for p in planes {
             self.buf.extend_from_slice(p);
         }
-        let pts = (self.frame as f64 * self.frame_ms * 10_000.0) as i64;
+        // the output frame counter runs at the canvas rate; each track
+        // takes every `div`-th frame
+        let tick = self.frame;
         self.frame += 1;
         let buf = std::mem::take(&mut self.buf);
-        let r = self.venc.encode(&buf, pts, self.frame == 1);
+        let r = if tick % self.main_div as i64 == 0 {
+            let pts = (tick as f64 * self.frame_ms * 10_000.0) as i64;
+            let first = tick == 0;
+            let r = match self.main_scale {
+                Some(((sw, sh), (dw, dh))) => {
+                    let s = obsr_core::color::scale_nv12(&buf, sw, sh, dw, dh);
+                    self.venc.encode(&s, pts, first)
+                }
+                None => self.venc.encode(&buf, pts, first),
+            };
+            Some(r)
+        } else {
+            None
+        };
+        // extra tracks (multitrack video)
+        let mut tags = Vec::new();
+        {
+            let (sw, sh) = self.src;
+            for t in &mut self.extra {
+                if tick % t.div as i64 != 0 {
+                    continue;
+                }
+                let pts = (tick as f64 * self.frame_ms * 10_000.0) as i64;
+                let s = obsr_core::color::scale_nv12(&buf, sw, sh, t.width, t.height);
+                let first = t.frame == 0;
+                t.frame += 1;
+                for p in t.enc.encode(&s, pts, first).map_err(|e| e.to_string())? {
+                    tags.extend(t.mux.video(&p.data, p.key, p.dts / 10_000, p.pts / 10_000));
+                }
+            }
+        }
         self.buf = buf;
-        let pk = r.map_err(|e| e.to_string())?;
-        self.video_packets(pk)
+        if let Some(r) = r {
+            let pk = r.map_err(|e| e.to_string())?;
+            self.video_packets(pk)?;
+        }
+        self.emit(tags)
     }
+
 
     /// One frame as an NV12 / P010 texture (gpu_encode_thread).
     pub fn video_texture(&mut self, tex: &ID3D11Texture2D) -> Result<(), String> {
@@ -500,6 +608,15 @@ impl Native {
         if let Ok(p) = self.venc.flush() {
             let _ = self.video_packets(p);
         }
+        let mut tags = Vec::new();
+        for t in &mut self.extra {
+            if let Ok(ps) = t.enc.flush() {
+                for p in ps {
+                    tags.extend(t.mux.video(&p.data, p.key, p.dts / 10_000, p.pts / 10_000));
+                }
+            }
+        }
+        let _ = self.emit(tags);
         if let Some(mut s) = self.sink.take() {
             let _ = s.flush();
         }

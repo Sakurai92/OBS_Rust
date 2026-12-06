@@ -335,7 +335,10 @@ impl FlvTag {
         match self.typ {
             msg::VIDEO => {
                 let b = self.data.first().copied().unwrap_or(0);
-                if b & 0x80 != 0 {
+                if b & 0x80 != 0 && b & 0x0f == 6 {
+                    // multitrack: the packet type is in the next byte
+                    self.data.get(1).map(|x| x & 0x0f) == Some(0)
+                } else if b & 0x80 != 0 {
                     b & 0x0f == 0 // enhanced: PacketTypeSequenceStart
                 } else {
                     self.data.get(1) == Some(&0)

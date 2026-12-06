@@ -6,6 +6,7 @@
 //!
 //! Memory design differences from libobs are marked with `MEMORY:` comments.
 
+pub mod golive;
 pub mod audio;
 pub mod audio_filters;
 pub mod autoconfig;

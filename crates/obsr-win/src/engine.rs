@@ -319,6 +319,12 @@ impl EngineHandle {
             .clone()
             .ok_or("映像がまだ初期化されていません")?;
         let p = self.shared.profile.lock().clone();
+        // Enhanced Broadcasting: ask the service for the track layout first
+        let mt = if kind == OutputKind::Streaming {
+            crate::multitrack::prepare(&p)?
+        } else {
+            None
+        };
         let (target, path) = match kind {
             OutputKind::Recording => {
                 let dir = if p.rec_path.is_empty() {
@@ -375,7 +381,13 @@ impl EngineHandle {
                 } else {
                     url
                 };
-                if p.stream_service_type == "whip_custom" {
+                let url = match &mt {
+                    Some(m) => m.url.clone(),
+                    None => url,
+                };
+                if mt.is_some() {
+                    (Target::Stream { url }, None)
+                } else if p.stream_service_type == "whip_custom" {
                     (
                         Target::Whip {
                             url: p.stream_server.clone(),
@@ -472,7 +484,7 @@ impl EngineHandle {
                 _ => *self.shared.encoder.lock(),
             },
             video_bitrate_kbps: tuning.as_ref().map(|t| t.bitrate).unwrap_or(p.video_bitrate_kbps),
-            audio_bitrate_kbps: p.audio_bitrate_kbps,
+            audio_bitrate_kbps: mt.as_ref().and_then(|m| m.audio_kbps).unwrap_or(p.audio_bitrate_kbps),
             color: obsr_core::color::VideoColor::from_profile(&p),
             // Simple output recording quality (SimpleOutput::UpdateRecordingSettings)
             quality: match (kind, p.output_mode.as_str(), p.rec_quality.as_str()) {
@@ -491,6 +503,7 @@ impl EngineHandle {
             .filter(|&(w, h)| w >= 2 && h >= 2 && (w, h) != (p.output_width, p.output_height)),
             custom: (kind == OutputKind::Recording && p.output_mode == "Advanced" && p.ff.enabled)
                 .then(|| p.ff.clone()),
+            multitrack: mt.as_ref().map(|m| m.tracks.clone()).unwrap_or_default(),
             audio_tracks: if p.output_mode == "Advanced" {
                 match kind {
                     OutputKind::Streaming => {
@@ -518,6 +531,9 @@ impl EngineHandle {
             },
         };
         cfg.validate()?;
+        if !cfg.multitrack.is_empty() && !crate::native_out::eligible(&cfg) {
+            return Err("マルチトラックビデオにはハードウェア H.264 エンコーダー (NVENC / QSV / AMF) が必要です".into());
+        }
         let gpu = self.shared.gpu_device.lock().as_ref().map(|d| d.0.clone());
         let out = FfmpegOutput::start_with(&cfg, gpu.as_ref()).map_err(|e| e.to_string())?;
         if let Some(m) = self.shared.mixer.lock().as_mut() {

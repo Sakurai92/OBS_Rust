@@ -232,6 +232,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        *obsr_core::services::PATHS.lock() = crate::paths::services_json_paths();
         install_japanese_font(&cc.egui_ctx);
         let (paths, collection, profile, note) = Paths::load_or_init();
         obsr_win::browser::HW_ACCEL.store(
@@ -5289,6 +5290,59 @@ impl App {
                                 ui.data_mut(|d| d.insert_temp(id, show));
                             }
                             ui.end_row();
+                            // multitrackVideoGroupBox (UpdateMultitrackVideo): RTMP services
+                            // with a configuration URL, or custom RTMP
+                            let mt_custom = p.stream_service_type == "rtmp_custom";
+                            let mt_service = svc.filter(|sv| sv.multitrack_url.is_some());
+                            if (mt_custom || mt_service.is_some()) && !p.stream_server.starts_with("srt") {
+                                let mt_name = mt_service
+                                    .and_then(|sv| sv.multitrack_name.clone())
+                                    .unwrap_or_else(|| "マルチトラックビデオ".into());
+                                let idle = ![OutputKind::Streaming, OutputKind::Recording, OutputKind::ReplayBuffer].iter().any(|k| self.engine.is_active(*k));
+                                let m = &mut p.multitrack;
+                                ui.label("マルチトラックビデオ");
+                                ui.vertical(|ui| {
+                                    ui.add_enabled(idle, egui::Checkbox::new(&mut m.enabled, format!("{mt_name} を有効にする")));
+                                    if let Some(sv) = mt_service {
+                                        ui.label(format!(
+                                            "{mt_name} は配信設定を自動的に最適化し、複数の画質でのエンコードやキャンバスの向きなどが含まれる場合があります。 このオプションを選択するとコンピュータおよびソフトウェアの構成に関する情報が {} に送信されます。",
+                                            sv.name
+                                        ));
+                                        if let Some(l) = &sv.multitrack_link {
+                                            if ui.link("詳しくはこちら").clicked() {
+                                                youtube::open_url(l);
+                                            }
+                                        }
+                                    }
+                                    let on = idle && m.enabled;
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(on, egui::Label::new("最大配信帯域幅"));
+                                        ui.add_enabled(on, egui::Checkbox::new(&mut m.bitrate_auto, "自動"));
+                                        ui.add_enabled(
+                                            on && !m.bitrate_auto,
+                                            egui::DragValue::new(&mut m.bitrate).range(0..=1_000_000).suffix(" Kbps").speed(50),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(on, egui::Label::new("最大ビデオトラック数"));
+                                        ui.add_enabled(on, egui::Checkbox::new(&mut m.tracks_auto, "自動"));
+                                        ui.add_enabled(on && !m.tracks_auto, egui::DragValue::new(&mut m.tracks).range(0..=100));
+                                    });
+                                    if mt_custom {
+                                        ui.add_enabled(on, egui::Checkbox::new(&mut m.dump, "FLVへのストリームダンプを有効にする (基本録画ファイル設定を使用)"));
+                                        ui.add_enabled(on, egui::Checkbox::new(&mut m.override_enabled, "設定の上書きを有効にする"));
+                                        ui.add_enabled(on && m.override_enabled, egui::Label::new("設定を上書き (JSON)"));
+                                        ui.add_enabled(
+                                            on && m.override_enabled,
+                                            egui::TextEdit::multiline(&mut m.override_json).code_editor().desired_rows(6).desired_width(320.0),
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+                            } else if p.multitrack.enabled && p.stream_service_type != "rtmp_custom" {
+                                // not available for this service: unchecked like OBS
+                                p.multitrack.enabled = false;
+                            }
                             if p.stream_service_type == "rtmp_custom" {
                                 // OBSBasicSettings useAuth / authUsername / authPw
                                 ui.label("");

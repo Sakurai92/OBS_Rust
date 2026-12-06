@@ -59,6 +59,35 @@ impl Ini {
     }
 }
 
+/// Enhanced Broadcasting settings ([Stream1] in basic.ini).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultitrackSettings {
+    pub enabled: bool,
+    pub bitrate_auto: bool,
+    pub bitrate: u32,
+    pub tracks_auto: bool,
+    pub tracks: u32,
+    pub dump: bool,
+    pub override_enabled: bool,
+    pub override_json: String,
+}
+
+impl Default for MultitrackSettings {
+    /// OBSBasic::InitBasicConfigDefaults: both limits on "Auto"
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bitrate_auto: true,
+            bitrate: 0,
+            tracks_auto: true,
+            tracks: 0,
+            dump: false,
+            override_enabled: false,
+            override_json: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub base_width: u32,
@@ -178,6 +207,8 @@ pub struct Profile {
     pub stream_rescale: Option<(u32, u32)>,
     /// [Stream1] IgnoreRecommended
     pub ignore_recommended: bool,
+    /// [Stream1] EnableMultitrackVideo and its options
+    pub multitrack: MultitrackSettings,
     pub rec_rescale: Option<(u32, u32)>,
 }
 
@@ -381,6 +412,7 @@ impl Default for Profile {
             ff: FfOutput::default(),
             stream_rescale: None,
             ignore_recommended: false,
+            multitrack: MultitrackSettings::default(),
             rec_rescale: None,
             rec_quality: "Stream".into(),
             stream_service_type: "rtmp_custom".into(),
@@ -538,6 +570,24 @@ impl Profile {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         p.rec_rescale = res("RecRescale", "RecRescaleRes");
+        {
+            let b = |k: &str, d: bool| ini.get("Stream1", k).map(|v| v == "true" || v == "1").unwrap_or(d);
+            let n = |k: &str| ini.get("Stream1", k).and_then(|v| v.trim().parse::<u32>().ok());
+            let m = &mut p.multitrack;
+            m.enabled = b("EnableMultitrackVideo", false);
+            m.bitrate_auto = b("MultitrackVideoMaximumAggregateBitrateAuto", true);
+            m.bitrate = n("MultitrackVideoMaximumAggregateBitrate").unwrap_or(0);
+            m.tracks_auto = b("MultitrackVideoMaximumVideoTracksAuto", true);
+            m.tracks = n("MultitrackVideoMaximumVideoTracks").unwrap_or(0);
+            m.dump = b("MultitrackVideoStreamDumpEnabled", false);
+            m.override_enabled = b("MultitrackVideoConfigOverrideEnabled", false);
+            // SerializeConfigText: {"text": "..."}
+            m.override_json = ini
+                .get("Stream1", "MultitrackVideoConfigOverride")
+                .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(String::from))
+                .unwrap_or_default();
+        }
         {
             let a = "AdvOut";
             let d = FfOutput::default();
@@ -833,6 +883,21 @@ impl Profile {
         ini.set("AdvOut", "TrackIndex", self.stream_track);
         ini.set("AdvOut", "RecTracks", self.rec_tracks);
         ini.set("Stream1", "IgnoreRecommended", self.ignore_recommended);
+        {
+            let m = &self.multitrack;
+            ini.set("Stream1", "EnableMultitrackVideo", m.enabled);
+            ini.set("Stream1", "MultitrackVideoMaximumAggregateBitrateAuto", m.bitrate_auto);
+            ini.set("Stream1", "MultitrackVideoMaximumAggregateBitrate", m.bitrate);
+            ini.set("Stream1", "MultitrackVideoMaximumVideoTracksAuto", m.tracks_auto);
+            ini.set("Stream1", "MultitrackVideoMaximumVideoTracks", m.tracks);
+            ini.set("Stream1", "MultitrackVideoStreamDumpEnabled", m.dump);
+            ini.set("Stream1", "MultitrackVideoConfigOverrideEnabled", m.override_enabled);
+            ini.set(
+                "Stream1",
+                "MultitrackVideoConfigOverride",
+                serde_json::json!({ "text": m.override_json }).to_string(),
+            );
+        }
         for (on, r, v) in [("Rescale", "RescaleRes", self.stream_rescale), ("RecRescale", "RecRescaleRes", self.rec_rescale)] {
             ini.set("AdvOut", on, v.is_some());
             if let Some((w, h)) = v {

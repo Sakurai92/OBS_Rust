@@ -17,6 +17,12 @@ pub struct Service {
     pub protocol: Option<String>,
     /// "stream_key_link": page where the user gets the stream key
     pub stream_key_link: Option<String>,
+    /// Enhanced Broadcasting: "multitrack_video_configuration_url"
+    pub multitrack_url: Option<String>,
+    /// "multitrack_video_name" (rtmp-common.c default "Multitrack Video")
+    pub multitrack_name: Option<String>,
+    /// "multitrack_video_learn_more_link"
+    pub multitrack_link: Option<String>,
 }
 
 pub fn parse(json: &str) -> Vec<Service> {
@@ -57,6 +63,9 @@ pub fn parse(json: &str) -> Vec<Service> {
                         max_audio_bitrate: num("max audio bitrate"),
                         protocol: s.get("protocol").and_then(|x| x.as_str()).map(String::from),
                         stream_key_link: s.get("stream_key_link").and_then(|x| x.as_str()).map(String::from),
+                        multitrack_url: s.get("multitrack_video_configuration_url").and_then(|x| x.as_str()).map(String::from),
+                        multitrack_name: s.get("multitrack_video_name").and_then(|x| x.as_str()).map(String::from),
+                        multitrack_link: s.get("multitrack_video_learn_more_link").and_then(|x| x.as_str()).map(String::from),
                     })
                 })
                 .collect()
@@ -66,6 +75,15 @@ pub fn parse(json: &str) -> Vec<Service> {
 
 /// Load the newest services.json among the given candidate paths
 /// (the first one that parses wins; callers pass the updated copy first).
+/// services.json locations, set by the frontend at startup so the engine
+/// can look up a service (Enhanced Broadcasting configuration URL).
+pub static PATHS: parking_lot::Mutex<Vec<std::path::PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn find(name: &str) -> Option<Service> {
+    let paths = PATHS.lock().clone();
+    load(&paths).into_iter().find(|s| s.name == name)
+}
+
 pub fn load(paths: &[std::path::PathBuf]) -> Vec<Service> {
     for p in paths {
         if let Ok(s) = std::fs::read_to_string(p) {

@@ -376,3 +376,60 @@ mod tests {
         assert!((hlg_oetf(1.0 / 12.0) - 0.5).abs() < 1e-4);
     }
 }
+
+/// Area-average resample of one plane with `ch` interleaved channels
+/// (encoder-side scaling for multitrack video tracks).
+fn scale_plane(src: &[u8], sw: usize, sh: usize, ch: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * ch];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    let span = |d: usize, dn: usize, sn: usize| {
+        let a = d * sn / dn;
+        let b = (((d + 1) * sn).div_ceil(dn)).clamp(a + 1, sn);
+        (a, b)
+    };
+    for y in 0..dh {
+        let (y0, y1) = span(y, dh, sh);
+        for x in 0..dw {
+            let (x0, x1) = span(x, dw, sw);
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            for c in 0..ch {
+                let mut acc = 0u32;
+                for sy in y0..y1 {
+                    let row = &src[sy * sw * ch..];
+                    for sx in x0..x1 {
+                        acc += row[sx * ch + c] as u32;
+                    }
+                }
+                out[(y * dw + x) * ch + c] = ((acc + n / 2) / n) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Scale a tightly packed NV12 frame (Y plane then interleaved UV).
+pub fn scale_nv12(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let ysz = sw * sh;
+    let (y, uv) = src.split_at(ysz.min(src.len()));
+    let mut out = scale_plane(y, sw, sh, 1, dw, dh);
+    out.extend(scale_plane(uv, sw.div_ceil(2), sh.div_ceil(2), 2, dw.div_ceil(2), dh.div_ceil(2)));
+    out
+}
+
+#[cfg(test)]
+mod scale_tests {
+    #[test]
+    fn nv12_halves() {
+        let (w, h) = (4u32, 4u32);
+        let mut f = vec![0u8; 16];
+        f[..8].fill(200);
+        f.extend([10, 20, 30, 40, 50, 60, 70, 80]);
+        let o = super::scale_nv12(&f, w, h, 2, 2);
+        assert_eq!(o.len(), 4 + 2);
+        assert_eq!(&o[..4], &[200, 200, 0, 0]);
+        assert_eq!(&o[4..], &[40, 50]);
+    }
+}
