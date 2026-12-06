@@ -648,7 +648,22 @@ impl App {
                         ui.separator();
                         match spec(&f.id) {
                             Some(sp) => {
+                                let preset_before = f.settings.get("presets").and_then(|v| v.as_str()).unwrap_or("expander").to_string();
                                 props_ui(ui, sp.id, sp.props, &mut f.settings);
+                                // expander_update: switching preset clears the settings and
+                                // applies that preset's defaults
+                                let preset = f.settings.get("presets").and_then(|v| v.as_str()).unwrap_or("expander").to_string();
+                                if f.id == "expander_filter" && preset != preset_before {
+                                    let gate = preset == "gate";
+                                    f.settings.clear();
+                                    f.settings.insert("presets".into(), preset.into());
+                                    f.settings.insert("ratio".into(), (if gate { 10.0 } else { 2.0 }).into());
+                                    f.settings.insert("threshold".into(), (-40.0).into());
+                                    f.settings.insert("attack_time".into(), 10.into());
+                                    f.settings.insert("release_time".into(), (if gate { 125 } else { 50 }).into());
+                                    f.settings.insert("output_gain".into(), 0.0.into());
+                                    f.settings.insert("detector".into(), "RMS".into());
+                                }
                                 if f.id == "vst_filter" {
                                     let cur = f.settings.get("plugin_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let label = std::path::Path::new(&cur)

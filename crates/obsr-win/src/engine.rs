@@ -1150,7 +1150,8 @@ fn flatten(
         let (w, h) = source_size(c, &src_name, sizes, canvas);
         let src = c.source(&src_name).cloned().unwrap_or(src);
         let fx = obsr_core::video_filters::build_effect(&src.filters, w, h);
-        let (lw, lh) = fx.scale_to.unwrap_or((w, h));
+        let scaled = obsr_core::video_filters::resolve_scale(&fx.scale, fx.scale_to, w, h, canvas);
+        let (lw, lh) = scaled.map(|s| s.0).unwrap_or((w, h));
         let it = &mut c.scenes[sc].items[idx];
         if it.needs_update(lw, lh) || it.box_scale == obsr_core::Vec2::ZERO {
             it.update_transform(lw, lh);
@@ -1171,6 +1172,7 @@ fn flatten(
             .then(Affine2::IDENTITY.translate(ax, ay))
             .then(parent);
         let mut crop = it.total_crop();
+        let effect_sampling = fx.scale.sampling;
         let mut effect = fx;
         if src.id == "game_capture"
             && !src
@@ -1190,9 +1192,16 @@ fn flatten(
         let effect = {
             let mut base = obsr_core::video_filters::VideoEffect::default();
             base.opaque = effect.opaque;
+            base.undistort = scaled.map(|s| s.1).unwrap_or(0.0);
             base.has_shader_work().then_some(base)
         };
-        let (filter, blend) = (it.scale_filter, it.blend);
+        // scale_filter draws with its own sampling (point stays point)
+        let filter = match scaled.map(|_| effect_sampling) {
+            Some(0) => ScaleFilter::Point,
+            Some(_) => ScaleFilter::Bilinear,
+            None => it.scale_filter,
+        };
+        let blend = it.blend;
         match src.kind {
             SourceKind::Scene | SourceKind::Group => {
                 flatten(

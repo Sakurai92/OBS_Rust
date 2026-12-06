@@ -233,6 +233,13 @@ float4 ps_item(VOut i) : SV_Target {
             return float4(0.0, 0.0, 0.0, 0.0);
         uv = uvrect.xy + (hdr1.z > 0.5 ? p : frac(p)) * size;
     }
+    if (textured && hdr1.w > 0.0) {
+        // bicubic/lanczos_scale.effect AspectUndistortU
+        float w = max(uvrect.z - uvrect.x, 0.00001);
+        float x = ((uv.x - uvrect.x) / w - 0.5) * 2.0;
+        x = (1.0 - hdr1.w) * (x * x * x * x * x) + hdr1.w * x;
+        uv.x = uvrect.x + (x * 0.5 + 0.5) * w;
+    }
     float4 c = textured ? (misc.y > 0.5 ? deint(uv) : tex.Sample(samp, uv)) : color;
     if (textured && misc.x > 1.5)
         c.rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; // premultiplied layer
@@ -244,15 +251,28 @@ float4 ps_item(VOut i) : SV_Target {
         c.rgb = lerp(c.rgb, clut_lookup(c.rgb), maskp.w);
     if (maskp.x > 0.5) {
         float2 muv = (i.uv - uvrect.xy) / max(uvrect.zw - uvrect.xy, 0.00001);
-        float4 m = masktex.Sample(samp, muv);
-        if (maskp.y < 0.5) c.a *= m.a;
-        else if (maskp.y < 1.5) { c.rgb *= m.rgb * maskc.rgb; c.a *= maskc.a; }
+        float mk = maskp.y;
+        if (mk > 7.5) {
+            // lock_aspect (stretch off): mask_filter_render mul_val / add_val
+            mk -= 8.0;
+            float sw, sh, mw, mh;
+            tex.GetDimensions(sw, sh);
+            masktex.GetDimensions(mw, mh);
+            bool to_x = (sw / sh) < (mw / mh);
+            float fix = to_x ? sw / mw : sh / mh;
+            float2 ms = float2(mw, mh) * fix;
+            float2 src = float2(sw, sh);
+            muv = muv * (src / ms) + (-(src * 0.5 - ms * 0.5) / ms);
+        }
+        float4 m = masktex.Sample(samp, saturate(muv));
+        if (mk < 0.5) c.a *= m.a;
+        else if (mk < 1.5) { c.rgb *= m.rgb * maskc.rgb; c.a *= maskc.a; }
         else {
             // blend_mul / blend_add / blend_sub_filter.effect: the image
             // (times color) combined with the source, alpha from the image
             float4 r = m * maskc;
-            if (maskp.y < 2.5) r.rgb = saturate(r.rgb * c.rgb);
-            else if (maskp.y < 3.5) r.rgb = saturate(r.rgb + c.rgb);
+            if (mk < 2.5) r.rgb = saturate(r.rgb * c.rgb);
+            else if (mk < 3.5) r.rgb = saturate(r.rgb + c.rgb);
             else r.rgb = saturate(r.rgb - c.rgb);
             c = r;
         }
@@ -985,6 +1005,7 @@ impl Compositor {
             };
             cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
             cbd.hdr1[2] = (!lp) as i32 as f32;
+            cbd.hdr1[3] = e.undistort;
         }
         if it.premultiplied {
             cbd.misc[0] = 2.0;

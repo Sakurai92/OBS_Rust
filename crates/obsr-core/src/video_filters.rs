@@ -94,6 +94,10 @@ pub struct VideoEffect {
     pub clut: Option<(String, f32)>,
     /// scale_filter: output size of the source
     pub scale_to: Option<(u32, u32)>,
+    /// scale_filter options resolved by the renderer (`resolve_scale`)
+    pub scale: ScaleOpts,
+    /// bicubic/lanczos undistort_factor applied when drawing (0 = off)
+    pub undistort: f32,
     /// gpu_delay (Render Delay) in milliseconds
     pub delay_ms: u32,
     /// Ignore the texture's alpha (game capture without "allow transparency").
@@ -102,6 +106,50 @@ pub struct VideoEffect {
     /// SDR white nits, HDR input max nits, HDR output max nits). Acts on
     /// HDR sources only, like OBS.
     pub tonemap: Option<(u8, f32, f32, f32)>,
+}
+
+/// scale-filter.c settings that depend on the target and canvas size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScaleOpts {
+    pub active: bool,
+    /// "W:H" (aspect only) rather than "WxH"
+    pub aspect_only: bool,
+    /// "Base (Canvas) Resolution"
+    pub base: bool,
+    /// 0 point / 1 bilinear / 2 bicubic / 3 lanczos / 4 area
+    pub sampling: u8,
+    pub undistort: bool,
+}
+
+/// scale_filter_tick: (output size, undistort factor). None when the filter
+/// leaves the source as it is.
+pub fn resolve_scale(o: &ScaleOpts, inp: Option<(u32, u32)>, cx: u32, cy: u32, canvas: (u32, u32)) -> Option<((u32, u32), f32)> {
+    if !o.active || cx == 0 || cy == 0 {
+        return None;
+    }
+    let (ix, iy) = if o.base { canvas } else { inp? };
+    if ix == 0 || iy == 0 {
+        return None;
+    }
+    let old = cx as f64 / cy as f64;
+    let new = ix as f64 / iy as f64;
+    let (mut ox, mut oy) = (cx, cy);
+    if o.aspect_only {
+        if (old - new).abs() <= 0.0001 {
+            return None;
+        }
+        if new > old {
+            ox = (cy as f64 * new) as u32;
+        } else {
+            oy = (cx as f64 / new) as u32;
+        }
+    } else {
+        ox = ix;
+        oy = iy;
+    }
+    let lower = ox < cx / 2 || oy < cy / 2;
+    let und = o.undistort && !(lower && o.sampling != 0) && matches!(o.sampling, 2 | 3);
+    Some(((ox, oy), if und { (new / old) as f32 } else { 0.0 }))
 }
 
 impl Default for VideoEffect {
@@ -124,6 +172,8 @@ impl Default for VideoEffect {
             mask: None,
             clut: None,
             scale_to: None,
+            scale: ScaleOpts::default(),
+            undistort: 0.0,
             delay_ms: 0,
             opaque: false,
             tonemap: None,
@@ -139,6 +189,7 @@ impl VideoEffect {
         let mut e = self.clone();
         e.extra_crop = Crop::default();
         e.scale_to = None;
+        e.scale = ScaleOpts::default();
         e.delay_ms = 0;
         !e.is_identity()
     }
@@ -155,6 +206,8 @@ pub fn build_passes(filters: &[Filter], src_w: u32, src_h: u32) -> Vec<VideoEffe
             let mut e = build_effect(std::slice::from_ref(f), src_w, src_h);
             e.extra_crop = Crop::default();
             e.scale_to = None;
+            e.scale = ScaleOpts::default();
+            e.undistort = 0.0;
             e.delay_ms = 0;
             e
         })
@@ -364,7 +417,9 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                         t if t.contains("blend_sub") => 4,
                         _ => 1,
                     };
-                    e.mask = Some((path.to_string(), kind, c));
+                    // stretch off keeps the image aspect (flag 8)
+                    let lock = !boolean(s, "stretch", false);
+                    e.mask = Some((path.to_string(), kind | if lock { 8 } else { 0 }, c));
                 }
             }
             "clut_filter" => {
@@ -374,13 +429,31 @@ pub fn build_effect(filters: &[Filter], src_w: u32, src_h: u32) -> VideoEffect {
                 }
             }
             "scale_filter" => {
+                // scale_filter_update
                 let res = s.get("resolution").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some((w, h)) = res.split_once('x') {
-                    if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
-                        if w > 0 && h > 0 {
-                            e.scale_to = Some((w, h));
-                        }
-                    }
+                let pair = |sep: char| {
+                    let (w, h) = res.split_once(sep)?;
+                    Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+                };
+                let samp = s.get("sampling").and_then(|v| v.as_str()).unwrap_or("bicubic").to_ascii_lowercase();
+                e.scale.sampling = match samp.as_str() {
+                    "point" => 0,
+                    "bilinear" => 1,
+                    "lanczos" => 3,
+                    "area" => 4,
+                    _ => 2,
+                };
+                e.scale.undistort = boolean(s, "undistort", false);
+                if res == "基本 (キャンバス) 解像度" || res == "Base (Canvas) Resolution" {
+                    e.scale.active = true;
+                    e.scale.base = true;
+                } else if let Some((w, h)) = pair('x').filter(|p| p.0 > 0 && p.1 > 0) {
+                    e.scale.active = true;
+                    e.scale_to = Some((w, h));
+                } else if let Some((w, h)) = pair(':').filter(|p| p.0 > 0 && p.1 > 0) {
+                    e.scale.active = true;
+                    e.scale.aspect_only = true;
+                    e.scale_to = Some((w, h));
                 }
             }
             "hdr_tonemap_filter" => {
@@ -578,6 +651,19 @@ mod tests {
     }
 
     #[test]
+    fn scale_aspect_base_undistort() {
+        let e = build_effect(&[f("scale_filter", json!({"resolution": "4:3", "undistort": true}))], 1920, 1080);
+        // wider source to 4:3: height grows (scale-filter.c aspect_ratio_only)
+        let r = resolve_scale(&e.scale, e.scale_to, 1920, 1080, (1280, 720)).unwrap();
+        assert_eq!(r.0, (1920, 1440));
+        assert!(r.1 > 0.0);
+        let e = build_effect(&[f("scale_filter", json!({"resolution": "基本 (キャンバス) 解像度", "sampling": "point"}))], 1920, 1080);
+        assert_eq!(resolve_scale(&e.scale, e.scale_to, 1920, 1080, (1280, 720)), Some(((1280, 720), 0.0)));
+        let e = build_effect(&[f("scale_filter", json!({"resolution": "未設定"}))], 1, 1);
+        assert_eq!(resolve_scale(&e.scale, e.scale_to, 1, 1, (1, 1)), None);
+    }
+
+    #[test]
     fn mask_clut_scale_parse() {
         let e = build_effect(
             &[
@@ -594,7 +680,7 @@ mod tests {
             1920,
             1080,
         );
-        assert_eq!(e.mask.as_ref().unwrap().1, 0);
+        assert_eq!(e.mask.as_ref().unwrap().1, 8);
         assert_eq!(e.clut, Some(("lut.png".into(), 0.5)));
         assert_eq!(e.scale_to, Some((1280, 720)));
         assert!(e.has_shader_work());
