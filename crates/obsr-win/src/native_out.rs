@@ -229,7 +229,12 @@ pub struct Native {
     main_div: u32,
     /// size of the frames handed to `video()`
     src: (u32, u32),
+    /// multitrack stream dump (MultitrackVideoStreamDumpEnabled)
+    dump: Option<std::fs::File>,
 }
+
+/// Where the next multitrack stream is also written as FLV.
+pub static DUMP: parking_lot::Mutex<Option<std::path::PathBuf>> = parking_lot::Mutex::new(None);
 
 struct ExtraTrack {
     enc: H264Encoder,
@@ -445,7 +450,19 @@ impl Native {
             extra,
             main_div,
             src: (cfg.width, cfg.height),
+            dump: None,
         };
+        if !me.extra.is_empty() {
+            if let Some(path) = DUMP.lock().take() {
+                match std::fs::File::create(&path) {
+                    Ok(f) => {
+                        log::info!("multitrack stream dump: {}", path.display());
+                        me.dump = Some(f);
+                    }
+                    Err(e) => log::warn!("multitrack stream dump {}: {e}", path.display()),
+                }
+            }
+        }
         // the stream's time base starts at 0 ms for every track
         me.mux = FlvMuxer::track(meta(enc_w, enc_h, main_div, enc_kbps), 0, 0);
         if me.captions {
@@ -469,6 +486,11 @@ impl Native {
             return Err("closed".into());
         };
         s.write_all(b).map_err(|e| e.to_string())?;
+        if let Some(d) = self.dump.as_mut() {
+            if d.write_all(b).is_err() {
+                self.dump = None;
+            }
+        }
         self.bytes += b.len() as u64;
         Ok(())
     }

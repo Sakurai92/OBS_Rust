@@ -321,7 +321,21 @@ impl EngineHandle {
         let p = self.shared.profile.lock().clone();
         // Enhanced Broadcasting: ask the service for the track layout first
         let mt = if kind == OutputKind::Streaming {
-            crate::multitrack::prepare(&p)?
+            let m = crate::multitrack::prepare(&p)?;
+            // MultitrackVideoOutput: dump the stream to the recording folder
+            *crate::native_out::DUMP.lock() = (m.is_some() && p.multitrack.dump).then(|| {
+                let dir = if p.rec_path.is_empty() { default_video_dir() } else { PathBuf::from(&p.rec_path) };
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join(format!("{}.flv", obsr_core::profile::format_filename(
+                    "%CCYY-%MM-%DD %hh-%mm-%ss",
+                    local_datetime(),
+                    true,
+                    0.0,
+                    (p.base_width, p.base_height),
+                    (p.output_width, p.output_height),
+                )))
+            });
+            m
         } else {
             None
         };
