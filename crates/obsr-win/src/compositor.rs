@@ -118,7 +118,7 @@ float3 clut_lookup(float3 rgb) {
 // Yadif (libobs/data/deinterlace_yadif.effect): edge-directed spatial
 // prediction clamped by the temporal difference against the previous frame.
 float4 ld(Texture2D t, float2 uv, float dx, float drow, float th, float tw) {
-    return t.Sample(samp, uv + float2(dx * tw, drow * th));
+    return t.SampleLevel(samp, uv + float2(dx * tw, drow * th), 0);
 }
 float4 yadif(float2 here, float th, float tw) {
     float4 c = ld(tex, here, 0, -1, th, tw);
@@ -202,6 +202,35 @@ float4 sample_lanczos(float2 uv) {
     return acc / max(tw, 0.00001);
 }
 
+// area.effect DrawArea (downscale box filter weighted by coverage)
+float4 sample_area(float2 uv, float2 d) {
+    float w, h;
+    tex.GetDimensions(w, h);
+    float2 base = float2(w, h);
+    float2 uv_delta = abs(d);
+    if (any(uv_delta * base <= 1.0))
+        return tex.SampleLevel(samp, uv, 0); // upscaling: bilinear
+    float2 uv_min = uv - 0.5 * uv_delta;
+    float2 uv_max = uv_min + uv_delta;
+    float2 b0 = floor(uv_min * base);
+    float2 b1 = ceil(uv_max * base);
+    float2 tdim = 1.0 / uv_delta;
+    float2 tpos = uv * tdim;
+    float2 tmin = tpos - 0.5;
+    float2 tmax = tpos + 0.5;
+    float2 scale = tdim / base;
+    float4 total = 0.0;
+    [loop] for (float y = b0.y; y < b1.y && y < b0.y + 64.0; y += 1.0) {
+        float hgt = min(y * scale.y + scale.y, tmax.y) - max(y * scale.y, tmin.y);
+        [loop] for (float x = b0.x; x < b1.x && x < b0.x + 64.0; x += 1.0) {
+            float wid = min(x * scale.x + scale.x, tmax.x) - max(x * scale.x, tmin.x);
+            int2 ld = int2(clamp(x, 0.0, w - 1.0), clamp(y, 0.0, h - 1.0));
+            total += wid * hgt * tex.Load(int3(ld, 0));
+        }
+    }
+    return total;
+}
+
 float4 deint(float2 uv) {
     uint w, h;
     tex.GetDimensions(w, h);
@@ -214,18 +243,18 @@ float4 deint(float2 uv) {
     float2 here = float2(uv.x, (row + 0.5) * th);
     if (mode == 1 || mode == 2) {
         float r = in_field ? row : row - 1.0 + 2.0 * field;
-        return tex.Sample(samp, float2(uv.x, (clamp(r, 0.0, h - 1.0) + 0.5) * th));
+        return tex.SampleLevel(samp, float2(uv.x, (clamp(r, 0.0, h - 1.0) + 0.5) * th), 0);
     }
     if (mode == 3 || mode == 4) {
-        float4 a = tex.Sample(samp, here);
-        float4 b = tex.Sample(samp, here + float2(0, in_field ? th : -th));
+        float4 a = tex.SampleLevel(samp, here, 0);
+        float4 b = tex.SampleLevel(samp, here + float2(0, in_field ? th : -th), 0);
         return (a + b) * 0.5;
     }
     if (in_field)
-        return tex.Sample(samp, here);
+        return tex.SampleLevel(samp, here, 0);
     if (mode == 7 || mode == 8)
         return yadif(here, th, tw);
-    return (tex.Sample(samp, here - float2(0, th)) + tex.Sample(samp, here + float2(0, th))) * 0.5;
+    return (tex.SampleLevel(samp, here - float2(0, th), 0) + tex.SampleLevel(samp, here + float2(0, th), 0)) * 0.5;
 }
 
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -297,15 +326,23 @@ float4 ps_item(VOut i) : SV_Target {
         x = (1.0 - hdr1.w) * (x * x * x * x * x) + hdr1.w * x;
         uv.x = uvrect.x + (x * 0.5 + 0.5) * w;
     }
-    float4 c = !textured ? color
-        : misc.y > 0.5 ? deint(uv)
-        : samp4.x > 2.5 ? sample_lanczos(uv)
-        : samp4.x > 1.5 ? sample_bicubic(uv)
-        : tex.Sample(samp, uv);
+    // derivatives up front (uniform control flow), then one sampling path
+    float2 uv_dx = float2(ddx(uv.x), ddy(uv.y));
+    float4 c = color;
+    if (textured) {
+        [branch] if (misc.y > 0.5) c = deint(uv);
+        else if (samp4.x > 3.5) c = sample_area(uv, uv_dx);
+        else if (samp4.x > 2.5) c = sample_lanczos(uv);
+        else if (samp4.x > 1.5) c = sample_bicubic(uv);
+        else c = tex.SampleLevel(samp, uv, 0);
+    }
     if (textured && misc.x > 1.5)
         c.rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; // premultiplied layer
     else if (textured && misc.x > 0.5)
         c.a = 1.0;
+    if (textured && samp4.y > 0.5 && c.a > 0.0 && c.a < 1.0)
+        // GS_IMAGE_ALPHA_PREMULTIPLY_SRGB equivalent for straight blending
+        c.rgb = linear_to_srgb(srgb_to_linear(c.rgb) * c.a) / c.a;
     if (fx1.w > 0.5)
         c = apply_fx(c, uv, textured);
     if (maskp.z > 0.5)
@@ -1068,6 +1105,7 @@ impl Compositor {
             cbd.scroll = [off(e.scroll[0]), off(e.scroll[1]), 1.0 / tw, 1.0 / th];
             cbd.hdr1[2] = (!lp) as i32 as f32;
             cbd.hdr1[3] = e.undistort;
+            cbd.samp4[1] = e.linear_alpha as i32 as f32;
         }
         if it.premultiplied {
             cbd.misc[0] = 2.0;
@@ -1110,6 +1148,7 @@ impl Compositor {
         cbd.samp4[0] = match it.filter {
             ScaleFilter::Bicubic => 2.0,
             ScaleFilter::Lanczos => 3.0,
+            ScaleFilter::Area => 4.0,
             _ => 0.0,
         };
         unsafe {

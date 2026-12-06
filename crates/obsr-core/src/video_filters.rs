@@ -98,6 +98,8 @@ pub struct VideoEffect {
     pub scale: ScaleOpts,
     /// bicubic/lanczos undistort_factor applied when drawing (0 = off)
     pub undistort: f32,
+    /// ffmpeg_source "linear_alpha": alpha applied in linear light
+    pub linear_alpha: bool,
     /// gpu_delay (Render Delay) in milliseconds
     pub delay_ms: u32,
     /// Ignore the texture's alpha (game capture without "allow transparency").
@@ -174,6 +176,7 @@ impl Default for VideoEffect {
             scale_to: None,
             scale: ScaleOpts::default(),
             undistort: 0.0,
+            linear_alpha: false,
             delay_ms: 0,
             opaque: false,
             tonemap: None,

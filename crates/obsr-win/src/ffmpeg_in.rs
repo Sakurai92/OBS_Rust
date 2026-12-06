@@ -76,7 +76,15 @@ impl FfmpegVideoIn {
 
     /// With an optional video filter (e.g. deinterlacing).
     pub fn start_vf(ffmpeg: &Path, input: &[String], vf: Option<&str>) -> std::io::Result<Self> {
-        let (input, _) = split_track(input);
+        let (input, _, sub) = split_marks(input);
+        // subtitles are burnt in after any other video filter
+        let vf_all = match (vf, sub.as_deref()) {
+            (Some(a), Some(b)) => Some(format!("{a},{b}")),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(b)) => Some(b.to_string()),
+            (None, None) => None,
+        };
+        let vf = vf_all.as_deref();
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "info", "-nostdin"])
             .args(&input)
@@ -172,20 +180,33 @@ impl Drop for FfmpegVideoIn {
 /// the input arguments.
 const TRACK_MARK: &str = "\u{2}atrack=";
 
+/// Marker carrying a subtitle filter (vlc-video "Enable subtitles").
+const SUB_MARK: &str = "\u{2}vsub=";
+
 fn split_track(input: &[String]) -> (Vec<String>, u32) {
+    let (v, t, _) = split_marks(input);
+    (v, t)
+}
+
+fn split_marks(input: &[String]) -> (Vec<String>, u32, Option<String>) {
     let mut t = 0;
+    let mut sub = None;
     let v = input
         .iter()
-        .filter(|a| match a.strip_prefix(TRACK_MARK) {
-            Some(n) => {
+        .filter(|a| {
+            if let Some(n) = a.strip_prefix(TRACK_MARK) {
                 t = n.parse().unwrap_or(0);
                 false
+            } else if let Some(f) = a.strip_prefix(SUB_MARK) {
+                sub = Some(f.to_string());
+                false
+            } else {
+                true
             }
-            None => true,
         })
         .cloned()
         .collect();
-    (v, t)
+    (v, t, sub)
 }
 
 /// Audio decode: interleaved f32 at `rate`/`channels`, delivered as planar.
@@ -321,6 +342,17 @@ pub fn input_args(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> O
             if b("loop", true) {
                 a.extend(["-stream_loop".into(), "-1".into()]);
             }
+            if files.iter().any(|f| f.contains("://")) {
+                // network items: "Network Caching" (ms) as the demuxer's
+                // buffering delay; concat needs the protocols whitelisted
+                let ms = s.get("network_caching").and_then(|v| v.as_i64()).unwrap_or(400).clamp(100, 60000);
+                a.extend([
+                    "-max_delay".into(),
+                    (ms * 1000).to_string(),
+                    "-protocol_whitelist".into(),
+                    "file,http,https,tcp,tls,rtmp,rtsp,rtp,udp,crypto,data".into(),
+                ]);
+            }
             a.extend([
                 "-f".into(),
                 "concat".into(),
@@ -332,6 +364,15 @@ pub fn input_args(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> O
             let track = s.get("track").and_then(|v| v.as_i64()).unwrap_or(1).max(1) - 1;
             if track > 0 {
                 a.push(format!("{TRACK_MARK}{track}"));
+            }
+            // "Enable subtitles" / "Subtitle Track": burn the selected stream
+            // in with the subtitles filter (reads the current file)
+            if b("subtitle_enable", false) {
+                if let Some(f) = files.first().filter(|f| !f.contains("://")) {
+                    let si = s.get("subtitle").and_then(|v| v.as_i64()).unwrap_or(1).max(1) - 1;
+                    let esc = f.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+                    a.push(format!("{SUB_MARK}subtitles='{esc}':si={si}"));
+                }
             }
             Some(a)
         }

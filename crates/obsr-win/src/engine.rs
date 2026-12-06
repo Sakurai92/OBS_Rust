@@ -1206,6 +1206,8 @@ fn flatten(
             let mut base = obsr_core::video_filters::VideoEffect::default();
             base.opaque = effect.opaque;
             base.undistort = scaled.map(|s| s.1).unwrap_or(0.0);
+            base.linear_alpha = src.id == "ffmpeg_source"
+                && src.setting_bool("linear_alpha").unwrap_or(false);
             base.has_shader_work().then_some(base)
         };
         // scale_filter draws with its own sampling (point stays point)
@@ -1670,9 +1672,14 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 } else {
                     crate::image::current_file(&src.id, &src.settings, ms)
                 };
-                let Some(path) = path else {
+                let Some(mut path) = path else {
                     continue;
                 };
+                if src.id == "image_source" && src.setting_bool("linear_alpha").unwrap_or(false) {
+                    let mut k = path.into_os_string();
+                    k.push("\u{2}lin");
+                    path = k.into();
+                }
                 // image_source "unload": free the image while it is not shown
                 if src.id == "image_source"
                     && src.setting_bool("unload").unwrap_or(false)
@@ -1908,7 +1915,13 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         // (and its position) instead of restarting on show
                         let vlc_keep = s.id == "vlc_source"
                             && s.setting_str("playback_behavior").unwrap_or("stop_restart") != "stop_restart";
+                        // ffmpeg_source_deactivate: without "restart on activate"
+                        // and "close file when inactive" playback carries on hidden
+                        let media_keep = s.id == "ffmpeg_source"
+                            && !s.setting_bool("restart_on_activate").unwrap_or(true)
+                            && !s.setting_bool("close_when_inactive").unwrap_or(false);
                         if (vlc_keep
+                            || media_keep
                             || s.id == "dshow_input"
                                 && !s
                                     .setting_bool("deactivate_when_not_showing")
@@ -2822,6 +2835,9 @@ fn load_image_key(
     key: &std::path::Path,
 ) -> windows::core::Result<Vec<crate::image::AnimFrame>> {
     let k = key.to_string_lossy();
+    if let Some(p) = k.strip_suffix("\u{2}lin") {
+        return crate::image::load_anim_linear(dev, std::path::Path::new(p));
+    }
     if let Some((p, sz)) = k.rsplit_once('\u{1}') {
         if let Some((w, h)) = sz.split_once('x') {
             if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {

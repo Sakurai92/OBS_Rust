@@ -45,6 +45,7 @@ pub fn load(dev: &Device, path: &Path) -> Result<(ID3D11Texture2D, u32, u32)> {
         let stride = w * 4;
         let mut buf = vec![0u8; (stride * h) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+        linear_alpha(&mut buf);
         let (buf, w, h) = match BOX.with(|b| b.get()) {
             Some((cx, cy)) => (fit_box(&buf, w, h, cx, cy), cx, cy),
             None => (buf, w, h),
@@ -101,6 +102,37 @@ unsafe fn meta_u16(q: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
 
 thread_local! {
     static BOX: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    /// image_source "linear_alpha" (GS_IMAGE_ALPHA_PREMULTIPLY_SRGB)
+    static LINEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Decode with alpha applied in linear space (image_source "linear_alpha").
+pub fn load_anim_linear(dev: &Device, path: &Path) -> Result<Vec<AnimFrame>> {
+    LINEAR.with(|l| l.set(true));
+    let r = load_anim(dev, path);
+    LINEAR.with(|l| l.set(false));
+    r
+}
+
+/// GS_IMAGE_ALPHA_PREMULTIPLY_SRGB: premultiply in linear light, stored
+/// back as straight sRGB so the compositor's straight-alpha blend gives
+/// the same result as OBS' premultiplied draw.
+fn linear_alpha(buf: &mut [u8]) {
+    if !LINEAR.with(|l| l.get()) {
+        return;
+    }
+    let to_lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let to_srgb = |c: f32| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as f32 / 255.0;
+        if a <= 0.0 || a >= 1.0 {
+            continue;
+        }
+        for c in &mut px[..3] {
+            let v = to_srgb(to_lin(*c as f32 / 255.0) * a) / a;
+            *c = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 /// load_anim scaled into a cx x cy box keeping the aspect ratio, centered
@@ -232,9 +264,17 @@ pub fn load_anim(dev: &Device, path: &Path) -> Result<Vec<AnimFrame>> {
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 D3D11_BIND_SHADER_RESOURCE,
             )?;
+            let mut lin;
+            let view: &[u8] = if LINEAR.with(|l| l.get()) {
+                lin = canvas.clone();
+                linear_alpha(&mut lin);
+                &lin
+            } else {
+                &canvas
+            };
             match BOX.with(|b| b.get()) {
                 Some((bx, by)) => {
-                    let boxed = fit_box(&canvas, cw, ch, bx, by);
+                    let boxed = fit_box(view, cw, ch, bx, by);
                     let t = dev.texture(bx, by, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE)?;
                     dev.context
                         .UpdateSubresource(&t, 0, None, boxed.as_ptr() as _, bx * 4, 0);
@@ -242,7 +282,7 @@ pub fn load_anim(dev: &Device, path: &Path) -> Result<Vec<AnimFrame>> {
                 }
                 None => {
                     dev.context
-                        .UpdateSubresource(&tex, 0, None, canvas.as_ptr() as _, stride as u32, 0);
+                        .UpdateSubresource(&tex, 0, None, view.as_ptr() as _, stride as u32, 0);
                     out.push((tex, cw, ch, if delay < 20 { 100 } else { delay }));
                 }
             }
