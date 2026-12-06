@@ -256,6 +256,26 @@ pub fn input_args(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> O
                 // -re reads at native rate; speed is approximated with setpts below
                 a.extend(["-itsscale".into(), format!("{}", 100.0 / speed as f64)]);
             }
+            if b("hw_decode", false) {
+                a.extend(["-hwaccel".into(), "auto".into()]);
+            }
+            if !local {
+                // ffmpeg_source: input_format, reconnect_delay_sec, buffering_mb
+                let fmt = st("input_format");
+                if !fmt.trim().is_empty() {
+                    a.extend(["-f".into(), fmt.trim().to_string()]);
+                }
+                if src.to_ascii_lowercase().starts_with("http") {
+                    let d = s.get("reconnect_delay_sec").and_then(|v| v.as_i64()).unwrap_or(10);
+                    a.extend(["-reconnect".into(), "1".into(), "-reconnect_delay_max".into(), d.to_string()]);
+                }
+            }
+            // "FFmpeg Options": option=value pairs separated by spaces
+            for kv in st("ffmpeg_options").split_whitespace() {
+                if let Some((k, v)) = kv.split_once('=') {
+                    a.extend([format!("-{k}"), v.to_string()]);
+                }
+            }
             a.extend(["-i".into(), src]);
             Some(a)
         }

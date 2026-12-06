@@ -4115,12 +4115,27 @@ impl App {
                     }
                 }
                 "vlc_source" => {
-                    for (k, l, d) in [("loop", "プレイリストをループ", true), ("shuffle", "プレイリストをシャッフル", false)] {
+                    for (k, l, d) in [("loop", "プレイリストをループ再生", true), ("shuffle", "プレイリストをシャッフルする", false)] {
                         let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
                         if ui.checkbox(&mut v, l).changed() {
                             s.insert(k.into(), v.into());
                         }
                     }
+                    let bh = s.get("playback_behavior").and_then(|v| v.as_str()).unwrap_or("stop_restart").to_string();
+                    let bhs = [
+                        ("stop_restart", "表示されていないときは停止し、表示時に再開する"),
+                        ("pause_unpause", "表示されていないときに一時停止、表示時に一時停止を解除する"),
+                        ("always_play", "表示されていないときにも常に再生する"),
+                    ];
+                    egui::ComboBox::from_label("表示の動作")
+                        .selected_text(bhs.iter().find(|x| x.0 == bh).map(|x| x.1).unwrap_or(bhs[0].1))
+                        .show_ui(ui, |ui| {
+                            for (v, l) in bhs {
+                                if ui.selectable_label(bh == v, l).clicked() {
+                                    s.insert("playback_behavior".into(), v.into());
+                                }
+                            }
+                        });
                     ui.label("プレイリスト");
                     let mut pl: Vec<serde_json::Value> =
                         s.get("playlist").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -4169,48 +4184,119 @@ impl App {
                     if pl != before {
                         s.insert("playlist".into(), serde_json::Value::Array(pl));
                     }
+                    for (k, l, r, d, suf) in [
+                        ("network_caching", "ネットワークキャッシュ", 100..=60000, 400i64, " ms"),
+                        ("track", "音声トラック", 1..=10, 1, ""),
+                    ] {
+                        let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+                        ui.horizontal(|ui| {
+                            ui.label(l);
+                            if ui.add(egui::DragValue::new(&mut v).range(r).suffix(suf)).changed() {
+                                s.insert(k.into(), v.into());
+                            }
+                        });
+                    }
+                    let mut se = s.get("subtitle_enable").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if ui.checkbox(&mut se, "字幕を有効にする").changed() {
+                        s.insert("subtitle_enable".into(), se.into());
+                    }
+                    let mut st = s.get("subtitle").and_then(|v| v.as_i64()).unwrap_or(1);
+                    ui.horizontal(|ui| {
+                        ui.label("字幕トラック");
+                        if ui.add(egui::DragValue::new(&mut st).range(1..=1000)).changed() {
+                            s.insert("subtitle".into(), st.into());
+                        }
+                    });
                 }
                 "ffmpeg_source" => {
-                    let mut local = s.get("is_local_file").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut local, "ローカルファイル").changed() {
-                        s.insert("is_local_file".into(), local.into());
-                    }
+                    // ffmpeg_source_getproperties order / is_local_file_modified
+                    let b = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                    let check = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str, d: bool| {
+                        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                        let r = ui.checkbox(&mut v, l);
+                        if r.changed() {
+                            s.insert(k.into(), v.into());
+                        }
+                        r
+                    };
+                    let slider = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str, r: std::ops::RangeInclusive<i64>, d: i64, suf: &str| {
+                        let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+                        ui.horizontal(|ui| {
+                            ui.label(l);
+                            if ui.add(egui::Slider::new(&mut v, r).suffix(suf)).changed() {
+                                s.insert(k.into(), v.into());
+                            }
+                        });
+                    };
+                    let text = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str| {
+                        let mut u = s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label(l);
+                            let r = ui.text_edit_singleline(&mut u);
+                            if r.changed() {
+                                s.insert(k.into(), u.into());
+                            }
+                            r
+                        })
+                        .inner
+                    };
+                    check(ui, &mut s, "is_local_file", "ローカルファイル", true);
+                    let local = b(&s, "is_local_file", true);
                     if local {
                         let cur = s.get("local_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         ui.horizontal(|ui| {
+                            ui.label("ローカルファイル");
                             ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
                             if ui.button("参照").clicked() {
+                                let media = ["mp4", "m4v", "ts", "mov", "mxf", "flv", "mkv", "avi", "gif", "webm", "mp3", "aac", "ogg", "wav", "opus", "flac", "m4a"];
+                                let video = ["mp4", "m4v", "ts", "mov", "mxf", "flv", "mkv", "avi", "gif", "webm"];
+                                let audio = ["mp3", "aac", "ogg", "wav", "opus", "flac", "m4a"];
                                 if let Some(f) = rfd::FileDialog::new()
-                                    .add_filter("メディア", &["mp4", "ts", "mov", "flv", "mkv", "avi", "gif", "webm", "mp3", "aac", "ogg", "wav", "m4a"])
+                                    .add_filter("すべてのメディアファイル", &media)
+                                    .add_filter("ビデオファイル", &video)
+                                    .add_filter("オーディオファイル", &audio)
+                                    .add_filter("すべてのファイル", &["*"])
                                     .pick_file()
                                 {
                                     s.insert("local_file".into(), f.display().to_string().into());
                                 }
                             }
                         });
-                        let mut lp = s.get("looping").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if ui.checkbox(&mut lp, "繰り返し").changed() {
-                            s.insert("looping".into(), lp.into());
-                        }
-                    } else {
-                        let mut u = s.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ui.horizontal(|ui| {
-                            ui.label("入力");
-                            if ui.text_edit_singleline(&mut u).changed() {
-                                s.insert("input".into(), u.into());
+                        check(ui, &mut s, "looping", "ループ (繰り返し)", false);
+                    }
+                    check(ui, &mut s, "restart_on_activate", "ソースがアクティブになったときに再生を再開する", true);
+                    if !local {
+                        slider(ui, &mut s, "buffering_mb", "ネットワークバッファリング", 0..=16, 2, " MB");
+                        text(ui, &mut s, "input", "入力");
+                        text(ui, &mut s, "input_format", "入力フォーマット");
+                        slider(ui, &mut s, "reconnect_delay_sec", "再接続の遅延", 1..=60, 10, " S");
+                    }
+                    check(ui, &mut s, "hw_decode", "利用可能な場合はハードウェアデコードを使用する", false);
+                    check(ui, &mut s, "clear_on_media_end", "再生終了時に何も表示しない", true);
+                    check(ui, &mut s, "close_when_inactive", "非アクティブ時にファイルを閉じる", false).on_hover_text(
+                        "ソースが配信または録画に表示されていないときにファイルを閉じます。\nこれによりソースが非アクティブのときにファイルを変更することができますが、\nソースが再度アクティブになる際に開始の遅延が発生することがあります。",
+                    );
+                    if local {
+                        slider(ui, &mut s, "speed_percent", "速度", 1..=200, 100, "%");
+                    }
+                    let cr = s.get("color_range").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let crs = [(0i64, "自動"), (1, "リミテッド"), (2, "フル")];
+                    egui::ComboBox::from_label("YUV色範囲")
+                        .selected_text(crs.iter().find(|x| x.0 == cr).map(|x| x.1).unwrap_or("自動"))
+                        .show_ui(ui, |ui| {
+                            for (v, l) in crs {
+                                if ui.selectable_label(cr == v, l).clicked() {
+                                    s.insert("color_range".into(), v.into());
+                                }
                             }
                         });
+                    check(ui, &mut s, "linear_alpha", "アルファ値を線形空間に適用する", false);
+                    if !local {
+                        check(ui, &mut s, "seekable", "シーク可能", false);
                     }
-                    for (k, l) in [("restart_on_activate", "ソースがアクティブになったときに再生を再開する"), ("clear_on_media_end", "再生終了時に何も表示しない")] {
-                        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
-                        if ui.checkbox(&mut v, l).changed() {
-                            s.insert(k.into(), v.into());
-                        }
-                    }
-                    let mut sp = s.get("speed_percent").and_then(|v| v.as_i64()).unwrap_or(100);
-                    if ui.add(egui::Slider::new(&mut sp, 1..=200).text("速度 (%)")).changed() {
-                        s.insert("speed_percent".into(), sp.into());
-                    }
+                    text(ui, &mut s, "ffmpeg_options", "FFmpegオプション").on_hover_text(
+                        "FFmpegのオプションを設定することができます。オプション=値 形式のオプションのみ受け入れます。\nスペースで区切ることで複数のオプションを設定することができます。\n例: rtsp_transport=tcp rtsp_flags=prefer_tcp",
+                    );
                 }
                 "image_source" => {
                     let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -4219,13 +4305,20 @@ impl App {
                         ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
                         if ui.button("参照").clicked() {
                             if let Some(f) = rfd::FileDialog::new()
-                                .add_filter("画像", &["bmp", "tga", "png", "jpeg", "jpg", "gif", "psd", "webp", "jxr", "tif", "tiff"])
+                                .add_filter("画像", &["bmp", "tga", "png", "jpeg", "jpg", "jxr", "gif", "psd", "webp"])
                                 .pick_file()
                             {
                                 s.insert("file".into(), f.display().to_string().into());
                             }
                         }
                     });
+                    // image_source_properties: unload, linear_alpha
+                    for (k, l) in [("unload", "表示されていないときに画像を読み込まない"), ("linear_alpha", "アルファ値を線形空間に適用する")] {
+                        let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ui.checkbox(&mut v, l).changed() {
+                            s.insert(k.into(), v.into());
+                        }
+                    }
                 }
                 id if id.starts_with("slideshow") => {
                     // ss_properties (obs-slideshow-mk2.c), same order
