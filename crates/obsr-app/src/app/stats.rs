@@ -103,7 +103,10 @@ impl App {
         }
         let skipped = st.skipped_frames.saturating_sub(self.stats.base.0);
         let total = st.total_frames.saturating_sub(self.stats.base.1);
-        let rec_path = self.engine.shared.profile.lock().rec_path.clone();
+        let mut rec_path = self.engine.shared.profile.lock().rec_path.clone();
+        if rec_path.is_empty() {
+            rec_path = obsr_win::engine::default_video_dir().display().to_string();
+        }
         let fps_set = {
             let p = self.engine.shared.profile.lock();
             p.fps_num as f64 / p.fps_den.max(1) as f64

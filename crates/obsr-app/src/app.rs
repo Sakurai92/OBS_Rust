@@ -3538,9 +3538,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
         .get("read_from_file")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if ui
-        .checkbox(&mut from_file, "ファイルからの読み取り")
-        .changed()
+    if propview::check(ui, &mut from_file, "ファイルからの読み取り").changed()
     {
         s.insert("read_from_file".into(), from_file.into());
     }
@@ -3550,7 +3548,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        ui.horizontal(|ui| {
+        propview::row(ui, "テキストファイル", |ui| {
             ui.label(if cur.is_empty() {
                 "（未選択）"
             } else {
@@ -3571,8 +3569,8 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        ui.label("テキスト");
-        if ui.text_edit_multiline(&mut t).changed() {
+        let r = propview::row(ui, "テキスト", |ui| ui.add(egui::TextEdit::multiline(&mut t).desired_width(f32::INFINITY)));
+        if r.changed() {
             s.insert("text".into(), t.into());
         }
     }

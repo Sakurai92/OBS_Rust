@@ -170,7 +170,7 @@ fn show(d: &mut Layout, t: &Tab, center: egui::Pos2) {
             }
         }
         None => {
-            let size = if matches!(t, Tab::Browser(_)) { egui::vec2(400.0, 600.0) } else { egui::vec2(580.0, 330.0) };
+            let size = if matches!(t, Tab::Browser(_)) { egui::vec2(400.0, 600.0) } else { egui::vec2(760.0, 330.0) };
             let s: SurfaceIndex = d.add_window(tabs);
             if let Some(w) = d.get_window_state_mut(s) {
                 w.set_position(center - size / 2.0).set_size(size);
