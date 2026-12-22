@@ -20,4 +20,4 @@ parking_lot.workspace = true
 obsr-win = { path = "../obsr-win" }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 rfd = "0.18"
-windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Threading", "Win32_Security"] }

@@ -126,6 +126,7 @@ const SOURCE_KEYS: &[&str] = &[
     "balance",
     "sync",
     "monitoring_type",
+    "monitoring_enabled",
     "enabled",
     "filters",
 ];
@@ -154,7 +155,12 @@ fn load_source(v: &Value) -> Source {
     src.mixers = i(v, "mixers", 0x3F) as u32;
     src.balance = f(v, "balance", 0.5) as f32;
     src.sync = i(v, "sync", 0);
-    src.monitoring_type = i(v, "monitoring_type", 0);
+    // OBS 33: monitoring is on or off ("monitor only" became on)
+    let on = match v.get("monitoring_enabled").and_then(|x| x.as_bool()) {
+        Some(b) => b,
+        None => i(v, "monitoring_type", 0) != 0,
+    };
+    src.monitoring_type = if on { 2 } else { 0 };
     src.enabled = b(v, "enabled", true);
     if let Some(fs) = v.get("filters").and_then(|x| x.as_array()) {
         src.filters = fs
@@ -375,6 +381,7 @@ impl SceneCollection {
         o.insert("balance".into(), json!(src.balance));
         o.insert("sync".into(), json!(src.sync));
         o.insert("monitoring_type".into(), json!(src.monitoring_type));
+        o.insert("monitoring_enabled".into(), json!(src.monitoring_type != 0));
         o.insert("enabled".into(), json!(src.enabled));
         o.insert(
             "filters".into(),

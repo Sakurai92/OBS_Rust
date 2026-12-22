@@ -424,18 +424,32 @@ impl App {
     }
 
     pub(super) fn paste_filters(&mut self) {
-        let (Some(from), Some(to)) = (self.edit.copied_filters.clone(), self.target_source())
-        else {
-            return;
-        };
+        if let Some(to) = self.target_source() {
+            self.paste_filters_to(&to);
+        }
+    }
+
+    pub(super) fn paste_filters_to(&mut self, to: &str) {
+        let Some(from) = self.edit.copied_filters.clone() else { return };
         if from == to {
             return;
         }
         self.with_coll(|c| {
-            let Some(fs) = c.source(&from).map(|s| s.filters.clone()) else {
-                return;
+            let global = |c: &obsr_core::SceneCollection, n: &str| c.global_audio.iter().position(|g| g.1.name == n);
+            let fs = match global(c, &from) {
+                Some(i) => c.global_audio[i].1.filters.clone(),
+                None => match c.source(&from) {
+                    Some(s) => s.filters.clone(),
+                    None => return,
+                },
             };
-            let Some(dst) = c.source_mut(&to) else { return };
+            let dst = match global(c, to) {
+                Some(i) => &mut c.global_audio[i].1,
+                None => match c.source_mut(to) {
+                    Some(s) => s,
+                    None => return,
+                },
+            };
             for mut f in fs {
                 let base = f.name.clone();
                 let mut n = 2;
@@ -1003,25 +1017,10 @@ impl App {
                                 {
                                     changes.push((s.name.clone(), "sync", (ms * 1_000_000).into()));
                                 }
-                                let cur = s.monitoring_type;
-                                let labels = [
-                                    "モニターオフ",
-                                    "モニターのみ (出力はミュート)",
-                                    "モニターと出力",
-                                ];
-                                egui::ComboBox::from_id_salt(("mon", &s.name))
-                                    .selected_text(labels[cur.clamp(0, 2) as usize])
-                                    .show_ui(ui, |ui| {
-                                        for (i, l) in labels.iter().enumerate() {
-                                            if ui.selectable_label(cur == i as i64, *l).clicked() {
-                                                changes.push((
-                                                    s.name.clone(),
-                                                    "monitoring_type",
-                                                    (i as i64).into(),
-                                                ));
-                                            }
-                                        }
-                                    });
+                                let mut mon = s.monitoring_type != 0;
+                                if ui.checkbox(&mut mon, obsr_core::locale::tr("Enable")).changed() {
+                                    changes.push((s.name.clone(), "monitoring_type", (if mon { 2i64 } else { 0 }).into()));
+                                }
                                 ui.horizontal(|ui| {
                                     for t in 0..6 {
                                         let mut on = s.mixers & (1 << t) != 0;

@@ -43,10 +43,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
-/// `--safe-mode`: scripts and the WebSocket server are not started (OBS 30 safe mode).
-pub fn safe_mode() -> bool {
-    std::env::args().any(|a| a == "--safe-mode")
-}
+pub use super::startup::safe_mode;
 
 impl App {
     /// ヘルプ(H), in OBS' order.
@@ -103,6 +100,9 @@ impl App {
         self.save_now();
         if let Ok(exe) = std::env::current_exe() {
             let mut c = std::process::Command::new(exe);
+            c.args(std::env::args().skip(1).filter(|a| a != "--safe-mode"));
+            // the new process must see neither the mutex nor the sentinel
+            super::startup::finish();
             if safe {
                 c.arg("--safe-mode");
             }

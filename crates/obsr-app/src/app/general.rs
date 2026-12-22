@@ -55,6 +55,8 @@ pub struct GeneralSettings {
     /// [BasicWindow] SysTrayEnabled / SysTrayWhenStarted / SysTrayMinimizeToTray
     pub sys_tray_enabled: bool,
     pub sys_tray_when_started: bool,
+    /// [General] WarnedAboutUnassignedSources
+    pub warned_unassigned: bool,
     pub sys_tray_minimize: bool,
     /// [General] HotkeyFocusType
     pub hotkey_focus: String,
@@ -181,6 +183,7 @@ impl Default for GeneralSettings {
             hide_from_capture: false,
             sys_tray_enabled: true,
             sys_tray_when_started: false,
+            warned_unassigned: false,
             sys_tray_minimize: false,
             hotkey_focus: "NeverDisableHotkeys".into(),
             browser_hw_accel: true,
@@ -285,6 +288,7 @@ impl GeneralSettings {
             hide_from_capture: b(w, "HideOBSWindowsFromCapture", false),
             sys_tray_enabled: b(w, "SysTrayEnabled", true),
             sys_tray_when_started: b(w, "SysTrayWhenStarted", false),
+            warned_unassigned: b("General", "WarnedAboutUnassignedSources", false),
             sys_tray_minimize: b(w, "SysTrayMinimizeToTray", false),
             hotkey_focus: ini
                 .get("General", "HotkeyFocusType")
@@ -357,6 +361,7 @@ impl GeneralSettings {
         ini.set(w, "HideOBSWindowsFromCapture", self.hide_from_capture);
         ini.set(w, "SysTrayEnabled", self.sys_tray_enabled);
         ini.set(w, "SysTrayWhenStarted", self.sys_tray_when_started);
+        ini.set("General", "WarnedAboutUnassignedSources", self.warned_unassigned);
         ini.set(w, "SysTrayMinimizeToTray", self.sys_tray_minimize);
         ini.set("General", "HotkeyFocusType", &self.hotkey_focus);
         ini.set("General", "BrowserHWAccel", self.browser_hw_accel);

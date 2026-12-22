@@ -15,7 +15,7 @@ pub const DOCKS: [&str; 5] = [
     "コントロール",
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewPrefs {
     pub docks: [bool; 5],
@@ -29,6 +29,11 @@ pub struct ViewPrefs {
     pub source_icons: bool,
     /// audio mixer vertical layout (BasicWindow VerticalVolControl)
     pub mixer_vertical: bool,
+    /// BasicWindow MixerShowHidden / MixerShowInactive / MixerKeep…Last
+    pub mixer_show_hidden: bool,
+    pub mixer_show_inactive: bool,
+    pub mixer_hidden_last: bool,
+    pub mixer_inactive_last: bool,
     /// scenes dock grid mode (BasicWindow gridMode)
     pub scene_grid: bool,
 }
@@ -43,7 +48,11 @@ impl Default for ViewPrefs {
             source_toolbar: true,
             listbox_toolbars: true,
             source_icons: true,
-            mixer_vertical: false,
+            mixer_vertical: true,
+            mixer_show_hidden: false,
+            mixer_show_inactive: false,
+            mixer_hidden_last: false,
+            mixer_inactive_last: false,
             scene_grid: false,
         }
     }

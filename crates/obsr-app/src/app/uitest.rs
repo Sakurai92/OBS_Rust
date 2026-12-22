@@ -137,6 +137,15 @@ fn plan() -> Vec<Step> {
         }));
     }
     v.push(step("main_sources", |_| Ok(())));
+    v.push(step("source_select", |a| {
+        a.open_source_select();
+        Ok(())
+    }));
+    v.push(step("source_select_type", |a| {
+        a.open_source_select();
+        a.source_select.kind = "color_source_v3".into();
+        Ok(())
+    }));
     for tab in 0..=8u8 {
         v.push(step(&format!("settings_{tab}"), move |a| {
             a.open_settings();

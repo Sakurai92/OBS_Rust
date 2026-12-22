@@ -11,7 +11,7 @@ pub struct Paths {
 }
 
 pub fn rust_root() -> PathBuf {
-    appdata().join("obs-rust")
+    obsr_core::config_root().join("obs-rust")
 }
 
 fn set_global(key: &str, val: &str) {
@@ -54,7 +54,7 @@ fn obs_current(root: &Path) -> (Option<String>, Option<String>) {
 
 impl Paths {
     pub fn load_or_init() -> (Paths, SceneCollection, Profile, Option<String>) {
-        let root = appdata().join("obs-rust");
+        let root = rust_root();
         let gpath = root.join("global.ini");
         let mut note = None;
         let mut g = Ini::load(&gpath).unwrap_or_default();
@@ -62,12 +62,14 @@ impl Paths {
             // first run: import the current OBS collection + profile if OBS is installed
             let _ = std::fs::create_dir_all(root.join("basic/scenes"));
             let obs = obs_root();
-            let (coll, prof) = obs_current(&obs);
+            // portable mode starts with its own, empty configuration
+            let portable = obsr_core::config_root() != appdata();
+            let (coll, prof) = if portable { (None, None) } else { obs_current(&obs) };
             let coll = coll.unwrap_or_else(|| "Untitled".into());
             let prof = prof.unwrap_or_else(|| "Untitled".into());
             let src = obs.join("basic/scenes").join(format!("{coll}.json"));
             let dst = root.join("basic/scenes").join(format!("{coll}.json"));
-            if src.exists() && std::fs::copy(&src, &dst).is_ok() {
+            if !portable && src.exists() && std::fs::copy(&src, &dst).is_ok() {
                 note = Some(format!(
                     "OBS のシーンコレクション「{coll}」を読み込みました"
                 ));
@@ -76,7 +78,7 @@ impl Paths {
             let _ = std::fs::create_dir_all(&pdst);
             for f in ["basic.ini", "service.json"] {
                 let s = obs.join("basic/profiles").join(&prof).join(f);
-                if s.exists() {
+                if !portable && s.exists() {
                     let _ = std::fs::copy(&s, pdst.join(f));
                 }
             }

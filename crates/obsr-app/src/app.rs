@@ -11,8 +11,11 @@ mod interact;
 mod menus;
 mod missing;
 mod multiview;
+mod mixer;
 mod propview;
 mod scripts;
+mod source_select;
+mod startup;
 mod stats;
 mod tools;
 mod transition_ui;
@@ -35,6 +38,9 @@ use obsr_win::{Engine, OutputKind};
 use std::time::{Duration, Instant};
 
 pub fn run() -> eframe::Result {
+    if !startup::init() {
+        return Ok(());
+    }
     tools::init_logger();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -43,7 +49,7 @@ pub fn run() -> eframe::Result {
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("OBS_Rust", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("OBS_Rust", opts, Box::new(|cc| Ok(Box::new(startup::Boot::new(&cc.egui_ctx)))))
 }
 
 /// Source types offered in the "+" menu (OBS id, Japanese label as in OBS' ja-JP locale).
@@ -188,7 +194,6 @@ struct App {
     /// SwapScenesMode: scene to put in preview once the transition stops
     pending_swap: Option<String>,
     /// displayed meter levels with VolumeMeter decay (MeterDecayRate dB/s)
-    meter_disp: (std::collections::HashMap<String, Vec<f32>>, Instant),
     src_proj: frontend::SourceProjectors,
     /// properties dialog: source name and its settings when opened (キャンセル)
     props_orig: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -232,13 +237,27 @@ struct App {
     docks: docks::Docks,
     generic_new_key: String,
     uitest: Option<uitest::UiTest>,
+    source_select: source_select::SourceSelect,
+    mixer_ui: mixer::MixerUi,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         *obsr_core::services::PATHS.lock() = crate::paths::services_json_paths();
-        install_japanese_font(&cc.egui_ctx);
-        let (paths, collection, profile, note) = Paths::load_or_init();
+        install_japanese_font(ctx);
+        let (mut paths, mut collection, mut profile, note) = Paths::load_or_init();
+        // --profile / --collection / --scene
+        let o = startup::opts();
+        if let Some(n) = Paths::list_profiles().iter().find(|n| **n == o.profile) {
+            profile = paths.use_profile(n);
+        }
+        if let Some(n) = Paths::list_collections().iter().find(|n| **n == o.collection) {
+            collection = paths.use_collection(n);
+        }
+        if collection.scenes.iter().any(|s| s.name == o.scene) {
+            collection.current_scene = o.scene.clone();
+            collection.current_program_scene = o.scene.clone();
+        }
         obsr_win::browser::HW_ACCEL.store(
             general::GeneralSettings::load().browser_hw_accel,
             std::sync::atomic::Ordering::Relaxed,
@@ -282,7 +301,6 @@ impl App {
             transform_edit: None,
             projectors: Vec::new(),
             pending_swap: None,
-            meter_disp: (std::collections::HashMap::new(), Instant::now()),
             src_proj: Default::default(),
             props_orig: None,
             ws_cfg: obsr_win::websocket::Config::default(),
@@ -302,7 +320,7 @@ impl App {
             out_devices: Vec::new(),
             dshow: (Vec::new(), Vec::new()),
             dshow_modes: Default::default(),
-            fader: FaderType::Cubic,
+            fader: FaderType::Log,
             last_rec_path: None,
             general: general::GeneralSettings::load(),
             update: Default::default(),
@@ -320,6 +338,8 @@ impl App {
             docks: Default::default(),
             generic_new_key: String::new(),
             uitest: uitest::UiTest::from_env(),
+            source_select: Default::default(),
+            mixer_ui: Default::default(),
         };
         app.scripts_load();
         app.tools
@@ -337,7 +357,7 @@ impl App {
             };
         }
         obsr_win::game_capture::register_vulkan_layer();
-        general::apply_theme(&cc.egui_ctx, &app.general);
+        general::apply_theme(ctx, &app.general);
         app.load_preview_state();
         app.init_websocket();
         app
@@ -417,7 +437,7 @@ impl App {
         self.selected_item = None;
         self.reset_undo();
         self.load_preview_state();
-        self.missing.scan = true;
+        self.missing.scan = !startup::opts().disable_missing_files_check;
         self.dirty = true;
         self.msg(format!("シーンコレクション「{name}」に切り替えました"));
     }
@@ -467,7 +487,7 @@ impl App {
     }
 
     fn ws_config_path() -> std::path::PathBuf {
-        std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        obsr_core::config_root()
             .join("obs-rust/plugin_config/obs-websocket/config.json")
     }
 
@@ -2354,46 +2374,9 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            ui.menu_button("＋", |ui| {
-                for (id, label) in ADDABLE {
-                    if ui.button(*label).clicked() {
-                        self.add_source(id, label);
-                        ui.close();
-                    }
-                }
-                // obs_register_source from scripts
-                let st = self.scripts.src_types.clone();
-                if !st.is_empty() {
-                    ui.separator();
-                    for (id, label, _) in st {
-                        if ui.button(&label).clicked() {
-                            self.add_source(&id, &label);
-                            ui.close();
-                        }
-                    }
-                }
-                ui.separator();
-                ui.menu_button("既存のソースを追加", |ui| {
-                    let existing: Vec<String> = {
-                        let c = self.engine.shared.collection.lock();
-                        c.sources
-                            .iter()
-                            .filter(|s| s.kind == SourceKind::Input && s.name != scene)
-                            .map(|s| s.name.clone())
-                            .collect()
-                    };
-                    for n in existing {
-                        if ui.button(&n).clicked() {
-                            self.with_coll(|c| {
-                                if let Some(s) = c.scene_mut(&scene) {
-                                    s.add(n.clone());
-                                }
-                            });
-                            ui.close();
-                        }
-                    }
-                });
-            });
+            if ui.button("＋").on_hover_text("ソース追加").clicked() {
+                self.open_source_select();
+            }
             if ui
                 .small_button("－")
                 .on_hover_text("選択したソースを削除")
@@ -2481,14 +2464,10 @@ impl App {
     fn item_menu(&mut self, ui: &mut egui::Ui, id: i64) {
         // OBSBasic::CreateSourcePopupMenu order
         self.selected_item = Some(id);
-        ui.menu_button("追加", |ui| {
-            for (sid, label) in ADDABLE {
-                if ui.button(*label).clicked() {
-                    self.add_source(sid, label);
-                    ui.close();
-                }
-            }
-        });
+        if ui.button("ソース追加").clicked() {
+            self.open_source_select();
+            ui.close();
+        }
         ui.separator();
         if ui.add(egui::Button::new("コピー").shortcut_text("Ctrl+C")).clicked() {
             self.copy_items();
@@ -2891,266 +2870,6 @@ impl App {
                     ui.close();
                 }
             }
-        });
-    }
-
-    fn mixer_set_priv(&mut self, name: &str, k: &str, v: bool) {
-        let (name, k) = (name.to_string(), k.to_string());
-        self.with_coll(|c| {
-            let src = if let Some(g) = c.global_audio.iter_mut().find(|(_, g)| g.name == name) {
-                Some(&mut g.1)
-            } else {
-                c.source_mut(&name)
-            };
-            if let Some(src) = src {
-                let p = src
-                    .extra
-                    .entry("private_settings".to_string())
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(o) = p.as_object_mut() {
-                    o.insert(k, v.into());
-                }
-            }
-        });
-    }
-
-    fn mixer_set_volume(&mut self, name: &str, vol: Option<f32>, muted: Option<bool>) {
-        let name = name.to_string();
-        self.with_coll(|c| {
-            let src = if let Some(g) = c.global_audio.iter_mut().find(|(_, g)| g.name == name) {
-                Some(&mut g.1)
-            } else {
-                c.source_mut(&name)
-            };
-            if let Some(src) = src {
-                if let Some(v) = vol {
-                    src.volume = v;
-                }
-                if let Some(m) = muted {
-                    src.muted = m;
-                }
-            }
-        });
-    }
-
-    /// The ⋮ menu of one volume control (VolControl context menu).
-    fn mixer_item_menu(&mut self, ui: &mut egui::Ui, name: &str, locked: bool, all: &[String]) {
-        let mut l = locked;
-        if ui.checkbox(&mut l, "音量をロック").changed() {
-            self.mixer_set_priv(name, "volume_locked", l);
-            ui.close();
-        }
-        if ui.button("非表示").clicked() {
-            self.mixer_set_priv(name, "mixer_hidden", true);
-            ui.close();
-        }
-        if ui.button("すべて再表示").clicked() {
-            for x in all {
-                self.mixer_set_priv(x, "mixer_hidden", false);
-            }
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("フィルタ").clicked() {
-            self.filters_for = Some((name.to_string(), 0));
-            ui.close();
-        }
-        if ui.button("プロパティ").clicked() {
-            self.open_props(name);
-            ui.close();
-        }
-        if ui.button("オーディオの詳細プロパティ").clicked() {
-            self.edit.audio_open = true;
-            ui.close();
-        }
-    }
-
-    fn mixer_dock(&mut self, ui: &mut egui::Ui) {
-        ui.strong("音声ミキサー");
-        let priv_bool = |s: &Source, k: &str| {
-            s.extra
-                .get("private_settings")
-                .and_then(|p| p.get(k))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        };
-        let list: Vec<Source> = {
-            let c = self.engine.shared.collection.lock();
-            let mut v: Vec<Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
-            if let Some(sc) = c.scene(&c.current_scene) {
-                for it in &sc.items {
-                    if let Some(s) = c.source(&it.source) {
-                        if s.has_audio() && !v.iter().any(|x| x.name == s.name) {
-                            v.push(s.clone());
-                        }
-                    }
-                }
-            }
-            v
-        };
-        let all: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
-        let levels = {
-            // VolumeMeter: rises immediately, falls at MeterDecayRate dB/s
-            let raw = self.engine.shared.levels.lock().clone();
-            let dt = self.meter_disp.1.elapsed().as_secs_f32().min(1.0);
-            self.meter_disp.1 = Instant::now();
-            let rate = self.engine.shared.profile.lock().meter_decay_rate as f32;
-            let disp = &mut self.meter_disp.0;
-            disp.retain(|k, _| raw.contains_key(k));
-            for (k, v) in &raw {
-                let d = disp.entry(k.clone()).or_insert_with(|| v.clone());
-                d.resize(v.len(), f32::NEG_INFINITY);
-                for (o, &n) in d.iter_mut().zip(v) {
-                    let fallen = if o.is_finite() { *o - rate * dt } else { f32::NEG_INFINITY };
-                    *o = if n >= fallen { n } else if fallen < -60.0 { n } else { fallen };
-                }
-            }
-            disp.clone()
-        };
-        let [bg_g, bg_y, bg_r, cg, cy, cr] = self.general.mixer_colors();
-        let vertical = self.view.mixer_vertical;
-        let toolbar_h = 26.0;
-        let avail_h = (ui.available_height() - toolbar_h).max(60.0);
-        let shown: Vec<&Source> = list.iter().filter(|s| !priv_bool(s, "mixer_hidden")).collect();
-        // draw one meter bar (horizontal or vertical)
-        let meter = |ui: &mut egui::Ui, size: EVec2, peak: f32, vert: bool| {
-            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(r, 0.0, Color32::from_gray(40));
-            let f = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-            let fill = f(peak);
-            // VolumeMeter: background bands, then the level in the active colors
-            for (lo, hi, col, bgc) in [(-60.0, -20.0, cg, bg_g), (-20.0, -9.0, cy, bg_y), (-9.0, 0.0, cr, bg_r)] {
-                let band = |a: f32, b: f32| {
-                    if vert {
-                        Rect::from_min_max(
-                            egui::pos2(r.min.x, r.max.y - r.height() * b),
-                            egui::pos2(r.max.x, r.max.y - r.height() * a),
-                        )
-                    } else {
-                        Rect::from_min_max(
-                            egui::pos2(r.min.x + r.width() * a, r.min.y),
-                            egui::pos2(r.min.x + r.width() * b, r.max.y),
-                        )
-                    }
-                };
-                p.rect_filled(band(f(lo), f(hi)), 0.0, bgc);
-                let (a, b) = (f(lo), f(hi).min(fill));
-                if b > a {
-                    let rr = if vert {
-                        Rect::from_min_max(
-                            egui::pos2(r.min.x, r.max.y - r.height() * b),
-                            egui::pos2(r.max.x, r.max.y - r.height() * a),
-                        )
-                    } else {
-                        Rect::from_min_max(
-                            egui::pos2(r.min.x + r.width() * a, r.min.y),
-                            egui::pos2(r.min.x + r.width() * b, r.max.y),
-                        )
-                    };
-                    p.rect_filled(rr, 0.0, col);
-                }
-            }
-        };
-        let mut actions: Vec<(String, Option<f32>, Option<bool>)> = Vec::new();
-        let mut menu_for: Vec<(String, bool)> = Vec::new();
-        let _ = &mut menu_for;
-        if vertical {
-            egui::ScrollArea::horizontal().id_salt("mixer").max_height(avail_h).show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    for s in &shown {
-                        let locked = priv_bool(s, "volume_locked");
-                        ui.allocate_ui(EVec2::new(84.0, avail_h), |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&s.name).small()).truncate());
-                                let db = obsr_core::audio::mul_to_db(s.volume);
-                                ui.small(if db.is_finite() { format!("{db:.1} dB") } else { "-inf dB".into() });
-                                let h = (avail_h - 90.0).max(60.0);
-                                ui.horizontal(|ui| {
-                                    let chans: Vec<f32> = levels.get(&s.name).cloned().unwrap_or_else(|| vec![f32::NEG_INFINITY; 2]);
-                                    for peak in chans.iter().take(8) {
-                                        meter(ui, EVec2::new(4.0, h), *peak, true);
-                                    }
-                                    let mut def = self.fader.db_to_def(db);
-                                    ui.spacing_mut().slider_width = h;
-                                    if ui
-                                        .add_enabled(!locked, egui::Slider::new(&mut def, 0.0..=1.0).vertical().show_value(false))
-                                        .changed()
-                                    {
-                                        actions.push((s.name.clone(), Some(obsr_core::audio::db_to_mul(self.fader.def_to_db(def))), None));
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    let mut muted = s.muted;
-                                    if ui.toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" }).changed() {
-                                        actions.push((s.name.clone(), None, Some(muted)));
-                                    }
-                                    ui.menu_button("⋮", |ui| self.mixer_item_menu(ui, &s.name, locked, &all));
-                                });
-                            });
-                        });
-                        ui.separator();
-                    }
-                });
-            });
-        } else {
-            egui::ScrollArea::vertical().id_salt("mixer").max_height(avail_h).show(ui, |ui| {
-                for s in &shown {
-                    let locked = priv_bool(s, "volume_locked");
-                    let db = obsr_core::audio::mul_to_db(s.volume);
-                    ui.horizontal(|ui| {
-                        ui.label(&s.name);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(if db.is_finite() { format!("{db:.1} dB") } else { "-inf dB".into() });
-                        });
-                    });
-                    let chans: Vec<f32> = levels.get(&s.name).cloned().unwrap_or_else(|| vec![f32::NEG_INFINITY; 2]);
-                    for peak in chans.iter().take(8) {
-                        let w = ui.available_width();
-                        meter(ui, EVec2::new(w, 4.0), *peak, false);
-                        ui.add_space(1.0);
-                    }
-                    ui.horizontal(|ui| {
-                        let mut def = self.fader.db_to_def(db);
-                        ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(60.0);
-                        if ui
-                            .add_enabled(!locked, egui::Slider::new(&mut def, 0.0..=1.0).show_value(false))
-                            .changed()
-                        {
-                            actions.push((s.name.clone(), Some(obsr_core::audio::db_to_mul(self.fader.def_to_db(def))), None));
-                        }
-                        let mut muted = s.muted;
-                        if ui.toggle_value(&mut muted, if s.muted { "🔇" } else { "🔊" }).changed() {
-                            actions.push((s.name.clone(), None, Some(muted)));
-                        }
-                        ui.menu_button("⋮", |ui| self.mixer_item_menu(ui, &s.name, locked, &all));
-                    });
-                    ui.separator();
-                }
-            });
-        }
-        for (n, v, m) in actions {
-            self.mixer_set_volume(&n, v, m);
-        }
-        // dock toolbar (OBS: advanced audio properties + menu)
-        ui.horizontal(|ui| {
-            if ui.small_button("⚙").on_hover_text("オーディオの詳細プロパティ").clicked() {
-                self.edit.audio_open = true;
-            }
-            ui.menu_button("⋮", |ui| {
-                if ui.button("すべて再表示").clicked() {
-                    for x in &all {
-                        self.mixer_set_priv(x, "mixer_hidden", false);
-                    }
-                    ui.close();
-                }
-                let mut v = self.view.mixer_vertical;
-                if ui.checkbox(&mut v, "垂直レイアウト").changed() {
-                    self.view.mixer_vertical = v;
-                    self.view.save();
-                    ui.close();
-                }
-            });
         });
     }
 
@@ -4424,22 +4143,6 @@ impl App {
             // sync offset for audio sources (Advanced Audio Properties)
             if src.has_audio() {
                 ui.separator();
-                let mut mt = src.monitoring_type;
-                egui::ComboBox::from_label("音声モニタリング")
-                    .selected_text(match mt { 1 => "モニターのみ (出力はミュート)", 2 => "モニターと出力", _ => "モニターオフ" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut mt, 0, "モニターオフ");
-                        ui.selectable_value(&mut mt, 1, "モニターのみ (出力はミュート)");
-                        ui.selectable_value(&mut mt, 2, "モニターと出力");
-                    });
-                if mt != src.monitoring_type {
-                    let n = name.clone();
-                    self.with_coll(|c| {
-                        if let Some(x) = c.source_mut(&n) {
-                            x.monitoring_type = mt;
-                        }
-                    });
-                }
                 let mut ms = (src.sync / 1_000_000) as i32;
                 ui.horizontal(|ui| {
                     ui.label("同期オフセット");
@@ -5815,6 +5518,7 @@ impl eframe::App for App {
         self.about_window(&ctx);
         self.transition_windows(&ctx);
         self.captions_window(&ctx);
+        self.source_select_window(&ctx);
         self.tray_tick(&ctx);
         self.youtube_tick(&ctx);
         self.title_tick(&ctx);
@@ -5894,7 +5598,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         if !self.update_started {
             self.update_started = true;
-            if self.general.enable_auto_updates {
+            if self.general.enable_auto_updates && !startup::opts().disable_updater {
                 self.check_updates(false);
             }
         }

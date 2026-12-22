@@ -81,7 +81,7 @@ fn install_crash_handler() {
 struct RingLogger;
 impl log::Log for RingLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Info
+        m.level() <= log::max_level()
     }
     fn log(&self, r: &log::Record) {
         if !self.enabled(r.metadata()) {
@@ -110,8 +110,9 @@ pub fn init_logger() {
     *LOG_FILE.get_or_init(Default::default).lock() =
         std::fs::File::create(dir.join(format!("{}.txt", stamp()))).ok();
     install_crash_handler();
+    let level = if super::startup::opts().verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
     static L: RingLogger = RingLogger;
-    let _ = log::set_logger(&L).map(|_| log::set_max_level(log::LevelFilter::Info));
+    let _ = log::set_logger(&L).map(|_| log::set_max_level(level));
 }
 
 // ------------------------------------------------------------- tools state

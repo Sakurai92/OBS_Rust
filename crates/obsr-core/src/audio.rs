@@ -186,6 +186,8 @@ pub fn true_peak(x: &[f32]) -> f32 {
 pub struct Levels {
     pub peak_db: Vec<f32>,
     pub rms_db: Vec<f32>,
+    /// peak before the volume (input level indicator)
+    pub input_db: Vec<f32>,
 }
 
 /// Captions audio tap (OBSBasic captions: audio of one chosen source, mono).
@@ -239,7 +241,8 @@ pub struct SourceAudio {
     pub filters: crate::audio_filters::AudioFilterChain,
     /// Push-to-talk / push-to-mute.
     pub push: crate::hotkey::PushToState,
-    /// OBS_MONITORING_TYPE: 0 none, 1 monitor only, 2 monitor and output.
+    /// Not 0: monitored. The monitor hears the source even while it is muted
+    /// (on_audio_playback ignores the mute flag).
     pub monitoring: i64,
     /// How far behind the mix clock this source's newest samples arrived
     /// in the last tick (ns); drives adaptive audio buffering.
@@ -247,6 +250,8 @@ pub struct SourceAudio {
     /// scene transition gain at the start and end of the next tick
     /// (obs_transition_audio_render mix_a / mix_b); monitoring is unaffected
     pub fade: (f32, f32),
+    /// muted in the last tick: monitoring only
+    out_silent: bool,
     /// tracks this source is silent in (clear_audio_output_buf: monitored
     /// audio that a desktop capture already picks up)
     pub silenced: u32,
@@ -278,6 +283,7 @@ impl SourceAudio {
             monitoring: 0,
             late_ns: 0,
             fade: (1.0, 1.0),
+            out_silent: false,
             silenced: 0,
         }
     }
@@ -395,10 +401,14 @@ impl SourceAudio {
             }
         }
         let silenced = self.muted || self.push.muted(start);
-        let vol = if silenced { 0.0 } else { self.volume };
+        let vol = self.volume;
+        self.out_silent = silenced;
+        // push-to-talk / push-to-mute empties the meter, a plain mute does not
+        let meter = if silenced && !self.muted { 0.0 } else { vol };
         let (bl, br) = balance_gains(self.balance);
         self.levels.peak_db.resize(self.channels, f32::NEG_INFINITY);
         self.levels.rms_db.resize(self.channels, f32::NEG_INFINITY);
+        self.levels.input_db.resize(self.channels, f32::NEG_INFINITY);
         for ch in 0..self.channels {
             let g = vol
                 * match (self.channels, ch) {
@@ -409,17 +419,19 @@ impl SourceAudio {
             let out = &mut self.output
                 [ch * AUDIO_OUTPUT_FRAMES + start_point..(ch + 1) * AUDIO_OUTPUT_FRAMES];
             let (mut peak, mut sum) = (0f32, 0f64);
-            for o in out.iter_mut() {
-                let v = *o * g;
-                *o = v;
+            for v in out.iter() {
                 peak = peak.max(v.abs());
                 sum += (v * v) as f64;
             }
             if TRUE_PEAK.load(std::sync::atomic::Ordering::Relaxed) {
                 peak = true_peak(out);
             }
-            self.levels.peak_db[ch] = mul_to_db(peak);
-            self.levels.rms_db[ch] = mul_to_db(((sum / want as f64).sqrt()) as f32);
+            for o in out.iter_mut() {
+                *o *= g;
+            }
+            self.levels.input_db[ch] = mul_to_db(peak);
+            self.levels.peak_db[ch] = mul_to_db(peak * meter);
+            self.levels.rms_db[ch] = mul_to_db(((sum / want as f64).sqrt()) as f32 * meter);
         }
         self.input_ts = Some(in_ts + frames_to_ns(sample_rate, want));
         self.out_start = start_point;
@@ -609,9 +621,9 @@ impl AudioMixer {
                         *o += *s;
                     }
                 }
-                if src.monitoring == 1 {
-                    continue; // monitor only: not in the output tracks
-                }
+            }
+            if src.out_silent {
+                continue;
             }
             for t in 0..MAX_AUDIO_MIXES {
                 let bit = 1 << t;
@@ -807,11 +819,12 @@ mod tests {
     }
 
     #[test]
-    fn monitor_only_is_excluded_from_tracks() {
+    fn muted_source_is_still_monitored() {
         let mut m = AudioMixer::new(48_000, 1);
         m.set_track_active(0, true);
         let mut a = SourceAudio::new("a", 1);
-        a.monitoring = 1;
+        a.monitoring = 2;
+        a.muted = true;
         m.sources.push(a);
         m.set_start_time(0);
         let samples = vec![0.5f32; 4096];

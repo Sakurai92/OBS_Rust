@@ -27,10 +27,8 @@ const FIELD_ORDERS: [&str; 2] = [
 ];
 
 fn persistent_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("obs-rust")
+    obsr_core::config_root()
+        .join("obs-rust")
         .join("plugin_config")
         .join("obs-websocket")
         .join("persistent_data.json")

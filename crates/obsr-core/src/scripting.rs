@@ -447,6 +447,8 @@ def("obs_source_set_balance_value", function(s, v) C("source_set", s, "balance",
 def("obs_source_get_sync_offset", function(s) return info(s).sync or 0 end)
 def("obs_source_set_sync_offset", function(s, v) C("source_set", s, "sync", v) end)
 def("obs_source_get_monitoring_type", function(s) return info(s).monitoring_type or 0 end)
+def("obs_source_get_monitoring_enabled", function(s) return (info(s).monitoring_type or 0) ~= 0 end)
+def("obs_source_set_monitoring_enabled", function(s, v) C("source_set", s, "monitoring_type", v and 2 or 0) end)
 def("obs_source_set_monitoring_type", function(s, v) C("source_set", s, "monitoring_type", v) end)
 def("obs_source_get_private_settings", function(s) return o._obsr_data(info(s).private_settings or {}) end)
 def("obs_source_get_filter_by_name", function(s, f)

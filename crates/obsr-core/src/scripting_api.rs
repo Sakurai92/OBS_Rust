@@ -228,7 +228,7 @@ fn collection_call(c: &mut SceneCollection, name: &str, a: &[Value], studio: boo
                         "mixers" => x.mixers = v.as_u64().unwrap_or(0) as u32,
                         "balance" => x.balance = v.as_f64().unwrap_or(0.5) as f32,
                         "sync" => x.sync = v.as_i64().unwrap_or(0),
-                        "monitoring_type" => x.monitoring_type = v.as_i64().unwrap_or(0),
+                        "monitoring_type" => x.monitoring_type = if v.as_i64().unwrap_or(0) != 0 { 2 } else { 0 },
                         "private_settings" => {
                             x.extra.insert("private_settings".into(), v);
                         }

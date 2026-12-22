@@ -435,13 +435,8 @@ impl EngineHandle {
                     }
                     "SetInputAudioMonitorType" => {
                         let t = need_str(d, "monitorType")?;
-                        s.monitoring_type = if t.ends_with("MONITOR_ONLY") {
-                            1
-                        } else if t.ends_with("MONITOR_AND_OUTPUT") {
-                            2
-                        } else {
-                            0
-                        };
+                        // obs_source_set_monitoring_type: anything but NONE turns it on
+                        s.monitoring_type = if t.ends_with("TYPE_NONE") { 0 } else { 2 };
                         Ok(Value::Null)
                     }
                     "GetInputAudioTracks" => {

@@ -6,6 +6,22 @@
 //!
 //! Memory design differences from libobs are marked with `MEMORY:` comments.
 
+static CONFIG_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Portable mode: keep everything next to the program (before any other use).
+pub fn set_config_root(p: std::path::PathBuf) {
+    let _ = CONFIG_ROOT.set(p);
+}
+
+/// Folder that holds `obs-rust` (GetAppConfigPath): %APPDATA% or portable.
+pub fn config_root() -> std::path::PathBuf {
+    CONFIG_ROOT
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("APPDATA").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| ".".into())
+}
+
 pub mod golive;
 pub mod audio;
 pub mod audio_filters;

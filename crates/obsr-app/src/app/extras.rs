@@ -42,7 +42,7 @@ impl App {
             t.started = true;
             f
         };
-        if first && self.general.sys_tray_when_started {
+        if first && (self.general.sys_tray_when_started || super::startup::opts().minimize_tray) {
             self.set_tray_hidden(ctx, true);
         }
         // minimize -> tray (SysTrayMinimizeToTray)

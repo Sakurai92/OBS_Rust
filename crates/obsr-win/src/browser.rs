@@ -217,10 +217,7 @@ impl Drop for BrowserSource {
 }
 
 fn user_data_dir() -> std::path::PathBuf {
-    std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| ".".into())
-        .join("obs-rust/webview2")
+    obsr_core::config_root().join("obs-rust/webview2")
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

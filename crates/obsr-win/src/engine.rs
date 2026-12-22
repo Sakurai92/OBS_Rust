@@ -96,6 +96,8 @@ pub struct Shared {
     pub preview: Mutex<PreviewFrame>,
     /// Per audio source: peak dB per channel.
     pub levels: Mutex<HashMap<String, Vec<f32>>>,
+    /// what the mixer dock draws (kept while muted, unlike `levels`)
+    pub meters: Mutex<HashMap<String, obsr_core::audio::Levels>>,
     pub stats: Mutex<EngineStats>,
     pub encoder: Mutex<VideoEncoder>,
     stop: AtomicBool,
@@ -239,6 +241,7 @@ impl Engine {
             preview: Mutex::new(PreviewFrame::default()),
             script_frames: Mutex::new(HashMap::new()),
             levels: Mutex::new(HashMap::new()),
+            meters: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             encoder: Mutex::new(encoder),
             stop: AtomicBool::new(false),
@@ -753,6 +756,13 @@ impl EngineHandle {
         self.shared.transition.lock().as_ref().map(|t| {
             ((now_ns().saturating_sub(t.start)) as f64 / t.duration.max(1) as f64).min(1.0)
         })
+    }
+
+    /// One render of a source: (source w, h, image w, h, RGBA) or None.
+    pub fn render_source(&self, name: &str) -> std::sync::mpsc::Receiver<Option<(u32, u32, u32, u32, Vec<u8>)>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.shared.shot_reqs.lock().push(ShotReq { source: name.to_string(), tx });
+        rx
     }
 
     /// OBSBasic::Screenshot: a PNG of a source (or the program scene) in the
@@ -3399,6 +3409,7 @@ fn audio_thread(shared: &Arc<Shared>) {
 
         // mix one tick and feed outputs
         let mut levels = HashMap::new();
+        let mut meters = HashMap::new();
         {
             let mut mguard = shared.mixer.lock();
             let m = mguard.as_mut().unwrap();
@@ -3420,7 +3431,12 @@ fn audio_thread(shared: &Arc<Shared>) {
                 }
             }
             for s in &m.sources {
-                levels.insert(s.name.clone(), s.levels.peak_db.clone());
+                meters.insert(s.name.clone(), s.levels.clone());
+                let mut l = s.levels.peak_db.clone();
+                if s.muted {
+                    l.fill(f32::NEG_INFINITY);
+                }
+                levels.insert(s.name.clone(), l);
             }
             match m.monitor_mix() {
                 Some(mix) => {
@@ -3442,6 +3458,7 @@ fn audio_thread(shared: &Arc<Shared>) {
             }
         }
         *shared.levels.lock() = levels;
+        *shared.meters.lock() = meters;
     }
     let _ = mul_to_db(1.0);
 }
