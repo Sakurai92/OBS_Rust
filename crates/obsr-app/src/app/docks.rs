@@ -6,6 +6,7 @@
 use super::interact::{page_input, update_tex};
 use super::App;
 use eframe::egui;
+use obsr_core::locale::tr;
 use obsr_win::browser::{BrowserSettings, BrowserSource};
 
 pub struct Dock {
@@ -122,28 +123,30 @@ impl App {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn docks_menu(&mut self, ui: &mut egui::Ui) {
-        if !self.docks.loaded {
-            self.docks.load();
-        }
-        ui.menu_button("ドック", |ui| {
-            for d in &mut self.docks.list {
-                ui.checkbox(&mut d.open, &d.title);
-            }
-            if !self.docks.list.is_empty() {
-                ui.separator();
-            }
-            if ui.button("カスタムブラウザドック(D)...").clicked() {
-                self.docks.editor_open = true;
-                ui.close();
-            }
-        });
-    }
-
     pub(super) fn docks_windows(&mut self, ctx: &egui::Context) {
         if !self.docks.loaded {
             self.docks.load();
+        }
+        if self.dock_reset {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("reset_docks")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(tr("ResetUIWarning.Title"));
+                ui.label(tr("ResetUIWarning.Text").replace("\\n", "\n"));
+                ui.horizontal(|ui| {
+                    for (k, v) in [("Yes", true), ("No", false)] {
+                        if ui.button(tr(k)).clicked() {
+                            answer = Some(v);
+                        }
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                self.dock_reset = false;
+                if yes {
+                    self.reset_docks();
+                }
+            }
         }
         // editor (OBS "Custom Browser Docks" dialog)
         if self.docks.editor_open {
@@ -209,70 +212,68 @@ impl App {
             }
             self.docks.editor_open = open;
         }
-        let mut any = false;
-        for d in &mut self.docks.list {
-            if !d.open {
-                d.browser = None; // MEMORY: closed docks don't keep a WebView
-                d.tex = None;
-                continue;
-            }
-            any = true;
-            let mut open = true;
-            let mut cmds = Vec::new();
-            egui::Window::new(&d.title)
-                .id(egui::Id::unique(&("dock", &d.uuid)))
-                .open(&mut open)
-                .default_size([400.0, 600.0])
-                .resizable(true)
-                .show(ctx, |ui| {
-                    let avail = ui.available_size();
-                    let size = ((avail.x.max(100.0)) as u32, (avail.y.max(100.0)) as u32);
-                    match &d.browser {
-                        None => {
-                            d.browser = Some((start(&d.url, size), size));
-                            d.serial = 0;
-                        }
-                        Some((_, cur)) if *cur != size => {
-                            // restart at the new size once resizing stops
-                            let now = std::time::Instant::now();
-                            match d.want {
-                                Some((w, t)) if w == size && t.elapsed().as_millis() > 400 => {
-                                    d.browser = Some((start(&d.url, size), size));
-                                    d.want = None;
-                                }
-                                Some((w, _)) if w == size => {}
-                                _ => d.want = Some((size, now)),
-                            }
-                        }
-                        _ => {}
-                    }
-                    if let Some((b, _)) = &d.browser {
-                        let f = b.frame.lock();
-                        update_tex(ctx, &mut d.tex, &mut d.serial, &f, &d.uuid);
-                    }
-                    match &d.tex {
-                        Some(t) => {
-                            let resp = ui.add(
-                                egui::Image::new((t.id(), t.size_vec2()))
-                                    .sense(egui::Sense::click_and_drag()),
-                            );
-                            if resp.clicked() || resp.drag_started() {
-                                resp.request_focus();
-                            }
-                            cmds = page_input(ui, &resp, 1.0);
-                        }
-                        None => {
-                            ui.allocate_space(avail);
-                        }
-                    }
-                });
-            if let Some((b, _)) = &d.browser {
-                b.cmds.lock().extend(cmds);
-            }
-            d.open = open;
+        for d in self.docks.list.iter_mut().filter(|d| !d.open) {
+            // MEMORY: closed docks don't keep a WebView
+            d.browser = None;
+            d.tex = None;
         }
-        if any {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
+    pub(super) fn browser_dock_title(&self, uuid: &str) -> String {
+        let d = self.docks.list.iter().find(|d| d.uuid == uuid);
+        d.map(|d| d.title.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn browser_dock(&mut self, ui: &mut egui::Ui, uuid: &str) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        let Some(d) = self.docks.list.iter_mut().find(|d| d.uuid == uuid) else {
+            return;
+        };
+        let mut cmds = Vec::new();
+        let avail = ui.available_size();
+        let size = ((avail.x.max(100.0)) as u32, (avail.y.max(100.0)) as u32);
+        match &d.browser {
+            None => {
+                d.browser = Some((start(&d.url, size), size));
+                d.serial = 0;
+            }
+            Some((_, cur)) if *cur != size => {
+                // restart at the new size once resizing stops
+                let now = std::time::Instant::now();
+                match d.want {
+                    Some((w, t)) if w == size && t.elapsed().as_millis() > 400 => {
+                        d.browser = Some((start(&d.url, size), size));
+                        d.want = None;
+                    }
+                    Some((w, _)) if w == size => {}
+                    _ => d.want = Some((size, now)),
+                }
+            }
+            _ => {}
         }
+        if let Some((b, _)) = &d.browser {
+            let f = b.frame.lock();
+            update_tex(ctx, &mut d.tex, &mut d.serial, &f, &d.uuid);
+        }
+        match &d.tex {
+            Some(t) => {
+                let resp = ui.add(
+                    egui::Image::new((t.id(), t.size_vec2()))
+                        .sense(egui::Sense::click_and_drag()),
+                );
+                if resp.clicked() || resp.drag_started() {
+                    resp.request_focus();
+                }
+                cmds = page_input(ui, &resp, 1.0);
+            }
+            None => {
+                ui.allocate_space(avail);
+            }
+        }
+        if let Some((b, _)) = &d.browser {
+            b.cmds.lock().extend(cmds);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 }

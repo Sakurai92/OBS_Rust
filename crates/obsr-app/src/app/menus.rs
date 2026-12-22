@@ -213,13 +213,17 @@ impl App {
         changed |= ui
             .checkbox(&mut self.view.docks_locked, "ドックをロック(L)")
             .changed();
-        if ui.button("ドックをリセット(R)").clicked() {
-            let v = super::view::ViewPrefs::default();
-            self.view.docks = v.docks;
-            self.view.dock_height = v.dock_height;
-            self.view.docks_locked = false;
-            self.dock_reset = true;
+        if ui.checkbox(&mut self.view.side_docks, "フルハイト ドック(F)").changed() {
+            self.layout = Some(super::dockarea::with_corners(self.layout.take(), self.view.side_docks));
             changed = true;
+        }
+        if ui.button("ドックをリセット(R)").clicked() {
+            // extra docks get hidden: ask first (ResetUIWarning)
+            if self.docks.list.is_empty() {
+                self.reset_docks();
+            } else {
+                self.dock_reset = true;
+            }
             ui.close();
         }
         ui.separator();

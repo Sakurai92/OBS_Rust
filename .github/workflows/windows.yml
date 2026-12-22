@@ -92,7 +92,7 @@ jobs:
           Copy-Item $ff.FullName uirun
           Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
           7z x mesa.7z -omesa x64 | Out-Null
-          Copy-Item mesa/x64/opengl32.dll, mesa/x64/libgallium_wgl.dll uirun
+          Copy-Item mesa/x64/opengl32.dll, mesa/x64/libgallium_wgl.dll, mesa/x64/libglapi.dll, mesa/x64/dxil.dll, mesa/x64/spirv_to_dxil.dll uirun
           $env:GALLIUM_DRIVER = 'llvmpipe'
           $env:APPDATA = "$pwd\uidata"; New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
           $env:OBSR_UI_TEST = "$pwd\uishots"

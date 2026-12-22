@@ -37,10 +37,8 @@ fn human(b: u64) -> String {
 }
 
 impl App {
-    pub(super) fn stats_window(&mut self, ctx: &egui::Context) {
-        if !self.stats.open {
-            return;
-        }
+    /// OBSBasicStats, shown in its dock.
+    pub(super) fn stats_dock(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let cpu_t = obsr_win::engine::process_cpu_time();
         if let Some((t, c)) = self.stats.last {
@@ -69,11 +67,7 @@ impl App {
         let skipped = st.skipped_frames.saturating_sub(self.stats.base.0);
         let total = st.total_frames.saturating_sub(self.stats.base.1);
         let rec_path = self.engine.shared.profile.lock().rec_path.clone();
-        let mut open = true;
-        egui::Window::new("統計")
-            .open(&mut open)
-            .default_size([560.0, 300.0])
-            .show(ctx, |ui| {
+            {
                 egui::Grid::new("stats_top")
                     .num_columns(4)
                     .striped(true)
@@ -169,8 +163,7 @@ impl App {
                 if ui.button("リセット").clicked() {
                     self.stats.reset();
                 }
-            });
-        self.stats.open = open;
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
 }

@@ -1,5 +1,6 @@
 use crate::paths::Paths;
 
+mod dockarea;
 mod docks;
 mod edit;
 mod filters_ui;
@@ -183,7 +184,7 @@ struct App {
     captions: extras::CaptionsState,
     tray: Option<extras::TrayHandle>,
     title: String,
-    dock_gen: u32,
+    layout: Option<dockarea::Layout>,
     drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
@@ -293,7 +294,7 @@ impl App {
             captions: Default::default(),
             tray: None,
             title: String::new(),
-            dock_gen: 0,
+            layout: None,
             drag: None,
             settings: None,
             props: None,
@@ -2015,7 +2016,6 @@ impl App {
     // ------------------------------------------------------------ docks
 
     fn scenes_dock(&mut self, ui: &mut egui::Ui) {
-        ui.strong("シーン");
         let (order, current) = {
             let c = self.engine.shared.collection.lock();
             (c.scene_order.clone(), c.current_scene.clone())
@@ -2294,7 +2294,6 @@ impl App {
     }
 
     fn sources_dock(&mut self, ui: &mut egui::Ui) {
-        ui.strong("ソース");
         let (items, scene) = {
             let c = self.engine.shared.collection.lock();
             let scene = c.current_scene.clone();
@@ -2940,7 +2939,6 @@ impl App {
     }
 
     fn transitions_dock(&mut self, ui: &mut egui::Ui) {
-        ui.strong("シーントランジション");
         let (mut cur, mut dur) = {
             let c = self.engine.shared.collection.lock();
             (c.current_transition.clone(), c.transition_duration_ms)
@@ -3041,7 +3039,6 @@ impl App {
     }
 
     fn controls_dock(&mut self, ui: &mut egui::Ui) {
-        ui.strong("コントロール");
         let w = ui.available_width();
         let streaming = self.engine.is_active(OutputKind::Streaming);
         let recording = self.engine.is_active(OutputKind::Recording);
@@ -3342,7 +3339,6 @@ impl App {
         self.websocket_window(ctx);
         self.tools_windows(ctx);
         self.scripts_window(ctx);
-        self.stats_window(ctx);
         self.interact_window(ctx);
         self.docks_windows(ctx);
         self.transform_window(ctx);
@@ -5567,34 +5563,12 @@ impl eframe::App for App {
         if self.view.status_bar {
             egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         }
-        if self.dock_reset {
-            self.dock_reset = false;
-            self.dock_gen += 1;
-        }
-        let shown: Vec<usize> = (0..5).filter(|i| self.view.docks[*i]).collect();
-        if !shown.is_empty() {
-            egui::Panel::bottom(format!("docks{}", self.dock_gen))
-                .resizable(!self.view.docks_locked)
-                .default_size(self.view.dock_height)
-                .min_size(160.0)
-                .show(ui, |ui| {
-                    ui.columns(shown.len(), |cols| {
-                        for (col, &d) in cols.iter_mut().zip(&shown) {
-                            match d {
-                                0 => self.scenes_dock(col),
-                                1 => self.sources_dock(col),
-                                2 => self.mixer_dock(col),
-                                3 => self.transitions_dock(col),
-                                _ => self.controls_dock(col),
-                            }
-                        }
-                    });
-                });
-        }
         if self.view.source_toolbar {
             self.source_toolbar(ui);
         }
-        egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.dock_area(ui));
         self.dialogs(&ctx);
         if !self.update_started {
             self.update_started = true;
@@ -5611,6 +5585,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_now();
+        if let Some(d) = &self.layout {
+            dockarea::save(d);
+        }
     }
 }
 

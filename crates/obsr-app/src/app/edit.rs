@@ -1092,7 +1092,7 @@ mod tests {
         c.sources
             .push(obsr_core::Source::new("color_source_v3", "Col"));
         let after = snapshot(&c);
-        assert_eq!(describe(&before, &after), "'Col' の追加");
+        assert_eq!(describe(&before, &after), "'Col' を追加");
         c.current_scene = "B".into();
         restore(&mut c, &before);
         assert!(c.source("Col").is_none());

@@ -20,6 +20,8 @@ pub const DOCKS: [&str; 5] = [
 pub struct ViewPrefs {
     pub docks: [bool; 5],
     pub docks_locked: bool,
+    /// docks at the sides take the full height (SideDocks)
+    pub side_docks: bool,
     pub dock_height: f32,
     pub status_bar: bool,
     /// ソースツールバー (context bar)
@@ -43,6 +45,7 @@ impl Default for ViewPrefs {
         Self {
             docks: [true; 5],
             docks_locked: false,
+            side_docks: true,
             dock_height: 250.0,
             status_bar: true,
             source_toolbar: true,
