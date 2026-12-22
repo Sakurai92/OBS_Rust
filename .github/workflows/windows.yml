@@ -81,7 +81,7 @@ jobs:
       - name: Install ffmpeg
         run: choco install ffmpeg -y --no-progress
       - name: Build
-        run: cargo build -p obsr-app --release
+        run: cargo build -p obsr-app --release --features lockcheck
       - name: Run the UI
         shell: pwsh
         timeout-minutes: 8

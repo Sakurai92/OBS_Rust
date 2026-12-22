@@ -783,11 +783,10 @@ impl EngineHandle {
         let Some(pos) = self.shared.tbar.lock().take() else {
             return;
         };
-        let mut tr = self.shared.transition.lock();
-        if pos >= 0.999 {
-            *tr = None;
-        } else if let Some(t) = tr.take() {
-            self.shared.collection.lock().current_program_scene = t.from;
+        // lock order everywhere: collection, then transition
+        let mut c = self.shared.collection.lock();
+        if let Some(t) = self.shared.transition.lock().take().filter(|_| pos < 0.999) {
+            c.current_program_scene = t.from;
         }
     }
 
@@ -966,12 +965,11 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     if let Some(v) = shared.video.lock().as_ref() {
         v.disconnect(o.video_input);
     }
-    {
-        let outs = shared.outputs.lock();
-        if outs.is_empty() {
-            if let Some(m) = shared.mixer.lock().as_mut() {
-                m.set_track_active(0, false);
-            }
+    // never take the mixer while holding `outputs`: the audio thread needs both
+    let last = shared.outputs.lock().is_empty();
+    if last {
+        if let Some(m) = shared.mixer.lock().as_mut() {
+            m.set_track_active(0, false);
         }
     }
     let mut st = shared.stats.lock();
@@ -3468,6 +3466,9 @@ fn audio_thread(shared: &Arc<Shared>) {
                     ff_audio.insert(name.clone(), (args.join("\u{1}"), Box::new(a)));
                 }
             }
+            // stopping a capture waits for its thread, which may want the mixer:
+            // replaced ones are dropped after the guard
+            let mut replaced = Vec::new();
             let mut mguard = shared.mixer.lock();
             let m = mguard.as_mut().unwrap();
             m.sources.retain(|s| {
@@ -3554,7 +3555,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                     } else {
                         WasapiCapture::start(device, loopback, sink)
                     };
-                    caps.insert(s.name.clone(), (key, cap));
+                    replaced.extend(caps.insert(s.name.clone(), (key, cap)));
                 }
                 if m.source_mut(&s.name).is_none() {
                     m.sources.push(SourceAudio::new(s.name.clone(), p.channels));
@@ -3577,15 +3578,12 @@ fn audio_thread(shared: &Arc<Shared>) {
         // mix one tick and feed outputs
         let mut levels = HashMap::new();
         let mut meters = HashMap::new();
+        let outs: Vec<Arc<FfmpegOutput>> = shared.outputs.lock().values().map(|o| o.out.clone()).collect();
+        let mut mixed: [Option<Vec<f32>>; obsr_core::audio::MAX_AUDIO_MIXES] = Default::default();
+        let mut monitored = None;
         {
             let mut mguard = shared.mixer.lock();
             let m = mguard.as_mut().unwrap();
-            let outs: Vec<Arc<FfmpegOutput>> = shared
-                .outputs
-                .lock()
-                .values()
-                .map(|o| o.out.clone())
-                .collect();
             // mix every track some output encodes (MEMORY: others stay freed)
             let want: u32 = outs.iter().flat_map(|o| o.tracks.iter()).fold(0, |a, &t| a | 1 << t);
             for t in 0..obsr_core::audio::MAX_AUDIO_MIXES {
@@ -3593,9 +3591,7 @@ fn audio_thread(shared: &Arc<Shared>) {
             }
             let mix = m.tick();
             if want != 0 {
-                for o in &outs {
-                    o.write_mix(&mix.tracks);
-                }
+                mixed = mix.tracks.map(|t| t.map(|t| t.to_vec()));
             }
             for s in &m.sources {
                 meters.insert(s.name.clone(), s.levels.clone());
@@ -3605,24 +3601,27 @@ fn audio_thread(shared: &Arc<Shared>) {
                 }
                 levels.insert(s.name.clone(), l);
             }
-            match m.monitor_mix() {
-                Some(mix) => {
-                    let dev = shared.profile.lock().monitoring_device.clone();
-                    if monitor.as_ref().map(|(d, _)| *d != dev).unwrap_or(false) {
-                        monitor = None;
-                    }
-                    let (_, mon) = monitor.get_or_insert_with(|| {
-                        (
-                            dev.clone(),
-                            crate::wasapi::WasapiMonitor::start(dev.clone()),
-                        )
-                    });
-                    let planes: Vec<&[f32]> =
-                        mix.chunks(obsr_core::audio::AUDIO_OUTPUT_FRAMES).collect();
-                    mon.push(rate, &planes);
-                }
-                None => monitor = None,
+            if let Some(mix) = m.monitor_mix() {
+                monitored = Some(mix.to_vec());
             }
+        }
+        // the writes can block until the encoder has caught up, so they
+        // happen without the mixer lock
+        let tracks = std::array::from_fn(|i| mixed[i].as_deref());
+        for o in &outs {
+            o.write_mix(&tracks);
+        }
+        match monitored {
+            Some(mix) => {
+                let dev = shared.profile.lock().monitoring_device.clone();
+                if monitor.as_ref().is_some_and(|(d, _)| *d != dev) {
+                    monitor = None;
+                }
+                let (_, mon) = monitor.get_or_insert_with(|| (dev.clone(), crate::wasapi::WasapiMonitor::start(dev.clone())));
+                let planes: Vec<&[f32]> = mix.chunks(obsr_core::audio::AUDIO_OUTPUT_FRAMES).collect();
+                mon.push(rate, &planes);
+            }
+            None => monitor = None,
         }
         *shared.levels.lock() = levels;
         *shared.meters.lock() = meters;

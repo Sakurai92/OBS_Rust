@@ -41,6 +41,15 @@ impl UiTest {
         let dir = PathBuf::from(std::env::var_os("OBSR_UI_TEST")?);
         std::fs::create_dir_all(&dir).ok()?;
         let report = std::fs::File::create(dir.join("report.txt")).ok()?;
+        #[cfg(feature = "lockcheck")]
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(5));
+            for (i, threads) in parking_lot::deadlock::check_deadlock().iter().enumerate() {
+                for t in threads {
+                    eprintln!("DEADLOCK {i} thread {:?}\n{:?}", t.thread_id(), t.backtrace());
+                }
+            }
+        });
         Some(Self { dir, steps: plan(), at: 0, since: None, asked: false, img: Default::default(), report })
     }
 }

@@ -22,3 +22,7 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "defa
 egui_dock = { version = "=0.22.0", features = ["serde"] }
 rfd = "0.18"
 windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Threading", "Win32_Security"] }
+
+[features]
+# reports threads that wait for each other (CI UI run)
+lockcheck = ["parking_lot/deadlock_detection"]
