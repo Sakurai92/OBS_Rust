@@ -1192,11 +1192,74 @@ fn flatten_source(
 
 /// Scene item show/hide transitions (obs_sceneitem_set_transition):
 /// (scene, item id) -> (last visible, active: (start, showing, ms, kind)).
-type ItemAnim = (bool, Option<(std::time::Instant, bool, u64, String)>);
+type ItemAnim = (bool, Option<(std::time::Instant, bool, u64, ItemTrans)>);
 static ITEM_VIS: parking_lot::Mutex<Option<HashMap<(String, i64), ItemAnim>>> = parking_lot::Mutex::new(None);
 
+#[derive(Clone, Copy, Debug)]
+enum ItemTrans {
+    Cut,
+    /// also luma wipes and stingers (not drawn per item here)
+    Fade,
+    Slide((f32, f32)),
+    Swipe((f32, f32), bool),
+    Color(i64, f32),
+}
+
+/// How a show / hide transition draws the item at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Anim {
+    draw: bool,
+    opacity: f32,
+    /// parts of the width / height cut away: left, top, right, bottom
+    cut: [f32; 4],
+    /// movement in item widths / heights
+    shift: (f32, f32),
+    /// color drawn over the item, with its strength
+    color: Option<(i64, f32)>,
+}
+
+impl Anim {
+    fn still(draw: bool) -> Self {
+        Anim { draw, opacity: 1.0, cut: [0.0; 4], shift: (0.0, 0.0), color: None }
+    }
+
+    /// The image moved by `d` and clipped to the item.
+    fn moved(d: (f32, f32)) -> Self {
+        let cut = [(-d.0).max(0.0), (-d.1).max(0.0), d.0.max(0.0), d.1.max(0.0)];
+        Anim { cut, shift: (cut[2], cut[3]), ..Self::still(true) }
+    }
+
+    /// The image in place, only the last `v` of it seen from `dir`.
+    fn uncovered(dir: (f32, f32), v: f32) -> Self {
+        let f = |d: f32| if d > 0.0 { (1.0 - v, 0.0) } else if d < 0.0 { (0.0, 1.0 - v) } else { (0.0, 0.0) };
+        let ((l, r), (t, b)) = (f(dir.0), f(dir.1));
+        Anim { cut: [l, t, r, b], shift: (l, t), ..Self::still(true) }
+    }
+
+    /// The effects of obs-transitions with nothing on the other side.
+    fn at(kind: ItemTrans, showing: bool, t: f32) -> Self {
+        let mul = |d: (f32, f32), k: f32| (d.0 * k, d.1 * k);
+        // cubic_ease_in_out
+        let e = if t < 0.5 { 4.0 * t * t * t } else { let u = 2.0 * t - 2.0; (t - 1.0) * u * u + 1.0 };
+        match (kind, showing) {
+            (ItemTrans::Cut, _) => Self::still(showing),
+            (ItemTrans::Fade, _) => Anim { opacity: if showing { t } else { 1.0 - t }, ..Self::still(true) },
+            (ItemTrans::Slide(d), true) | (ItemTrans::Swipe(d, true), true) => Self::moved(mul(d, 1.0 - e)),
+            (ItemTrans::Slide(d), false) | (ItemTrans::Swipe(d, false), false) => Self::moved(mul(d, -e)),
+            (ItemTrans::Swipe(d, false), true) => Self::uncovered(d, e),
+            (ItemTrans::Swipe(d, true), false) => Self::uncovered(mul(d, -1.0), 1.0 - e),
+            (ItemTrans::Color(c, sp), _) => {
+                let first = t < sp;
+                let x = if first { t / sp.max(1e-6) } else { (1.0 - t) / (1.0 - sp).max(1e-6) }.clamp(0.0, 1.0);
+                let k = x * x * (3.0 - 2.0 * x);
+                Anim { opacity: if first == showing { 0.0 } else { 1.0 }, color: Some((c, k)), ..Self::still(true) }
+            }
+        }
+    }
+}
+
 /// The item's transition for showing / hiding: (transition id, duration ms).
-fn item_transition(it: &obsr_core::SceneItem, show: bool) -> Option<(String, u64)> {
+fn item_transition(it: &obsr_core::SceneItem, show: bool) -> Option<(ItemTrans, u64)> {
     let t = it.extra.get(if show { "show_transition" } else { "hide_transition" })?;
     let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
@@ -1207,34 +1270,42 @@ fn item_transition(it: &obsr_core::SceneItem, show: bool) -> Option<(String, u64
         .or_else(|| it.extra.get(if show { "show_transition_duration" } else { "hide_transition_duration" }))
         .and_then(|v| v.as_u64())
         .unwrap_or(300);
-    Some((id.to_string(), ms))
+    let s = t.get("transition");
+    let get = |k: &str| s.and_then(|s| s.get(k));
+    let num = |k: &str, d: i64| get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+    let dir = match get("direction").and_then(|v| v.as_str()).unwrap_or("left") {
+        "right" => (-1.0, 0.0),
+        "up" => (0.0, 1.0),
+        "down" => (0.0, -1.0),
+        _ => (1.0, 0.0),
+    };
+    let kind = match id {
+        "cut_transition" => ItemTrans::Cut,
+        "slide_transition" => ItemTrans::Slide(dir),
+        "swipe_transition" => ItemTrans::Swipe(dir, get("swipe_in").and_then(|v| v.as_bool()).unwrap_or(false)),
+        "fade_to_color_transition" => ItemTrans::Color(num("color", 0xFF00_0000), num("switch_point", 50) as f32 / 100.0),
+        _ => ItemTrans::Fade,
+    };
+    Some((kind, ms))
 }
 
-/// Returns (draw at all, opacity factor, extra translation in canvas px).
-fn item_anim(scene: &str, it: &obsr_core::SceneItem, canvas: (u32, u32)) -> (bool, f32, (f32, f32)) {
+fn item_anim(scene: &str, it: &obsr_core::SceneItem) -> Anim {
     let mut g = ITEM_VIS.lock();
     let map = g.get_or_insert_with(HashMap::new);
-    let key = (scene.to_string(), it.id);
-    let e = map.entry(key).or_insert((it.visible, None));
+    let e = map.entry((scene.to_string(), it.id)).or_insert((it.visible, None));
     if e.0 != it.visible {
         e.0 = it.visible;
         e.1 = item_transition(it, it.visible).map(|(k, ms)| (std::time::Instant::now(), it.visible, ms.max(1), k));
     }
-    let Some((start, showing, ms, kind)) = e.1.clone() else {
-        return (it.visible, 1.0, (0.0, 0.0));
+    let Some((start, showing, ms, kind)) = e.1 else {
+        return Anim::still(it.visible);
     };
-    let t = (start.elapsed().as_millis() as f32 / ms as f32).min(1.0);
+    let t = start.elapsed().as_millis() as f32 / ms as f32;
     if t >= 1.0 {
         e.1 = None;
-        return (it.visible, 1.0, (0.0, 0.0));
+        return Anim::still(it.visible);
     }
-    let v = if showing { t } else { 1.0 - t };
-    let off = (1.0 - v) * canvas.0 as f32;
-    match kind.as_str() {
-        "cut_transition" => (it.visible, 1.0, (0.0, 0.0)),
-        "slide_transition" | "swipe_transition" => (true, 1.0, (-off, 0.0)),
-        _ => (true, v, (0.0, 0.0)),
-    }
+    Anim::at(kind, showing, t)
 }
 
 fn flatten(
@@ -1291,21 +1362,27 @@ fn flatten(
             it.update_transform(lw, lh);
         }
         let _ = visible;
-        let (draw, anim_op, (ax, ay)) = item_anim(scene, it, canvas);
-        if !draw || !src.enabled || w == 0 || h == 0 {
+        let anim = item_anim(scene, it);
+        if !anim.draw || !src.enabled || w == 0 || h == 0 {
             continue;
         }
-        let opacity = opacity * anim_op;
+        let base_opacity = opacity;
+        let opacity = opacity * anim.opacity;
+        let mut crop = it.total_crop();
+        let (sw, sh) = (w.saturating_sub(crop.left + crop.right) as f32, h.saturating_sub(crop.top + crop.bottom) as f32);
         let pre = if (lw, lh) != (w, h) {
             Affine2::IDENTITY.scale(lw as f32 / w as f32, lh as f32 / h as f32)
         } else {
             Affine2::IDENTITY
         };
         let transform = pre
+            .then(Affine2::IDENTITY.translate(anim.shift.0 * sw, anim.shift.1 * sh))
             .then(it.draw_transform)
-            .then(Affine2::IDENTITY.translate(ax, ay))
             .then(parent);
-        let mut crop = it.total_crop();
+        crop.left += (anim.cut[0] * sw) as u32;
+        crop.top += (anim.cut[1] * sh) as u32;
+        crop.right += (anim.cut[2] * sw) as u32;
+        crop.bottom += (anim.cut[3] * sh) as u32;
         let effect_sampling = fx.scale.sampling;
         let mut effect = fx;
         if src.id == "game_capture"
@@ -1388,6 +1465,26 @@ fn flatten(
                     layer: 0,
                 });
             }
+        }
+        if let Some((c, k)) = anim.color.filter(|c| c.1 > 0.0) {
+            // fade_to_color_transition
+            out.push(Flat {
+                settings_key: String::new(),
+                source: "\u{1}fade-color".into(),
+                source_id: "color_source_v3".into(),
+                transform,
+                crop: Default::default(),
+                filter: ScaleFilter::Disable,
+                blend,
+                srgb_off,
+                opacity: base_opacity * k,
+                color: Some((obs_color(c), sw as u32, sh as u32)),
+                effect: None,
+                passes: Vec::new(),
+                luma: None,
+                deint: None,
+                layer: 0,
+            });
         }
     }
 }
@@ -3789,4 +3886,28 @@ pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
         .ok()?;
     }
     Some(free)
+}
+
+#[cfg(test)]
+mod item_anim_tests {
+    use super::*;
+
+    #[test]
+    fn like_obs_transitions() {
+        let left = (1.0, 0.0);
+        // slides in from the right, leaves to the left
+        let a = Anim::at(ItemTrans::Slide(left), true, 0.5);
+        assert_eq!((a.cut, a.shift), ([0.0, 0.0, 0.5, 0.0], (0.5, 0.0)));
+        let a = Anim::at(ItemTrans::Slide(left), false, 0.5);
+        assert_eq!((a.cut, a.shift), ([0.5, 0.0, 0.0, 0.0], (0.0, 0.0)));
+        // a swipe uncovers it from the right; "swipe in" covers from there
+        let a = Anim::at(ItemTrans::Swipe(left, false), true, 0.5);
+        assert_eq!((a.cut, a.shift), ([0.5, 0.0, 0.0, 0.0], (0.5, 0.0)));
+        let a = Anim::at(ItemTrans::Swipe(left, true), false, 0.5);
+        assert_eq!((a.cut, a.shift), ([0.0, 0.0, 0.5, 0.0], (0.0, 0.0)));
+        // only the color at the switch point
+        let a = Anim::at(ItemTrans::Color(0, 0.5), true, 0.25);
+        assert_eq!((a.opacity, a.color), (0.0, Some((0, 0.5))));
+        assert_eq!(Anim::at(ItemTrans::Cut, false, 0.1), Anim::still(false));
+    }
 }

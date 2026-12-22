@@ -496,3 +496,9 @@ mod tests {
         assert!(!x.status_bar && x.listbox_toolbars);
     }
 }
+
+/// Height of a dock's bottom toolbar with its separator.
+pub fn toolbar_height(ui: &eframe::egui::Ui) -> f32 {
+    let s = ui.spacing();
+    s.interact_size.y.max(16.0 + 2.0 * s.button_padding.y) + 6.0 + 3.0 * s.item_spacing.y
+}

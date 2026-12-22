@@ -411,7 +411,7 @@ impl App {
         }
         let colors = self.general.mixer_colors();
         let vertical = self.view.mixer_vertical;
-        let avail = (ui.available_height() - if self.view.listbox_toolbars { 28.0 } else { 0.0 }).max(60.0);
+        let avail = (ui.available_height() - if self.view.listbox_toolbars { super::view::toolbar_height(ui) } else { 0.0 }).max(60.0);
         let db_text = |v: f32| {
             let db = mul_to_db(v);
             if db < -96.0 { "-inf dB".to_string() } else { format!("{db:.1} dB") }

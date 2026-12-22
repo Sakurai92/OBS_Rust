@@ -96,7 +96,7 @@ impl App {
             return;
         }
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        let bar = 18.0;
+        let bar = 22.0;
         let all = ui.available_rect_before_wrap();
         let area = Rect::from_min_max(all.min, all.max - egui::vec2(bar, bar));
         self.preview_area(ui, area);

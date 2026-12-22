@@ -957,6 +957,14 @@ impl App {
 
     // ------------------------------------------------------------ preview
 
+    fn studio_label(&self, ui: &mut egui::Ui, key: &'static str, program: bool) {
+        if self.general.studio_labels {
+            let c = self.engine.shared.collection.lock();
+            let n = if program { &c.current_program_scene } else { &c.current_scene };
+            ui.label(egui::RichText::new(obsr_core::locale::trf(key, &[n])).strong());
+        }
+    }
+
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         if self.studio() && self.general.studio_portrait_layout {
             // OBS portrait studio layout: preview / controls / program
@@ -964,10 +972,7 @@ impl App {
             let h = ((avail.y - 110.0) / 2.0 - 8.0).max(50.0);
             ui.allocate_ui(egui::vec2(avail.x, h), |ui| {
                 ui.vertical(|ui| {
-                    if self.general.studio_labels {
-                        let sc = self.engine.shared.collection.lock().current_scene.clone();
-                        ui.label(egui::RichText::new(format!("プレビュー: {sc}")).strong());
-                    }
+                    self.studio_label(ui, "StudioMode.PreviewSceneName", false);
                     self.edit_preview(ui);
                 });
             });
@@ -978,10 +983,7 @@ impl App {
             });
             ui.allocate_ui(egui::vec2(avail.x, h), |ui| {
                 ui.vertical(|ui| {
-                    if self.general.studio_labels {
-                        let sc = self.engine.shared.collection.lock().current_program_scene.clone();
-                        ui.label(egui::RichText::new(format!("プログラム: {sc}")).strong());
-                    }
+                    self.studio_label(ui, "StudioMode.ProgramSceneName", true);
                     self.program_view(ui);
                 });
             });
@@ -989,31 +991,20 @@ impl App {
         }
         if self.studio() {
             // OBS: preview | transition controls | program
-            let avail = ui.available_size();
-            let mid = 120.0;
-            let w = ((avail.x - mid) / 2.0 - 8.0).max(50.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui(egui::vec2(w, avail.y), |ui| {
-                    ui.vertical(|ui| {
-                        if self.general.studio_labels {
-                            let sc = self.engine.shared.collection.lock().current_scene.clone();
-                            ui.label(egui::RichText::new(format!("プレビュー: {sc}")).strong());
-                        }
-                        self.edit_preview(ui);
-                    });
-                });
-                ui.allocate_ui(egui::vec2(mid, avail.y), |ui| {
-                    ui.vertical_centered(|ui| self.studio_center(ui, avail.y));
-                });
-                ui.allocate_ui(egui::vec2(w, avail.y), |ui| {
-                    ui.vertical(|ui| {
-                        if self.general.studio_labels {
-                            let sc = self.engine.shared.collection.lock().current_program_scene.clone();
-                            ui.label(egui::RichText::new(format!("プログラム: {sc}")).strong());
-                        }
-                        self.program_view(ui);
-                    });
-                });
+            let all = ui.available_rect_before_wrap();
+            let mid = 190.0f32.min(all.width() * 0.4);
+            let w = ((all.width() - mid) / 2.0 - 4.0).max(50.0);
+            let col = |x: f32, w: f32| Rect::from_min_size(Pos2::new(all.min.x + x, all.min.y), egui::vec2(w, all.height()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(col(0.0, w)), |ui| {
+                self.studio_label(ui, "StudioMode.PreviewSceneName", false);
+                self.edit_preview(ui);
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(col(w + 4.0, mid)), |ui| {
+                egui::ScrollArea::vertical().id_salt("studio_mid").show(ui, |ui| self.studio_center(ui, all.height()));
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(col(w + mid + 8.0, w)), |ui| {
+                self.studio_label(ui, "StudioMode.ProgramSceneName", true);
+                self.program_view(ui);
             });
             return;
         }
@@ -1070,13 +1061,13 @@ impl App {
     fn studio_center(&mut self, ui: &mut egui::Ui, h: f32) {
         self.swap_tick();
         ui.add_space(h * 0.25);
-        let r = ui.add_sized([110.0, 28.0], egui::Button::new("トランジション"));
+        let r = ui.add_sized([110.0, 28.0], egui::Button::new(tr("Transition")));
         if r.clicked() {
             self.studio_transition();
         }
 
         ui.add_space(8.0);
-        ui.label("クイックトランジション");
+        ui.label(tr("QuickTransitions"));
         // OBS: collection "quick_transitions" [{id, name, duration, fade_to_black}]
         let (mut qts, names): (Vec<serde_json::Value>, Vec<String>) = {
             let c = self.engine.shared.collection.lock();
@@ -1474,7 +1465,7 @@ impl App {
         };
         let mut open = true;
         let mut action = 0u8; // 1 ok, 2 cancel, 3 defaults
-        egui::Window::new(format!("'{}' のプロパティ", name)).open(&mut open).default_width(420.0).show(ctx, |ui| {
+        egui::Window::new(format!("'{}' のプロパティ", name)).open(&mut open).collapsible(false).default_width(640.0).show(ctx, |ui| {
             if let Some((t, sz)) = preview {
                 let w = ui.available_width().min(560.0);
                 let h = (w * sz.y / sz.x.max(1.0)).min(260.0);
@@ -1492,7 +1483,7 @@ impl App {
                     // duplicator_capture_properties: method, display, cursor, force SDR
                     let m = s.get("method").and_then(|v| v.as_i64()).unwrap_or(0);
                     let methods = [(0i64, "自動"), (2, "新方式 (WGC)"), (1, "旧方式 (DXGI)")];
-                    egui::ComboBox::from_label("キャプチャ方法")
+                    propview::combo("キャプチャ方法")
                         .selected_text(methods.iter().find(|x| x.0 == m).map(|x| x.1).unwrap_or("自動"))
                         .show_ui(ui, |ui| {
                             for (v, l) in methods {
@@ -1508,7 +1499,7 @@ impl App {
                         .find(|m| m.device == cur)
                         .map(|m| format!("{}: {}x{}", m.device, m.width, m.height))
                         .unwrap_or_else(|| "[キャプチャするディスプレイを選択]".into());
-                    egui::ComboBox::from_label("ディスプレイ").selected_text(cur_label).show_ui(ui, |ui| {
+                    propview::combo("ディスプレイ").selected_text(cur_label).show_ui(ui, |ui| {
                         if ui.selectable_label(cur == "DUMMY", "[キャプチャするディスプレイを選択]").clicked() {
                             s.insert("monitor_id".into(), "DUMMY".into());
                         }
@@ -1521,13 +1512,13 @@ impl App {
                         }
                     });
                     let mut cursor = s.get("capture_cursor").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ui.checkbox(&mut cursor, "カーソルをキャプチャする").changed() {
+                    if propview::check(ui, &mut cursor, "カーソルをキャプチャする").changed() {
                         s.insert("capture_cursor".into(), cursor.into());
                     }
                     // update_settings_visibility: force SDR only for WGC
                     if m == 2 {
                         let mut v = s.get("force_sdr").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if ui.checkbox(&mut v, "SDRを強制する").changed() {
+                        if propview::check(ui, &mut v, "SDRを強制する").changed() {
                             s.insert("force_sdr".into(), v.into());
                         }
                     }
@@ -1538,7 +1529,7 @@ impl App {
                     if game {
                         let modes = [("any_fullscreen", "フルスクリーンアプリケーションをキャプチャ"), ("window", "特定のウィンドウをキャプチャ"), ("hotkey", "ホットキーで前面のウィンドウをキャプチャ")];
                         let m = s.get("capture_mode").and_then(|v| v.as_str()).unwrap_or("any_fullscreen").to_string();
-                        egui::ComboBox::from_label("モード")
+                        propview::combo("モード")
                             .selected_text(modes.iter().find(|x| x.0 == m).map(|x| x.1).unwrap_or(modes[0].1))
                             .show_ui(ui, |ui| {
                                 for (v, l) in modes {
@@ -1560,7 +1551,7 @@ impl App {
                             .map(|w| format!("[{}]: {}", w.exe, w.title))
                             .or_else(|| cur.split(':').next().map(|t| t.replace("#3A", ":")).filter(|t| !t.is_empty()))
                             .unwrap_or_else(|| "[キャプチャするウィンドウを選択]".into());
-                        egui::ComboBox::from_label("ウィンドウ").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+                        propview::combo("ウィンドウ").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
                             for w in &self.windows {
                                 let id = w.obs_id();
                                 if ui.selectable_label(id == cur, format!("[{}]: {}", w.exe, w.title)).clicked() {
@@ -1575,7 +1566,7 @@ impl App {
                     if src.id == "window_capture" {
                         // METHOD_AUTO 0 / BITBLT 1 / WGC 2, listed auto, WGC, BitBlt
                         let methods = [(0i64, "自動"), (2, "新方式 (WGC)"), (1, "旧方式 (BitBlt)")];
-                        egui::ComboBox::from_label("キャプチャ方法")
+                        propview::combo("キャプチャ方法")
                             .selected_text(methods.iter().find(|x| x.0 == wmethod).map(|x| x.1).unwrap_or("自動"))
                             .show_ui(ui, |ui| {
                                 for (v, l) in methods {
@@ -1592,7 +1583,7 @@ impl App {
                             (2, "タイトルに一致、そうでなければ同じ実行可能ファイルのウィンドウを見つける"),
                         ];
                         let cur = s.get("priority").and_then(|v| v.as_i64()).unwrap_or(2);
-                        egui::ComboBox::from_label("ウィンドウの一致優先順位")
+                        propview::combo("ウィンドウの一致優先順位")
                             .selected_text(pr.iter().find(|x| x.0 == cur).map(|x| x.1).unwrap_or(pr[2].1))
                             .show_ui(ui, |ui| {
                                 for (v, l) in pr {
@@ -1604,7 +1595,7 @@ impl App {
                     }
                     let check = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str, d: bool| {
                         let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-                        if ui.checkbox(&mut v, l).changed() {
+                        if propview::check(ui, &mut v, l).changed() {
                             s.insert(k.into(), v.into());
                         }
                     };
@@ -1619,7 +1610,7 @@ impl App {
                         check(ui, &mut s, "capture_overlays", "サードパーティ製のオーバーレイ (Steamなど) をキャプチャする", false);
                         let rates = [(0i64, "低速"), (1, "通常 (推奨)"), (2, "高速"), (3, "最速")];
                         let hr = s.get("hook_rate").and_then(|v| v.as_i64()).unwrap_or(1);
-                        egui::ComboBox::from_label("フック速度")
+                        propview::combo("フック速度")
                             .selected_text(rates.iter().find(|x| x.0 == hr).map(|x| x.1).unwrap_or(rates[1].1))
                             .show_ui(ui, |ui| {
                                 for (v, l) in rates {
@@ -1629,7 +1620,7 @@ impl App {
                                 }
                             });
                         let sp = s.get("rgb10a2_space").and_then(|v| v.as_str()).unwrap_or("srgb").to_string();
-                        egui::ComboBox::from_label("RGB10A2 色空間")
+                        propview::combo("RGB10A2 色空間")
                             .selected_text(if sp == "2100pq" { "Rec. 2100 (PQ)" } else { "sRGB" })
                             .show_ui(ui, |ui| {
                                 for (v, l) in [("srgb", "sRGB"), ("2100pq", "Rec. 2100 (PQ)")] {
@@ -1659,7 +1650,7 @@ impl App {
                     let devs = if src.id == "wasapi_input_capture" { &self.in_devices } else { &self.out_devices };
                     let cur = s.get("device_id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
                     let cur_label = if cur == "default" { "既定".to_string() } else { devs.iter().find(|d| d.id == cur).map(|d| d.name.clone()).unwrap_or(cur.clone()) };
-                    egui::ComboBox::from_label("デバイス").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
+                    propview::combo("デバイス").selected_text(cur_label).width(300.0).show_ui(ui, |ui| {
                         if ui.selectable_label(cur == "default", "既定").clicked() {
                             s.insert("device_id".into(), "default".into());
                         }
@@ -1672,7 +1663,7 @@ impl App {
                     // win-wasapi: input default off, output default on
                     let d = src.id == "wasapi_output_capture";
                     let mut t = s.get("use_device_timing").and_then(|v| v.as_bool()).unwrap_or(d);
-                    if ui.checkbox(&mut t, "デバイスのタイムスタンプを使用する").changed() {
+                    if propview::check(ui, &mut t, "デバイスのタイムスタンプを使用する").changed() {
                         s.insert("use_device_timing".into(), t.into());
                     }
                 }
@@ -1680,8 +1671,7 @@ impl App {
                     let cd = obsr_core::source::color_source_defaults(id);
                     let v = s.get("color").and_then(|v| v.as_i64()).unwrap_or(cd.0 as i64) as u32;
                     let mut c = Color32::from_rgba_unmultiplied((v & 0xff) as u8, (v >> 8 & 0xff) as u8, (v >> 16 & 0xff) as u8, (v >> 24) as u8);
-                    ui.horizontal(|ui| {
-                        ui.label("色");
+                    propview::row(ui, "色", |ui| {
                         if ui.color_edit_button_srgba(&mut c).changed() {
                             let [r, g, b, a] = c.to_srgba_unmultiplied();
                             let packed = (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32;
@@ -1709,7 +1699,7 @@ impl App {
                     let combo = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, key: &str, label: &str, items: &[(serde_json::Value, String)], def: serde_json::Value| {
                         let cur = s.get(key).cloned().unwrap_or(def);
                         let shown = items.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone()).unwrap_or_default();
-                        egui::ComboBox::from_label(label).selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                        propview::combo(label).selected_text(shown).width(260.0).show_ui(ui, |ui| {
                             for (v, l) in items {
                                 if ui.selectable_label(*v == cur, l).clicked() {
                                     s.insert(key.into(), v.clone());
@@ -1720,7 +1710,7 @@ impl App {
                     let pick_dev = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, key: &str, label: &str, list: &Vec<String>| {
                         let cur = s.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let shown = cur.split(':').next().unwrap_or("").to_string();
-                        egui::ComboBox::from_label(label).selected_text(if shown.is_empty() { "(なし)".to_string() } else { shown.clone() }).width(300.0).show_ui(ui, |ui| {
+                        propview::combo(label).selected_text(if shown.is_empty() { "(なし)".to_string() } else { shown.clone() }).width(300.0).show_ui(ui, |ui| {
                             if key == "audio_device_id" && ui.selectable_label(shown.is_empty(), "(なし)").clicked() {
                                 s.insert(key.into(), "".into());
                             }
@@ -1746,7 +1736,7 @@ impl App {
                     }
                     let _ = ui.add_enabled(false, egui::Button::new("クロスバーの設定"));
                     let mut deact = gb(s, "deactivate_when_not_showing", false);
-                    if ui.checkbox(&mut deact, "表示されていないときは無効にする").changed() {
+                    if propview::check(ui, &mut deact, "表示されていないときは無効にする").changed() {
                         s.insert("deactivate_when_not_showing".into(), deact.into());
                     }
                     combo(ui, s, "res_type", "解像度/FPS タイプ", &[(0.into(), "デバイスの既定値".into()), (1.into(), "カスタム".into())], 0.into());
@@ -1759,8 +1749,7 @@ impl App {
                         sizes.sort_by(|a, b| (b.0 * b.1).cmp(&(a.0 * a.1)));
                         sizes.dedup();
                         let mut r = gs(s, "resolution", "1920x1080");
-                        ui.horizontal(|ui| {
-                            ui.label("解像度");
+                        propview::row(ui, "解像度", |ui| {
                             if ui.add(egui::TextEdit::singleline(&mut r).desired_width(110.0)).changed() {
                                 s.insert("resolution".into(), r.clone().into());
                             }
@@ -1795,21 +1784,21 @@ impl App {
                     combo(ui, s, "buffering", "バッファリング", &[(0.into(), "自動検出".into()), (1.into(), "有効".into()), (2.into(), "無効".into())], 0.into());
                     ui.add(icons::image(ui.ctx(), "help", 14.0)).on_hover_text("有効の場合、最も正確で滑らかな再生を可能にするために映像/音声のデータをバッファしますが、遅延は増加します。\nビデオキャプチャカードでバッファリングを使用する場合は、最良の結果を得るためにカードとプログラムに同じフレームレートを設定することを推奨します。\n\n無効の場合、再生の遅延は最小になりますが、フレーム再生の精度が落ちます。\nこれは顔カメラや、コンソールで再生してプログラムのプレビューウィンドウを使用したい場合に最適です。\n\n自動検出 (既定) ではデバイスに遅延がある場合は有効にし、遅延がない場合は無効にします。");
                     let mut flip = gb(s, "flip_vertically", false);
-                    if ui.checkbox(&mut flip, "垂直方向に反転").changed() {
+                    if propview::check(ui, &mut flip, "垂直方向に反転").changed() {
                         s.insert("flip_vertically".into(), flip.into());
                     }
                     let mut rot = gb(s, "autorotation", true);
-                    if ui.checkbox(&mut rot, "カメラから回転データを適用する (ある場合)").changed() {
+                    if propview::check(ui, &mut rot, "カメラから回転データを適用する (ある場合)").changed() {
                         s.insert("autorotation".into(), rot.into());
                     }
                     let mut hw = gb(s, "hw_decode", false);
-                    if ui.checkbox(&mut hw, "利用可能な場合はハードウェアデコードを使用する").changed() {
+                    if propview::check(ui, &mut hw, "利用可能な場合はハードウェアデコードを使用する").changed() {
                         s.insert("hw_decode".into(), hw.into());
                     }
                     ui.separator();
                     combo(ui, s, "audio_output_mode", "音声出力モード", &[(0.into(), "音声のみをキャプチャ".into()), (1.into(), "デスクトップ音声出力 (DirectSound)".into()), (2.into(), "デスクトップ音声出力 (WaveOut)".into())], 0.into());
                     let mut custom_audio = gb(s, "use_custom_audio_device", false);
-                    if ui.checkbox(&mut custom_audio, "カスタム音声デバイスを使用する").changed() {
+                    if propview::check(ui, &mut custom_audio, "カスタム音声デバイスを使用する").changed() {
                         s.insert("use_custom_audio_device".into(), custom_audio.into());
                     }
                     if custom_audio {
@@ -1819,7 +1808,7 @@ impl App {
                 "vlc_source" => {
                     for (k, l, d) in [("loop", "プレイリストをループ再生", true), ("shuffle", "プレイリストをシャッフルする", false)] {
                         let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-                        if ui.checkbox(&mut v, l).changed() {
+                        if propview::check(ui, &mut v, l).changed() {
                             s.insert(k.into(), v.into());
                         }
                     }
@@ -1829,7 +1818,7 @@ impl App {
                         ("pause_unpause", "表示されていないときに一時停止、表示時に一時停止を解除する"),
                         ("always_play", "表示されていないときにも常に再生する"),
                     ];
-                    egui::ComboBox::from_label("表示の動作")
+                    propview::combo("表示の動作")
                         .selected_text(bhs.iter().find(|x| x.0 == bh).map(|x| x.1).unwrap_or(bhs[0].1))
                         .show_ui(ui, |ui| {
                             for (v, l) in bhs {
@@ -1847,8 +1836,7 @@ impl App {
                     let n = pl.len();
                     for (i, e) in pl.iter().enumerate() {
                         let v = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.horizontal(|ui| {
-                            ui.label(v);
+                        propview::row(ui, v, |ui| {
                             if icons::button(ui, "trash", tr("Remove")).clicked() {
                                 rm = Some(i);
                             }
@@ -1891,20 +1879,18 @@ impl App {
                         ("track", "音声トラック", 1..=10, 1, ""),
                     ] {
                         let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
-                        ui.horizontal(|ui| {
-                            ui.label(l);
+                        propview::row(ui, l, |ui| {
                             if ui.add(egui::DragValue::new(&mut v).range(r).suffix(suf)).changed() {
                                 s.insert(k.into(), v.into());
                             }
                         });
                     }
                     let mut se = s.get("subtitle_enable").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if ui.checkbox(&mut se, "字幕を有効にする").changed() {
+                    if propview::check(ui, &mut se, "字幕を有効にする").changed() {
                         s.insert("subtitle_enable".into(), se.into());
                     }
                     let mut st = s.get("subtitle").and_then(|v| v.as_i64()).unwrap_or(1);
-                    ui.horizontal(|ui| {
-                        ui.label("字幕トラック");
+                    propview::row(ui, "字幕トラック", |ui| {
                         if ui.add(egui::DragValue::new(&mut st).range(1..=1000)).changed() {
                             s.insert("subtitle".into(), st.into());
                         }
@@ -1915,7 +1901,7 @@ impl App {
                     let b = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
                     let check = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str, d: bool| {
                         let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-                        let r = ui.checkbox(&mut v, l);
+                        let r = propview::check(ui, &mut v, l);
                         if r.changed() {
                             s.insert(k.into(), v.into());
                         }
@@ -1923,8 +1909,7 @@ impl App {
                     };
                     let slider = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str, r: std::ops::RangeInclusive<i64>, d: i64, suf: &str| {
                         let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
-                        ui.horizontal(|ui| {
-                            ui.label(l);
+                        propview::row(ui, l, |ui| {
                             if ui.add(egui::Slider::new(&mut v, r).suffix(suf)).changed() {
                                 s.insert(k.into(), v.into());
                             }
@@ -1932,22 +1917,19 @@ impl App {
                     };
                     let text = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, k: &str, l: &str| {
                         let mut u = s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ui.horizontal(|ui| {
-                            ui.label(l);
+                        propview::row(ui, l, |ui| {
                             let r = ui.text_edit_singleline(&mut u);
                             if r.changed() {
                                 s.insert(k.into(), u.into());
                             }
                             r
                         })
-                        .inner
                     };
                     check(ui, &mut s, "is_local_file", "ローカルファイル", true);
                     let local = b(&s, "is_local_file", true);
                     if local {
                         let cur = s.get("local_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ui.horizontal(|ui| {
-                            ui.label("ローカルファイル");
+                        propview::row(ui, "ローカルファイル", |ui| {
                             ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
                             if ui.button("参照").clicked() {
                                 let media = ["mp4", "m4v", "ts", "mov", "mxf", "flv", "mkv", "avi", "gif", "webm", "mp3", "aac", "ogg", "wav", "opus", "flac", "m4a"];
@@ -1983,7 +1965,7 @@ impl App {
                     }
                     let cr = s.get("color_range").and_then(|v| v.as_i64()).unwrap_or(0);
                     let crs = [(0i64, "自動"), (1, "リミテッド"), (2, "フル")];
-                    egui::ComboBox::from_label("YUV色範囲")
+                    propview::combo("YUV色範囲")
                         .selected_text(crs.iter().find(|x| x.0 == cr).map(|x| x.1).unwrap_or("自動"))
                         .show_ui(ui, |ui| {
                             for (v, l) in crs {
@@ -2002,8 +1984,7 @@ impl App {
                 }
                 "image_source" => {
                     let cur = s.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    ui.horizontal(|ui| {
-                        ui.label("画像ファイル");
+                    propview::row(ui, "画像ファイル", |ui| {
                         ui.label(if cur.is_empty() { "（未選択）" } else { &cur });
                         if ui.button("参照").clicked() {
                             if let Some(f) = rfd::FileDialog::new()
@@ -2017,7 +1998,7 @@ impl App {
                     // image_source_properties: unload, linear_alpha
                     for (k, l) in [("unload", "表示されていないときに画像を読み込まない"), ("linear_alpha", "アルファ値を線形空間に適用する")] {
                         let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-                        if ui.checkbox(&mut v, l).changed() {
+                        if propview::check(ui, &mut v, l).changed() {
                             s.insert(k.into(), v.into());
                         }
                     }
@@ -2026,8 +2007,7 @@ impl App {
                     // ss_properties (obs-slideshow-mk2.c), same order
                     let combo = |ui: &mut egui::Ui, s: &mut serde_json::Map<String, serde_json::Value>, key: &str, label: &str, def: &str, opts: &[(&str, &str)]| {
                         let cur = s.get(key).and_then(|v| v.as_str()).unwrap_or(def).to_string();
-                        ui.horizontal(|ui| {
-                            ui.label(label);
+                        propview::row(ui, label, |ui| {
                             egui::ComboBox::from_id_salt(("ss", key))
                                 .selected_text(opts.iter().find(|o| o.0.eq_ignore_ascii_case(&cur)).map(|o| o.1).unwrap_or(&cur))
                                 .show_ui(ui, |ui| {
@@ -2055,15 +2035,13 @@ impl App {
                         ("slide", "スライド"),
                     ]);
                     let mut slide = s.get("slide_time").and_then(|v| v.as_i64()).unwrap_or(2000);
-                    ui.horizontal(|ui| {
-                        ui.label("スライド時間間隔");
+                    propview::row(ui, "スライド時間間隔", |ui| {
                         if ui.add(egui::DragValue::new(&mut slide).range(50..=3_600_000).speed(50).suffix(" ms")).changed() {
                             s.insert("slide_time".into(), slide.into());
                         }
                     });
                     let mut sp = s.get("transition_speed").and_then(|v| v.as_i64()).unwrap_or(700);
-                    ui.horizontal(|ui| {
-                        ui.label("画面切替速度");
+                    propview::row(ui, "画面切替速度", |ui| {
                         if ui.add(egui::DragValue::new(&mut sp).range(0..=3_600_000).speed(50).suffix(" ms")).changed() {
                             s.insert("transition_speed".into(), sp.into());
                         }
@@ -2085,12 +2063,11 @@ impl App {
                         ("random", "ランダム"),
                     ]);
                     let mut hide = s.get("hide").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if ui.checkbox(&mut hide, "スライドショーが終わったら非表示にする").changed() {
+                    if propview::check(ui, &mut hide, "スライドショーが終わったら非表示にする").changed() {
                         s.insert("hide".into(), hide.into());
                     }
                     let mut size = s.get("use_custom_size").and_then(|v| v.as_str()).unwrap_or("1920x1080").to_string();
-                    ui.horizontal(|ui| {
-                        ui.label("バウンディングサイズ/アスペクト比");
+                    propview::row(ui, "バウンディングサイズ/アスペクト比", |ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut size).desired_width(120.0));
                         egui::ComboBox::from_id_salt("ss_size").selected_text("").show_ui(ui, |ui| {
                             // ss_properties lists the canvas size only
@@ -2139,13 +2116,12 @@ impl App {
                     // browser_source_get_properties (obs-browser), same order and labels
                     let gb = |s: &serde_json::Map<String, serde_json::Value>, k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
                     let mut local = gb(&s, "is_local_file", false);
-                    if ui.checkbox(&mut local, "ローカルファイル").changed() {
+                    if propview::check(ui, &mut local, "ローカルファイル").changed() {
                         s.insert("is_local_file".into(), local.into());
                     }
                     if local {
                         let mut f = s.get("local_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ui.horizontal(|ui| {
-                            ui.label("ローカルファイル");
+                        propview::row(ui, "ローカルファイル", |ui| {
                             if ui.text_edit_singleline(&mut f).changed() {
                                 s.insert("local_file".into(), f.clone().into());
                             }
@@ -2157,8 +2133,7 @@ impl App {
                         });
                     } else {
                         let mut u = s.get("url").and_then(|v| v.as_str()).unwrap_or("https://obsproject.com/browser-source").to_string();
-                        ui.horizontal(|ui| {
-                            ui.label("URL");
+                        propview::row(ui, "URL", |ui| {
                             if ui.add(egui::TextEdit::singleline(&mut u).desired_width(360.0)).changed() {
                                 s.insert("url".into(), u.clone().into());
                             }
@@ -2166,26 +2141,24 @@ impl App {
                     }
                     for (k, l, d) in [("width", "幅", 800i64), ("height", "高さ", 600)] {
                         let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
-                        ui.horizontal(|ui| {
-                            ui.label(l);
+                        propview::row(ui, l, |ui| {
                             if ui.add(egui::DragValue::new(&mut v).range(1..=8192)).changed() {
                                 s.insert(k.into(), v.into());
                             }
                         });
                     }
                     let mut ra = gb(&s, "reroute_audio", false);
-                    if ui.checkbox(&mut ra, "OBSで音声を制御する").changed() {
+                    if propview::check(ui, &mut ra, "OBSで音声を制御する").changed() {
                         s.insert("reroute_audio".into(), ra.into());
                     }
                     // shared texture builds default fps_custom off; fps only when on
                     let mut custom = gb(&s, "fps_custom", false);
-                    if ui.checkbox(&mut custom, "カスタムフレームレートを使用する").changed() {
+                    if propview::check(ui, &mut custom, "カスタムフレームレートを使用する").changed() {
                         s.insert("fps_custom".into(), custom.into());
                     }
                     if custom {
                         let mut fps = s.get("fps").and_then(|v| v.as_i64()).unwrap_or(30);
-                        ui.horizontal(|ui| {
-                            ui.label("FPS");
+                        propview::row(ui, "FPS", |ui| {
                             if ui.add(egui::DragValue::new(&mut fps).range(1..=60)).changed() {
                                 s.insert("fps".into(), fps.into());
                             }
@@ -2198,7 +2171,7 @@ impl App {
                     }
                     for (k, l) in [("shutdown", "表示されていないときにソースをシャットダウンする"), ("restart_when_active", "シーンがアクティブになったときにブラウザの表示を更新する")] {
                         let mut v = gb(&s, k, false);
-                        if ui.checkbox(&mut v, l).changed() {
+                        if propview::check(ui, &mut v, l).changed() {
                             s.insert(k.into(), v.into());
                         }
                     }
@@ -2211,7 +2184,7 @@ impl App {
                         "OBSへの高度なアクセス (シーンの変更、リプレイバッファの開始/停止など。)",
                         "OBSへのフルアクセス (警告なしで配信を開始/停止するなど。)",
                     ];
-                    egui::ComboBox::from_label("ページ権限")
+                    propview::combo("ページ権限")
                         .selected_text(LEVELS[lv.clamp(0, 5) as usize])
                         .show_ui(ui, |ui| {
                             for (i, t) in LEVELS.iter().enumerate() {
@@ -2241,8 +2214,7 @@ impl App {
             if src.has_audio() {
                 ui.separator();
                 let mut ms = (src.sync / 1_000_000) as i32;
-                ui.horizontal(|ui| {
-                    ui.label("同期オフセット");
+                propview::row(ui, "同期オフセット", |ui| {
                     if ui.add(egui::DragValue::new(&mut ms).range(-950..=20000).suffix(" ms")).changed() {
                         let n = name.clone();
                         self.with_coll(|c| {
@@ -3791,8 +3763,7 @@ fn ft2_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_
     };
     font_ui(ui, id, s);
     let mut from_file = b(s, "from_file", false);
-    ui.horizontal(|ui| {
-        ui.label("テキスト入力モード");
+    propview::row(ui, "テキスト入力モード", |ui| {
         if ui.radio_value(&mut from_file, false, "マニュアル").changed()
             | ui.radio_value(&mut from_file, true, "ファイルから").changed()
         {
@@ -3823,13 +3794,12 @@ fn ft2_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_
     }
     for (k, label, d) in [("antialiasing", "アンチエイリアスを有効にする", true), ("log_mode", "チャットログモード", false)] {
         let mut v = b(s, k, d);
-        if ui.checkbox(&mut v, label).changed() {
+        if propview::check(ui, &mut v, label).changed() {
             s.insert(k.into(), v.into());
         }
     }
     let mut lines = s.get("log_lines").and_then(|v| v.as_i64()).unwrap_or(6);
-    ui.horizontal(|ui| {
-        ui.label("チャットログ行数");
+    propview::row(ui, "チャットログ行数", |ui| {
         if ui.add(egui::DragValue::new(&mut lines).range(1..=1000)).changed() {
             s.insert("log_lines".into(), lines.into());
         }
@@ -3837,8 +3807,7 @@ fn ft2_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_
     for (k, label) in [("color1", "色 1"), ("color2", "色 2")] {
         let v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(0xFFFF_FFFF) as u32;
         let mut c = Color32::from_rgba_unmultiplied(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8);
-        ui.horizontal(|ui| {
-            ui.label(label);
+        propview::row(ui, label, |ui| {
             if ui.color_edit_button_srgba(&mut c).changed() {
                 let [r, g, bl, a] = c.to_srgba_unmultiplied();
                 let packed = (a as u32) << 24 | (bl as u32) << 16 | (g as u32) << 8 | r as u32;
@@ -3848,19 +3817,18 @@ fn ft2_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde_
     }
     for (k, label) in [("outline", "輪郭"), ("drop_shadow", "影をつける")] {
         let mut v = b(s, k, false);
-        if ui.checkbox(&mut v, label).changed() {
+        if propview::check(ui, &mut v, label).changed() {
             s.insert(k.into(), v.into());
         }
     }
     let mut cw = s.get("custom_width").and_then(|v| v.as_i64()).unwrap_or(0);
-    ui.horizontal(|ui| {
-        ui.label("カスタムテキスト幅");
+    propview::row(ui, "カスタムテキスト幅", |ui| {
         if ui.add(egui::DragValue::new(&mut cw).range(0..=4096)).changed() {
             s.insert("custom_width".into(), cw.into());
         }
     });
     let mut ww = b(s, "word_wrap", false);
-    if ui.checkbox(&mut ww, "折り返し表示").changed() {
+    if propview::check(ui, &mut ww, "折り返し表示").changed() {
         s.insert("word_wrap".into(), ww.into());
     }
 }
@@ -3919,8 +3887,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
                      label: &str,
                      dc: i64,
                      dop: i64| {
-        ui.horizontal(|ui| {
-            ui.label(label);
+        propview::row(ui, label, |ui| {
             let v = s.get(ck).and_then(|v| v.as_i64()).unwrap_or(dc) as u32;
             let mut c = Color32::from_rgb(
                 (v & 0xff) as u8,
@@ -3950,7 +3917,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
         .and_then(|v| v.as_str())
         .unwrap_or("left")
         .to_string();
-    egui::ComboBox::from_label("配置")
+    propview::combo("配置")
         .selected_text(match align.as_str() {
             "center" => "中央",
             "right" => "右",
@@ -3965,7 +3932,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
             }
         });
     let mut outline = s.get("outline").and_then(|v| v.as_bool()).unwrap_or(false);
-    if ui.checkbox(&mut outline, "輪郭").changed() {
+    if propview::check(ui, &mut outline, "輪郭").changed() {
         s.insert("outline".into(), outline.into());
     }
     if outline {
@@ -3990,7 +3957,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
         s.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
     };
     let mut g = bget(s, "gradient", false);
-    if ui.checkbox(&mut g, "グラデーション").changed() {
+    if propview::check(ui, &mut g, "グラデーション").changed() {
         s.insert("gradient".into(), g.into());
     }
     if g {
@@ -4019,7 +3986,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
         .and_then(|v| v.as_str())
         .unwrap_or("top")
         .to_string();
-    egui::ComboBox::from_label("垂直方向の配置")
+    propview::combo("垂直方向の配置")
         .selected_text(match va.as_str() {
             "center" => "中央",
             "bottom" => "下",
@@ -4035,7 +4002,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
         });
     let tr = s.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
     let trs = ["なし", "大文字", "小文字", "先頭を大文字"];
-    egui::ComboBox::from_label("テキスト変換")
+    propview::combo("テキスト変換")
         .selected_text(trs[tr.clamp(0, 3) as usize])
         .show_ui(ui, |ui| {
             for (i, l) in trs.iter().enumerate() {
@@ -4049,12 +4016,12 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
         ("antialiasing", "アンチエイリアスを有効にする", true),
     ] {
         let mut v = bget(s, k, d);
-        if ui.checkbox(&mut v, l).changed() {
+        if propview::check(ui, &mut v, l).changed() {
             s.insert(k.into(), v.into());
         }
     }
     let mut cl = bget(s, "chatlog", false);
-    if ui.checkbox(&mut cl, "チャットログモード").changed() {
+    if propview::check(ui, &mut cl, "チャットログモード").changed() {
         s.insert("chatlog".into(), cl.into());
     }
     if cl {
@@ -4076,8 +4043,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
     if ext {
         for (k, l) in [("extents_cx", "幅"), ("extents_cy", "高さ")] {
             let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(100);
-            ui.horizontal(|ui| {
-                ui.label(l);
+            propview::row(ui, l, |ui| {
                 if ui
                     .add(egui::DragValue::new(&mut v).range(1..=8192))
                     .changed()
@@ -4087,7 +4053,7 @@ fn text_props(ui: &mut egui::Ui, id: &str, s: &mut serde_json::Map<String, serde
             });
         }
         let mut w = bget(s, "extents_wrap", true);
-        if ui.checkbox(&mut w, "折り返す").changed() {
+        if propview::check(ui, &mut w, "折り返す").changed() {
             s.insert("extents_wrap".into(), w.into());
         }
     }

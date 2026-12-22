@@ -301,7 +301,7 @@ impl App {
             let c = self.engine.shared.collection.lock();
             (c.scene_order.clone(), c.current_scene.clone())
         };
-        let bar = if self.view.listbox_toolbars { 30.0 } else { 0.0 };
+        let bar = if self.view.listbox_toolbars { super::view::toolbar_height(ui) } else { 0.0 };
         let h = (ui.available_height() - bar).max(20.0);
         let grid = self.view.scene_grid;
         egui::ScrollArea::vertical().id_salt("scenes").max_height(h).min_scrolled_height(h).auto_shrink(false).show(ui, |ui| {
@@ -611,7 +611,7 @@ impl App {
             let c = self.engine.shared.collection.lock();
             (rows(&c, &c.current_scene), c.current_scene.clone())
         };
-        let bar = if self.view.listbox_toolbars { 30.0 } else { 0.0 };
+        let bar = if self.view.listbox_toolbars { super::view::toolbar_height(ui) } else { 0.0 };
         let h = (ui.available_height() - bar).max(20.0);
         egui::ScrollArea::vertical().id_salt("sources").max_height(h).min_scrolled_height(h).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);

@@ -17,7 +17,6 @@ pub enum P {
     /// 0xAABBGGRR
     Color(&'static str, &'static str, i64),
     /// obs_properties_add_color_alpha
-    ColorA(&'static str, &'static str, i64),
     Choice(
         &'static str,
         &'static str,
@@ -36,8 +35,6 @@ pub enum P {
     Info(&'static str),
     /// checkable group (OBS_GROUP_CHECKABLE): key, title, content
     Group(&'static str, &'static str, &'static [P]),
-    /// OBS_TEXT_DEFAULT
-    Text(&'static str, &'static str, &'static str),
 }
 
 pub fn key_of(p: &P) -> &'static str {
@@ -47,13 +44,11 @@ pub fn key_of(p: &P) -> &'static str {
         | P::Spin(k, ..)
         | P::Bool(k, ..)
         | P::Color(k, ..)
-        | P::ColorA(k, ..)
         | P::Choice(k, ..)
         | P::Path(k, _)
         | P::File(k, ..)
         | P::IChoice(k, ..)
         | P::Combo(k, ..)
-        | P::Text(k, ..)
         | P::Group(k, ..) => k,
         P::Info(_) => "",
     }
@@ -79,6 +74,40 @@ pub fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) ->
         add(ui)
     })
     .inner
+}
+
+/// A check box in the editor column.
+pub fn check(ui: &mut egui::Ui, v: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {
+    row(ui, "", |ui| ui.checkbox(v, label))
+}
+
+/// A combo box with its label in the label column.
+pub struct Combo {
+    label: String,
+    text: egui::WidgetText,
+}
+
+pub fn combo(label: impl Into<String>) -> Combo {
+    Combo { label: label.into(), text: "".into() }
+}
+
+impl Combo {
+    pub fn selected_text(mut self, t: impl Into<egui::WidgetText>) -> Self {
+        self.text = t.into();
+        self
+    }
+
+    /// The combo box always fills the editor column.
+    pub fn width(self, _: f32) -> Self {
+        self
+    }
+
+    pub fn show_ui<R>(self, ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+        row(ui, &self.label, |ui| {
+            let w = ui.available_width();
+            egui::ComboBox::from_id_salt(&self.label).width(w).truncate().selected_text(self.text).show_ui(ui, f)
+        })
+    }
 }
 
 /// "ゲイン (dB)" -> ("ゲイン", " dB")
@@ -241,16 +270,10 @@ pub fn page(ui: &mut egui::Ui, props: &[P], s: &mut Map<String, Value>, visible:
                     s.insert(k.into(), v.into());
                 }
             }),
-            P::Color(k, l, d) | P::ColorA(k, l, d) => row(ui, l, |ui| {
+            P::Color(k, l, d) => row(ui, l, |ui| {
                 let v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d) as u32;
-                if let Some(n) = color_editor(ui, v, matches!(p, P::ColorA(..))) {
+                if let Some(n) = color_editor(ui, v, false) {
                     s.insert(k.into(), (n as i64).into());
-                }
-            }),
-            P::Text(k, l, d) => row(ui, l, |ui| {
-                let mut v = s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
-                if ui.add(egui::TextEdit::singleline(&mut v).desired_width(f32::INFINITY)).changed() {
-                    s.insert(k.to_string(), v.into());
                 }
             }),
             P::Path(k, l) => file_row(ui, k, l, "画像ファイル", &["png", "jpg", "jpeg", "bmp", "tga", "gif", "webp", "cube"], s),
