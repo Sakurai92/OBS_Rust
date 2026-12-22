@@ -206,7 +206,7 @@ impl Boot {
             }
         }
         if !ask.is_empty() {
-            super::install_japanese_font(ctx);
+            super::fonts::install(ctx);
         }
         Boot { ask, app: None }
     }

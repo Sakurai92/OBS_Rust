@@ -248,7 +248,7 @@ fn save_item(it: &SceneItem, uuid: &str) -> Value {
         "bounds": {"x": it.bounds.x, "y": it.bounds.y}, "bounds_crop": it.crop_to_bounds,
         "crop_left": it.crop.left, "crop_top": it.crop.top, "crop_right": it.crop.right, "crop_bottom": it.crop.bottom,
         "scale_filter": scale_filter_str(it.scale_filter), "blend_type": blend_str(it.blend),
-        "blend_method": "default",
+        "blend_method": if it.srgb_off() { "srgb_off" } else { "default" },
     });
     if let Some(o) = v.as_object_mut() {
         for (k, val) in &it.extra {
@@ -256,6 +256,24 @@ fn save_item(it: &SceneItem, uuid: &str) -> Value {
         }
     }
     v
+}
+
+/// libobs apply_group_transform: an item's transform outside its group.
+fn leave_group(it: &mut SceneItem, g: &SceneItem) {
+    it.pos = g.draw_transform.apply(it.pos);
+    it.scale = Vec2::new(it.scale.x * g.output_scale.x, it.scale.y * g.output_scale.y);
+    it.bounds = Vec2::new(it.bounds.x * g.output_scale.x.abs(), it.bounds.y * g.output_scale.y.abs());
+    it.rot += g.rot;
+}
+
+/// libobs remove_group_transform: the reverse of `leave_group`.
+fn enter_group(it: &mut SceneItem, g: &SceneItem) {
+    let Some(inv) = g.draw_transform.inverse() else { return };
+    let (x, y) = (g.output_scale.x, g.output_scale.y);
+    it.pos = inv.apply(it.pos);
+    it.scale = Vec2::new(it.scale.x / x, it.scale.y / y);
+    it.bounds = Vec2::new(it.bounds.x / x.abs(), it.bounds.y / y.abs());
+    it.rot -= g.rot;
 }
 
 impl SceneCollection {
@@ -582,9 +600,11 @@ impl SceneCollection {
         let Some(sc) = self.scene(scene) else {
             return false;
         };
-        let Some(gi) = sc.items.iter().find(|i| i.id == group_item).cloned() else {
+        let Some(mut gi) = sc.items.iter().find(|i| i.id == group_item).cloned() else {
             return false;
         };
+        let (gw, gh) = self.group_size(&gi.source).unwrap_or((0, 0));
+        gi.update_transform(gw, gh);
         if !matches!(
             self.source(&gi.source).map(|s| s.kind),
             Some(SourceKind::Group)
@@ -600,12 +620,7 @@ impl SceneCollection {
         let pos = sc.items.iter().position(|i| i.id == group_item).unwrap();
         sc.items.remove(pos);
         for (k, mut it) in children.into_iter().enumerate() {
-            it.pos = crate::Vec2::new(
-                gi.pos.x + it.pos.x * gi.scale.x,
-                gi.pos.y + it.pos.y * gi.scale.y,
-            );
-            it.scale = crate::Vec2::new(it.scale.x * gi.scale.x, it.scale.y * gi.scale.y);
-            it.rot += gi.rot;
+            leave_group(&mut it, &gi);
             it.id = sc.next_id;
             sc.next_id += 1;
             it.last_width = u32::MAX;
@@ -621,6 +636,50 @@ impl SceneCollection {
             self.sources.retain(|s| s.name != name);
         }
         true
+    }
+
+    /// obs_scene_reorder_items2 for a drop: move items (top one first, as
+    /// (scene or group name, item id)) into `dest`, right above its item
+    /// `below` or to the bottom. Items entering or leaving a group keep
+    /// their place on screen. Returns the items' new keys.
+    pub fn move_items(&mut self, scene: &str, keys: &[(String, i64)], dest: &str, below: Option<i64>) -> Vec<(String, i64)> {
+        let group_item = |c: &Self, g: &str| {
+            let mut gi = c.scene(scene)?.items.iter().find(|i| i.source == g)?.clone();
+            let (w, h) = c.group_size(g).unwrap_or((0, 0));
+            gi.update_transform(w, h);
+            Some(gi)
+        };
+        let mut moved = Vec::new();
+        for (from, id) in keys {
+            let gi = (from != dest && from != scene).then(|| group_item(self, from)).flatten();
+            let Some(sc) = self.scene_mut(from) else { continue };
+            let Some(i) = sc.items.iter().position(|i| i.id == *id) else { continue };
+            let mut it = sc.items.remove(i);
+            if let Some(g) = gi {
+                leave_group(&mut it, &g);
+            }
+            moved.push((from.clone(), it));
+        }
+        let gi = (dest != scene).then(|| group_item(self, dest)).flatten();
+        let Some(sc) = self.scene_mut(dest) else { return Vec::new() };
+        let mut at = below.and_then(|b| sc.items.iter().position(|i| i.id == b)).map_or(0, |i| i + 1);
+        let mut out = Vec::new();
+        for (from, mut it) in moved.into_iter().rev() {
+            if from != dest {
+                if let Some(g) = &gi {
+                    enter_group(&mut it, g);
+                }
+                if sc.items.iter().any(|i| i.id == it.id) {
+                    it.id = sc.next_id;
+                }
+                sc.next_id = sc.next_id.max(it.id + 1);
+            }
+            it.last_width = u32::MAX;
+            out.insert(0, (dest.to_string(), it.id));
+            sc.items.insert(at, it);
+            at += 1;
+        }
+        out
     }
 
     /// Rename a source and update every scene item that references it.
@@ -803,5 +862,37 @@ mod tests {
         assert_eq!((g.items[1].pos.x, g.items[1].pos.y), (200.0, 200.0));
         assert_eq!(c.group_size("G"), Some((250, 240)));
         assert!(c.resize_group("G", &size).is_none());
+    }
+
+    #[test]
+    fn moving_items_in_and_out_of_a_group_keeps_their_place() {
+        let mut c = SceneCollection::new_default("t");
+        let sc = c.current_scene.clone();
+        for n in ["a", "b", "x"] {
+            c.sources.push(Source::new("color_source_v3", n));
+            c.scene_mut(&sc).unwrap().add(n);
+        }
+        let ids: Vec<i64> = c.scene(&sc).unwrap().items.iter().map(|i| i.id).collect();
+        let gid = c.group_items(&sc, &ids[..1], "g").unwrap();
+        for (k, v) in [("cx", 100), ("cy", 50)] {
+            c.source_mut("g").unwrap().settings.insert(k.into(), v.into());
+        }
+        let g = c.scene_mut(&sc).unwrap().item_mut(gid).unwrap();
+        g.pos = Vec2::new(30.0, 40.0);
+        g.scale = Vec2::new(2.0, 2.0);
+        g.rot = 90.0;
+        let b = c.scene_mut(&sc).unwrap().item_mut(ids[1]).unwrap();
+        b.pos = Vec2::new(10.0, 20.0);
+        let k = c.move_items(&sc, &[(sc.clone(), ids[1])], "g", None);
+        assert_eq!(k.len(), 1);
+        assert_eq!(c.scene("g").unwrap().items[0].source, "b");
+        assert_eq!(c.scene("g").unwrap().items.len(), 2);
+        assert_ne!(c.scene("g").unwrap().items[0].id, c.scene("g").unwrap().items[1].id);
+        // back out, above x (the top item)
+        let k = c.move_items(&sc, &k, &sc, Some(ids[2]));
+        let top = c.scene(&sc).unwrap().items.last().unwrap();
+        assert_eq!((top.source.as_str(), top.id), ("b", k[0].1));
+        assert!((top.pos.x - 10.0).abs() < 0.01 && (top.pos.y - 20.0).abs() < 0.01);
+        assert!((top.scale.x - 1.0).abs() < 0.001 && top.rot.abs() < 0.001);
     }
 }

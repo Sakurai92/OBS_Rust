@@ -321,7 +321,7 @@ impl App {
         }
         ui.separator();
         if ui.button(tr("Rename")).clicked() {
-            self.rename = Some((name.clone(), name.clone()));
+            self.mixer_rename = Some((name.clone(), name.clone()));
             ui.close();
         }
         ui.separator();

@@ -63,10 +63,32 @@ fn path() -> std::path::PathBuf {
     crate::paths::rust_root().join("docks.json")
 }
 
+/// Read a saved layout. Places not drawn yet are NaN, which JSON has as null.
+fn parse(s: &str) -> Option<Layout> {
+    fn fix(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, v) in m.iter_mut() {
+                    if v.is_null() && (k == "x" || k == "y") {
+                        *v = 0.0.into();
+                    } else {
+                        fix(v);
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(fix),
+            _ => {}
+        }
+    }
+    let mut v: serde_json::Value = serde_json::from_str(s).ok()?;
+    fix(&mut v);
+    serde_json::from_value(v).ok()
+}
+
 pub fn load(side: bool) -> Layout {
     std::fs::read_to_string(path())
         .ok()
-        .and_then(|s| serde_json::from_str::<Layout>(&s).ok())
+        .and_then(|s| parse(&s))
         .filter(valid)
         .unwrap_or_else(|| default_layout(side))
 }
@@ -87,12 +109,23 @@ pub fn with_corners(old: Option<Layout>, side: bool) -> Layout {
         .filter(|t| old.find_main_surface_tab(t).is_none() && has(&old, t))
         .cloned()
         .collect();
-    d.retain_tabs(|t| has(&old, t) && !floating.contains(t));
+    keep(&mut d, |t| has(&old, t) && !floating.contains(t));
     for t in floating {
         d.add_window(vec![t]);
     }
     hide_preview_bar(&mut d);
     d
+}
+
+/// Close all docks but some. One at a time: DockState::retain_tabs breaks the
+/// tree when a whole branch goes away.
+fn keep(d: &mut Layout, f: impl Fn(&Tab) -> bool) {
+    let gone: Vec<Tab> = d.iter_all_tabs().map(|x| x.1.clone()).filter(|t| !f(t)).collect();
+    for t in gone {
+        if let Some(p) = d.find_tab(&t) {
+            d.remove_tab(p);
+        }
+    }
 }
 
 fn has(d: &Layout, t: &Tab) -> bool {
@@ -148,7 +181,7 @@ fn show(d: &mut Layout, t: &Tab, center: egui::Pos2) {
 
 /// Make the docks in the layout the ones that should be visible.
 pub fn sync(d: &mut Layout, wanted: &[Tab], center: egui::Pos2) {
-    d.retain_tabs(|t| *t == Tab::Preview || wanted.contains(t));
+    keep(d, |t| *t == Tab::Preview || wanted.contains(t));
     for t in wanted {
         show(d, t, center);
     }
@@ -242,7 +275,17 @@ impl App {
         let locked = self.view.docks_locked;
         let mut style = Style::from_egui(ui.style());
         style.tab.tab_body.inner_margin = egui::Margin::same(4);
-        style.tab_bar.fill_tab_bar = true;
+        // QDockWidget::title / QTabBar::tab
+        let v = ui.visuals().clone();
+        style.tab_bar.fill_tab_bar = false;
+        style.tab_bar.height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
+        style.tab_bar.bg_fill = v.extreme_bg_color;
+        style.tab_bar.hline_color = v.widgets.noninteractive.bg_stroke.color;
+        style.tab.hline_below_active_tab_name = false;
+        style.tab.tab_body.bg_fill = v.faint_bg_color;
+        style.tab.tab_body.stroke = v.widgets.noninteractive.bg_stroke;
+        style.separator.color_idle = egui::Color32::TRANSPARENT;
+        style.separator.width = 5.0;
         d.translations.tab_context_menu.close_button = tr("Close").into();
         d.translations.tab_context_menu.eject_button = "フローティング".into();
         let mut v = Viewer { app: self, closed: Vec::new() };
@@ -278,6 +321,25 @@ impl App {
 mod tests {
     use super::*;
 
+    /// Any set of visible docks can follow any other.
+    #[test]
+    fn every_combination() {
+        let c = egui::pos2(500.0, 400.0);
+        let set = |m: usize| (0..5).filter(|i| m >> i & 1 == 1).map(|i| MAIN[i].clone()).collect::<Vec<_>>();
+        for side in [true, false] {
+            for a in 0..32 {
+                for b in 0..32 {
+                    let mut d = default_layout(side);
+                    sync(&mut d, &set(a), c);
+                    d = with_corners(Some(d), !side);
+                    sync(&mut d, &set(b), c);
+                    assert!(valid(&d));
+                    assert!(MAIN.iter().enumerate().all(|(i, t)| has(&d, t) == (b >> i & 1 == 1)), "{a} {b}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn default_hide_show_roundtrip() {
         for side in [true, false] {
@@ -296,7 +358,7 @@ mod tests {
             sync(&mut d, &all, c);
             assert!(valid(&d) && all.iter().all(|t| has(&d, t)));
             let s = serde_json::to_string(&d).unwrap();
-            assert!(valid(&serde_json::from_str::<Layout>(&s).unwrap()));
+            assert!(valid(&parse(&s).unwrap()));
         }
     }
 }

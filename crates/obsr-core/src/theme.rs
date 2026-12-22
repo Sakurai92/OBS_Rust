@@ -73,8 +73,21 @@ pub fn parse(text: &str) -> Option<Theme> {
 }
 
 /// All themes in the given directories (later directories override).
+/// OBS' own themes, built in.
+static BUILTIN: &[&str] = &[
+    include_str!("../assets/themes/System.obt"),
+    include_str!("../assets/themes/Yami.obt"),
+    include_str!("../assets/themes/Yami_Acri.ovt"),
+    include_str!("../assets/themes/Yami_Classic.ovt"),
+    include_str!("../assets/themes/Yami_Default.ovt"),
+    include_str!("../assets/themes/Yami_Grey.ovt"),
+    include_str!("../assets/themes/Yami_Light.ovt"),
+    include_str!("../assets/themes/Yami_Rachni.ovt"),
+];
+
 pub fn scan(dirs: &[std::path::PathBuf]) -> HashMap<String, Theme> {
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, Theme> =
+        BUILTIN.iter().filter_map(|s| parse(s)).map(|t| (t.id.clone(), t)).collect();
     for d in dirs {
         let Ok(rd) = std::fs::read_dir(d) else {
             continue;

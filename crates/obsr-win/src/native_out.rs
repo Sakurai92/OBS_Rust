@@ -682,6 +682,8 @@ mod tests {
             clut: None,
             layer: 0,
             premultiplied: false,
+            gamma_alpha: false,
+            srgb_off: false,
         };
         let (tx, rx) = mpsc::channel();
         let d2 = Gpu(dev.clone());

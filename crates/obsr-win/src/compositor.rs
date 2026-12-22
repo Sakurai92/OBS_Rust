@@ -37,7 +37,8 @@ cbuffer Item : register(b0) {
     float4 misc;     // x: 1 force opaque / 2 premultiplied, y: deinterlace mode, z: field (0 top / 1 bottom), w: HDR canvas multiplier
     float4 hdr0;     // x: HDR (scRGB) source, y: tonemap 0 default / 1 Reinhard / 2 maxRGB, z: SDR white / 80, w: input max / 80
     float4 hdr1;     // x: output max / 80, y: HDR canvas
-    float4 samp4;    // x: 2 bicubic / 3 lanczos (libobs bicubic_scale / lanczos_scale.effect)
+    float4 samp4;    // x: 2 bicubic / 3 lanczos (libobs bicubic_scale / lanczos_scale.effect),
+                     // z: 0 filter pass / 1 as is / 2 linear light / 3 linear light, alpha applied to the encoded color
 };
 // output conversion (libobs format_conversion.effect)
 cbuffer Conv : register(b1) {
@@ -337,7 +338,11 @@ float4 ps_item(VOut i) : SV_Target {
         else c = tex.SampleLevel(samp, uv, 0);
     }
     if (textured && misc.x > 1.5)
-        c.rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; // premultiplied layer
+    {
+        // premultiplied layer
+        if (c.a > 0.0)
+            c.rgb = abs(samp4.z - 2.0) < 0.5 ? linear_to_srgb(srgb_to_linear(c.rgb) / c.a) : c.rgb / c.a;
+    }
     else if (textured && misc.x > 0.5)
         c.a = 1.0;
     if (textured && samp4.y > 0.5 && c.a > 0.0 && c.a < 1.0)
@@ -384,7 +389,8 @@ float4 ps_item(VOut i) : SV_Target {
         c.a *= l <= t - soft ? 1.0 : (l >= t ? 0.0 : (t - l) / soft);
         }
     }
-    c.a *= canvas.w;
+    if (samp4.z < 0.5)
+        c.a *= canvas.w;
     if (hdr0.x > 0.5) {
         // HDR source: linear scRGB, 1.0 = 80 nits (libobs GS_CS_709_SCRGB)
         float3 l = max(c.rgb, 0.0);
@@ -406,6 +412,14 @@ float4 ps_item(VOut i) : SV_Target {
         }
     } else if (misc.w > 0.0) {
         c.rgb = srgb_to_linear(c.rgb) * misc.w;
+    }
+    if (samp4.z > 0.5) {
+        // onto a scene: premultiplied, blended in linear light (the target
+        // view encodes) unless the item's blending method is "SRGB off"
+        if (samp4.z > 2.5) c.rgb = srgb_to_linear(c.rgb * c.a);
+        else if (samp4.z > 1.5) c.rgb = srgb_to_linear(c.rgb) * c.a;
+        else c.rgb *= c.a;
+        c *= canvas.w;
     }
     return c;
 }
@@ -511,6 +525,10 @@ pub struct DrawItem<'a> {
     pub layer: u8,
     /// Texture holds premultiplied alpha (a rendered scene layer).
     pub premultiplied: bool,
+    /// Alpha multiplies the sRGB encoded color (images, video, browsers).
+    pub gamma_alpha: bool,
+    /// OBS_BLEND_METHOD_SRGB_OFF
+    pub srgb_off: bool,
 }
 
 /// How a transition layer texture is drawn onto the canvas.
@@ -524,6 +542,8 @@ pub struct LayerSpec<'a> {
 struct Target {
     tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
+    /// encodes linear light to sRGB (SDR scenes)
+    srgb: Option<ID3D11RenderTargetView>,
     srv: ID3D11ShaderResourceView,
     w: u32,
     h: u32,
@@ -540,10 +560,36 @@ impl Target {
         Ok(Self {
             rtv: dev.rtv(&tex)?,
             srv: dev.srv(&tex)?,
+            srgb: None,
             tex,
             w,
             h,
         })
+    }
+
+    /// Target for a scene: half floats for HDR, else sRGB blended in linear light.
+    fn scene(dev: &Device, w: u32, h: u32, hdr: bool) -> Result<Self> {
+        if hdr {
+            return Self::new(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        }
+        let bind = D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0);
+        let tex = dev.texture(w, h, DXGI_FORMAT_B8G8R8A8_TYPELESS, bind)?;
+        let rtv = |f: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
+            let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: f, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+            let mut v = None;
+            unsafe { dev.device.CreateRenderTargetView(&tex, Some(&d), Some(&mut v))? };
+            Ok(v.unwrap())
+        };
+        let mut d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        d.Anonymous.Texture2D = D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 };
+        let mut srv = None;
+        unsafe { dev.device.CreateShaderResourceView(&tex, Some(&d), Some(&mut srv))? };
+        let (plain, srgb) = (rtv(DXGI_FORMAT_B8G8R8A8_UNORM)?, rtv(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)?);
+        Ok(Self { srv: srv.unwrap(), rtv: plain, srgb: Some(srgb), tex, w, h })
     }
 }
 
@@ -607,6 +653,8 @@ pub struct Compositor {
     pub canvas: (u32, u32),
     pub output: (u32, u32),
     canvas_rt: Target,
+    /// views of the scene being drawn: (plain, sRGB encoding)
+    scene_rt: Option<(ID3D11RenderTargetView, Option<ID3D11RenderTargetView>)>,
     out_planes: Vec<(Plane, Target)>,
     /// yadif: previous frame per source (copied before each update)
     prev_frames: HashMap<String, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
@@ -727,12 +775,6 @@ impl Compositor {
         for p in color.format.gpu_planes(output.0, output.1) {
             out_planes.push((p, Target::new(dev, p.width, p.height, plane_format(&p))?));
         }
-        // HDR: linear scRGB canvas in half floats (libobs GS_RGBA16F)
-        let canvas_fmt = if color.hdr() {
-            DXGI_FORMAT_R16G16B16A16_FLOAT
-        } else {
-            DXGI_FORMAT_B8G8R8A8_UNORM
-        };
         Ok(Self {
             vs_item: mk_vs("vs_item")?,
             ps_item: mk_ps("ps_item")?,
@@ -753,7 +795,8 @@ impl Compositor {
             srv_cache: HashMap::new(),
             canvas,
             output,
-            canvas_rt: Target::new(dev, canvas.0, canvas.1, canvas_fmt)?,
+            canvas_rt: Target::scene(dev, canvas.0, canvas.1, color.hdr())?,
+            scene_rt: None,
             layer_rts: Vec::new(),
             out_planes,
             prev_frames: HashMap::new(),
@@ -827,7 +870,6 @@ impl Compositor {
             v.1 = false;
         }
         let ctx = self.dev.context.clone();
-        let fmt = crate::d3d::texture_size(&self.canvas_rt.tex).2;
         let mut layer_tex = Vec::new();
         for spec in layers {
             let slot = spec.slot as usize;
@@ -836,17 +878,26 @@ impl Compositor {
             }
             if self.layer_rts[slot].is_none() {
                 self.layer_rts[slot] =
-                    Some(Target::new(&self.dev, self.canvas.0, self.canvas.1, fmt)?);
+                    Some(Target::scene(&self.dev, self.canvas.0, self.canvas.1, self.color.hdr())?);
             }
-            let rtv = self.layer_rts[slot].as_ref().unwrap().rtv.clone();
+            let t = self.layer_rts[slot].as_ref().unwrap();
+            let (rtv, srv) = (t.rtv.clone(), t.srv.clone());
+            self.scene_rt = Some((t.rtv.clone(), t.srgb.clone()));
             unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]) };
             self.draw_list(&rtv, items.iter().filter(|i| i.layer == spec.slot))?;
-            layer_tex.push(self.layer_rts[slot].as_ref().unwrap().tex.clone());
+            let tex = self.layer_rts[slot].as_ref().unwrap().tex.clone();
+            {
+                // the texture is typeless: draw_item must use this view
+                use windows::core::Interface;
+                self.srv_cache.insert(tex.as_raw() as usize, (tex.clone(), srv));
+            }
+            layer_tex.push(tex);
         }
         if layers.is_empty() {
             self.layer_rts.clear(); // MEMORY: only kept while transitioning
         }
         let rtv = self.canvas_rt.rtv.clone();
+        self.scene_rt = Some((rtv.clone(), self.canvas_rt.srgb.clone()));
         unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
         self.begin_items(&rtv, self.canvas);
         for (spec, tex) in layers.iter().zip(&layer_tex) {
@@ -871,6 +922,8 @@ impl Compositor {
                 clut: None,
                 layer: 0,
                 premultiplied: true,
+                gamma_alpha: false,
+                srgb_off: false,
             };
             self.draw_item(&item, self.canvas, None)?;
         }
@@ -990,6 +1043,8 @@ impl Compositor {
                 deinterlace: if i == 0 { it.deinterlace } else { None },
                 layer: 0,
                 premultiplied: false,
+                gamma_alpha: false,
+                srgb_off: false,
             };
             let nb = self.no_blend.clone();
             self.draw_item(&item, (w, h), Some(nb))?;
@@ -1141,6 +1196,17 @@ impl Compositor {
             }
             None => None,
         };
+        if blend_override.is_none() {
+            let (plain, srgb) = self.scene_rt.clone().expect("render_scene_layers sets it");
+            let linear = srgb.filter(|_| !it.srgb_off);
+            cbd.samp4[2] = match (&linear, it.gamma_alpha) {
+                (None, _) => 1.0,
+                (_, false) => 2.0,
+                (_, true) => 3.0,
+            };
+            let rtv = linear.unwrap_or(plain);
+            unsafe { ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None) };
+        }
         let blend = match blend_override {
             Some(b) => b,
             None => self.blend_state(it.blend)?,
@@ -1354,46 +1420,31 @@ fn map_plane(
     Ok(out)
 }
 
-/// Blend modes as in libobs obs_sceneitem_blend (straight alpha).
+/// obs_blend_mode_params (the shader's output is premultiplied).
 fn make_blend(d: &ID3D11Device, b: Option<BlendType>) -> Result<ID3D11BlendState> {
-    let mut rt = D3D11_RENDER_TARGET_BLEND_DESC {
+    use windows::Win32::Graphics::Direct3D11 as x;
+    let (one, inv) = (x::D3D11_BLEND_ONE, x::D3D11_BLEND_INV_SRC_ALPHA);
+    let add = x::D3D11_BLEND_OP_ADD;
+    // (source, source alpha, destination, destination alpha, operation)
+    let p = match b.unwrap_or(BlendType::Normal) {
+        BlendType::Normal => (one, one, inv, inv, add),
+        BlendType::Additive => (one, one, one, one, add),
+        BlendType::Subtract => (one, one, one, one, x::D3D11_BLEND_OP_REV_SUBTRACT),
+        BlendType::Screen => (one, one, x::D3D11_BLEND_INV_SRC_COLOR, inv, add),
+        BlendType::Multiply => (x::D3D11_BLEND_DEST_COLOR, x::D3D11_BLEND_DEST_ALPHA, inv, inv, add),
+        BlendType::Lighten => (one, one, one, one, x::D3D11_BLEND_OP_MAX),
+        BlendType::Darken => (one, one, one, one, x::D3D11_BLEND_OP_MIN),
+    };
+    let rt = D3D11_RENDER_TARGET_BLEND_DESC {
         BlendEnable: b.is_some().into(),
-        SrcBlend: D3D11_BLEND_SRC_ALPHA,
-        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-        BlendOp: D3D11_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D11_BLEND_ONE,
-        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        SrcBlend: p.0,
+        DestBlend: p.2,
+        BlendOp: p.4,
+        SrcBlendAlpha: p.1,
+        DestBlendAlpha: p.3,
+        BlendOpAlpha: p.4,
         RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
     };
-    match b {
-        Some(BlendType::Additive) => {
-            rt.DestBlend = D3D11_BLEND_ONE;
-        }
-        Some(BlendType::Subtract) => {
-            rt.DestBlend = D3D11_BLEND_ONE;
-            rt.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
-        }
-        Some(BlendType::Screen) => {
-            rt.SrcBlend = D3D11_BLEND_ONE;
-            rt.DestBlend = D3D11_BLEND_INV_SRC_COLOR;
-        }
-        Some(BlendType::Multiply) => {
-            rt.SrcBlend = D3D11_BLEND_DEST_COLOR;
-            rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        }
-        Some(BlendType::Lighten) => {
-            rt.SrcBlend = D3D11_BLEND_ONE;
-            rt.DestBlend = D3D11_BLEND_ONE;
-            rt.BlendOp = D3D11_BLEND_OP_MAX;
-        }
-        Some(BlendType::Darken) => {
-            rt.SrcBlend = D3D11_BLEND_ONE;
-            rt.DestBlend = D3D11_BLEND_ONE;
-            rt.BlendOp = D3D11_BLEND_OP_MIN;
-        }
-        _ => {}
-    }
     let desc = D3D11_BLEND_DESC {
         AlphaToCoverageEnable: false.into(),
         IndependentBlendEnable: false.into(),
@@ -1438,6 +1489,8 @@ mod tests {
             clut: None,
             layer,
             premultiplied: false,
+            gamma_alpha: false,
+            srgb_off: false,
         };
         let items = [mk([1.0, 0.0, 0.0, 1.0], 1), mk([0.0, 0.0, 1.0, 0.5], 2)];
         let spec = |slot, opacity| LayerSpec {
@@ -1451,7 +1504,7 @@ mod tests {
             .unwrap();
         let (_, _, px) = comp.preview(64).unwrap();
         assert!(
-            (px[0] as i32 - 128).abs() <= 6 && (px[2] as i32 - 128).abs() <= 6,
+            (px[0] as i32 - 188).abs() <= 6 && (px[2] as i32 - 188).abs() <= 6,
             "{:?}",
             &px[..4]
         );
@@ -1459,7 +1512,7 @@ mod tests {
         comp.render_scene_layers(&items, &[spec(2, 1.0)]).unwrap();
         let (_, _, px) = comp.preview(64).unwrap();
         assert!(
-            px[0] < 6 && (px[2] as i32 - 128).abs() <= 6,
+            px[0] < 6 && (px[2] as i32 - 188).abs() <= 6,
             "{:?}",
             &px[..4]
         );
@@ -1467,7 +1520,7 @@ mod tests {
         comp.render_scene_layers(&items, &[spec(1, 0.5)]).unwrap();
         let (_, _, px) = comp.preview(64).unwrap();
         assert!(
-            (px[0] as i32 - 128).abs() <= 6 && px[2] < 6,
+            (px[0] as i32 - 188).abs() <= 6 && px[2] < 6,
             "{:?}",
             &px[..4]
         );
@@ -1506,6 +1559,8 @@ mod tests {
             clut: None,
             layer: 0,
             premultiplied: false,
+            gamma_alpha: false,
+            srgb_off: false,
         };
         let mut got = None;
         for _ in 0..2 {
@@ -1585,6 +1640,8 @@ mod tests {
             clut: None,
             layer: 0,
             premultiplied: false,
+            gamma_alpha: false,
+            srgb_off: false,
         };
         comp.render_scene(std::slice::from_ref(&item)).unwrap();
         let (_, _, rgba) = comp.preview(16).unwrap();
@@ -1626,6 +1683,8 @@ mod tests {
             clut: None,
             layer: 0,
             premultiplied: false,
+            gamma_alpha: false,
+            srgb_off: false,
         };
         let mut got = None;
         for _ in 0..2 {
@@ -1697,10 +1756,56 @@ mod tests {
             clut: None,
             layer: 0,
             premultiplied: false,
+            gamma_alpha: false,
+            srgb_off: false,
         };
         comp.render_scene(std::slice::from_ref(&item)).unwrap();
         let (_, _, rgba) = comp.preview(16).unwrap();
-        // white at 25% alpha over black
-        assert!((rgba[0] as i32 - 64).abs() <= 4, "got {:?}", &rgba[..4]);
+        // white at 25% alpha over black, in linear light
+        assert!((rgba[0] as i32 - 137).abs() <= 4, "got {:?}", &rgba[..4]);
+    }
+
+    /// Blending method: linear light by default, encoded values with SRGB
+    /// off; images apply their alpha to the encoded color (obs-scene.c,
+    /// GS_IMAGE_ALPHA_PREMULTIPLY).
+    #[test]
+    fn blending_methods() {
+        let Ok(dev) = Device::new() else {
+            assert!(std::env::var_os("OBSR_REQUIRE_D3D").is_none());
+            return;
+        };
+        let mut comp = Compositor::new(&dev, (16, 16), (16, 16)).unwrap();
+        let mut got = |gamma_alpha: bool, srgb_off: bool, blend: BlendType| {
+            let item = |rgba: [f32; 4]| DrawItem {
+                source: DrawSource::Color { rgba, width: 16, height: 16 },
+                deinterlace: None,
+                passes: Vec::new(),
+                key: "c",
+                transform: Affine2::IDENTITY,
+                crop: Crop::default(),
+                filter: ScaleFilter::Disable,
+                blend: BlendType::Normal,
+                opacity: 1.0,
+                effect: None,
+                time: 0.0,
+                luma: None,
+                mask: None,
+                clut: None,
+                layer: 0,
+                premultiplied: false,
+                gamma_alpha,
+                srgb_off,
+            };
+            let top = DrawItem { blend, ..item([1.0, 1.0, 1.0, 0.5]) };
+            comp.render_scene(&[item([0.5, 0.0, 0.0, 1.0]), top]).unwrap();
+            let (_, _, p) = comp.preview(16).unwrap();
+            [p[0] as i32, p[1] as i32]
+        };
+        let near = |a: [i32; 2], b: [i32; 2]| assert!((a[0] - b[0]).abs() <= 3 && (a[1] - b[1]).abs() <= 3, "{a:?} {b:?}");
+        near(got(false, false, BlendType::Normal), [204, 188]);
+        near(got(true, false, BlendType::Normal), [154, 128]);
+        near(got(false, true, BlendType::Normal), [191, 128]);
+        near(got(false, true, BlendType::Additive), [255, 128]);
+        near(got(false, true, BlendType::Lighten), [128, 128]);
     }
 }

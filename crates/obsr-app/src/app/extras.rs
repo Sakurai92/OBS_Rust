@@ -11,6 +11,12 @@ pub struct TrayHandle {
     started: bool,
 }
 
+impl TrayHandle {
+    pub fn notify(&self, text: &str) {
+        self.tray.notify("OBS", text);
+    }
+}
+
 #[derive(Default)]
 pub struct CaptionsState {
     pub open: bool,
@@ -54,7 +60,7 @@ impl App {
         }
         let st = TrayState {
             visible: !self.hidden_to_tray,
-            streaming: self.engine.is_active(OutputKind::Streaming),
+            streaming: self.streaming(),
             recording: self.engine.is_active(OutputKind::Recording),
             replay: self.engine.is_active(OutputKind::ReplayBuffer),
             vcam: self.engine.virtualcam_active(),

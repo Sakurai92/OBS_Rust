@@ -59,7 +59,7 @@ impl App {
                 .collect::<Vec<_>>()
         });
         if let Some(i) = ids.last() {
-            self.selected_item = Some(*i);
+            self.select_id(Some(*i));
         }
     }
 
@@ -212,13 +212,9 @@ impl App {
             if let Some((id, l)) = types.iter().find(|t| t.0 == kind) {
                 self.add_source(id, l);
                 if !visible {
-                    let sel = self.selected_item;
-                    self.with_coll(|c| {
-                        let scene = c.current_scene.clone();
-                        if let Some(it) = sel.and_then(|i| c.scene_mut(&scene).and_then(|s| s.item_mut(i))) {
-                            it.visible = false;
-                        }
-                    });
+                    if let Some(k) = self.prim() {
+                        self.with_item(&k, |i| i.visible = false);
+                    }
                 }
                 close = true;
             }

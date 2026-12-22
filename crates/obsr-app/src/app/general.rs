@@ -15,6 +15,7 @@ pub struct GeneralSettings {
     pub snapping_enabled: bool,
     pub screen_snapping: bool,
     pub center_snapping: bool,
+    pub spacing_helpers: bool,
     pub source_snapping: bool,
     pub snap_distance: f32,
     pub confirm_on_exit: bool,
@@ -155,6 +156,7 @@ impl Default for GeneralSettings {
             snapping_enabled: true,
             screen_snapping: true,
             center_snapping: false,
+            spacing_helpers: true,
             source_snapping: true,
             snap_distance: 5.0,
             confirm_on_exit: true,
@@ -236,6 +238,7 @@ impl GeneralSettings {
             snapping_enabled: b(w, "SnappingEnabled", d.snapping_enabled),
             screen_snapping: b(w, "ScreenSnapping", d.screen_snapping),
             center_snapping: b(w, "CenterSnapping", d.center_snapping),
+            spacing_helpers: b(w, "SpacingHelpersEnabled", d.spacing_helpers),
             source_snapping: b(w, "SourceSnapping", d.source_snapping),
             snap_distance: f(w, "SnapDistance", d.snap_distance),
             confirm_on_exit: b("General", "ConfirmOnExit", d.confirm_on_exit),
@@ -329,6 +332,7 @@ impl GeneralSettings {
         ini.set(w, "SnappingEnabled", self.snapping_enabled);
         ini.set(w, "ScreenSnapping", self.screen_snapping);
         ini.set(w, "CenterSnapping", self.center_snapping);
+        ini.set(w, "SpacingHelpersEnabled", self.spacing_helpers);
         ini.set(w, "SourceSnapping", self.source_snapping);
         ini.set(w, "SnapDistance", self.snap_distance);
         ini.set("General", "ConfirmOnExit", self.confirm_on_exit);
@@ -463,7 +467,7 @@ pub fn theme_tree() -> Vec<ThemeBase> {
 /// Apply the theme: light/dark base plus the colors from the OBS theme
 /// variables when the theme file is found.
 pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
-    use eframe::egui::{Color32, Visuals};
+    use eframe::egui::{Color32, Stroke, Visuals};
     ctx.set_theme(g.theme_preference());
     apply_font_density(ctx, g);
     let themes = obsr_core::theme::scan(&crate::paths::theme_dirs());
@@ -493,19 +497,45 @@ pub fn apply_theme(ctx: &eframe::egui::Context, g: &GeneralSettings) {
     if let Some(c) = col("text") {
         v.override_text_color = Some(c);
     }
+    let line = |n: &str| col(n).map(|c| Stroke::new(1.0, c));
     if let Some(c) = col("primary") {
         v.selection.bg_fill = c;
-        v.hyperlink_color = c;
     }
-    if let Some(c) = col("button_bg") {
-        v.widgets.inactive.weak_bg_fill = c;
-        v.widgets.inactive.bg_fill = c;
+    if let Some(l) = line("primary_light") {
+        v.selection.stroke = l;
+        v.hyperlink_color = l.color;
     }
-    if let Some(c) = col("button_bg_hover") {
-        v.widgets.hovered.weak_bg_fill = c;
+    if let Some(c) = col("text_muted") {
+        v.weak_text_color = Some(c);
     }
-    if let Some(c) = col("border_color") {
-        v.window_stroke.color = c;
+    v.text_edit_bg_color = col("input_bg");
+    if let Some(c) = col("bg_preview") {
+        v.code_bg_color = c;
+    }
+    v.window_corner_radius = 6.0.into();
+    v.menu_corner_radius = 4.0.into();
+    v.button_frame = true;
+    v.slider_trailing_fill = true;
+    // QPushButton / QComboBox / QLineEdit
+    let w = &mut v.widgets;
+    for (x, bg, border) in [
+        (&mut w.inactive, "button_bg", "button_border"),
+        (&mut w.hovered, "button_bg_hover", "button_border_hover"),
+        (&mut w.active, "button_bg_down", "button_border"),
+        (&mut w.open, "input_bg_focus", "input_border_focus"),
+    ] {
+        if let Some(c) = col(bg) {
+            (x.weak_bg_fill, x.bg_fill) = (c, c);
+        }
+        if let Some(l) = line(border) {
+            x.bg_stroke = l;
+        }
+        x.expansion = 0.0;
+        x.corner_radius = 4.0.into();
+    }
+    if let Some(l) = line("border_color") {
+        w.noninteractive.bg_stroke = l;
+        v.window_stroke = l;
     }
     ctx.set_theme(if dark {
         eframe::egui::Theme::Dark
@@ -535,20 +565,33 @@ pub fn padding_for_density(id: i32) -> f32 {
 /// Appearance FontScale / Density: Yami uses font_base = 1pt * obsFontScale
 /// (10 = default) and padding_base = obsPadding, spacing = 2 + padding / 2.
 fn apply_font_density(ctx: &eframe::egui::Context, g: &GeneralSettings) {
-    use eframe::egui::{FontId, Style};
+    use eframe::egui::{FontId, Style, TextStyle};
     let k = g.font_scale.clamp(8, 12) as f32 / 10.0;
     let pad = padding_for_density(g.density);
     let spacing = 2.0 + pad / 2.0;
     ctx.all_styles_mut(|st: &mut Style| {
+        // 1 pt = 4/3 px; Qt sizes are em heights, as here
+        let pt = |p: f32| p * 4.0 / 3.0;
         let base = Style::default();
         st.text_styles = base
             .text_styles
             .iter()
-            .map(|(t, f)| (t.clone(), FontId::new(f.size * k, f.family.clone())))
+            .map(|(t, f)| {
+                let size = match t {
+                    TextStyle::Small => pt((8.0 * k).max(7.0)),
+                    TextStyle::Heading => pt(15.0 * k),
+                    _ => pt(10.0 * k),
+                };
+                (t.clone(), FontId::new(size, f.family.clone()))
+            })
             .collect();
-        st.spacing.item_spacing = eframe::egui::vec2(spacing * 2.0, spacing);
-        st.spacing.button_padding = eframe::egui::vec2(pad + 2.0, pad / 2.0 + 0.5);
-        st.spacing.interact_size.y = (14.0 * k + pad).max(14.0);
+        st.spacing.item_spacing = eframe::egui::vec2(spacing * 2.0, spacing.clamp(2.0, 4.0));
+        // input_height_base = max(font * 2.2 + padding * 2, 24)
+        let height = (10.0 * k * 2.2 + pad * 2.0).max(24.0);
+        st.spacing.button_padding = eframe::egui::vec2((6.0 + pad / 2.0).max(8.0), pad / 2.0 + 1.0);
+        st.spacing.interact_size.y = height;
+        st.spacing.icon_width = pad.max(2.0) + 12.0;
+        st.spacing.combo_height = 400.0;
     });
 }
 
@@ -561,111 +604,5 @@ impl GeneralSettings {
         } else {
             eframe::egui::ThemePreference::Dark
         }
-    }
-}
-
-/// OBSBasicPreview::SnapItemMovement: offset to add to a moved box
-/// (min, max in canvas coords) so its edges/center stick to the canvas
-/// edges/center or to other items' edges within `dist`.
-pub fn snap_offset(
-    g: &GeneralSettings,
-    bmin: (f32, f32),
-    bmax: (f32, f32),
-    canvas: (f32, f32),
-    others: &[((f32, f32), (f32, f32))],
-    dist: f32,
-) -> (f32, f32) {
-    if !g.snapping_enabled {
-        return (0.0, 0.0);
-    }
-    let axis = |lo: f32, hi: f32, size: f32, others: &mut dyn Iterator<Item = (f32, f32)>| -> f32 {
-        let mut best: Option<f32> = None;
-        let mut try_snap = |cur: f32, target: f32| {
-            let d = target - cur;
-            if d.abs() < dist && best.map(|b| d.abs() < b.abs()).unwrap_or(true) {
-                best = Some(d);
-            }
-        };
-        if g.screen_snapping {
-            try_snap(lo, 0.0);
-            try_snap(hi, size);
-        }
-        if g.center_snapping {
-            try_snap((lo + hi) / 2.0, size / 2.0);
-        }
-        if g.source_snapping {
-            for (olo, ohi) in others {
-                try_snap(lo, ohi);
-                try_snap(hi, olo);
-                try_snap(lo, olo);
-                try_snap(hi, ohi);
-            }
-        }
-        best.unwrap_or(0.0)
-    };
-    let dx = axis(
-        bmin.0,
-        bmax.0,
-        canvas.0,
-        &mut others.iter().map(|(a, b)| (a.0, b.0)),
-    );
-    let dy = axis(
-        bmin.1,
-        bmax.1,
-        canvas.1,
-        &mut others.iter().map(|(a, b)| (a.1, b.1)),
-    );
-    (dx, dy)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snaps_to_edges_and_sources() {
-        let g = GeneralSettings::default();
-        assert_eq!(
-            snap_offset(&g, (4.0, 3.0), (104.0, 103.0), (1920.0, 1080.0), &[], 10.0),
-            (-4.0, -3.0)
-        );
-        assert_eq!(
-            snap_offset(
-                &g,
-                (1815.0, 500.0),
-                (1915.0, 600.0),
-                (1920.0, 1080.0),
-                &[],
-                10.0
-            ),
-            (5.0, 0.0)
-        );
-        let others = [((200.0, 0.0), (300.0, 100.0))];
-        assert_eq!(
-            snap_offset(
-                &g,
-                (305.0, 500.0),
-                (405.0, 600.0),
-                (1920.0, 1080.0),
-                &others,
-                10.0
-            ),
-            (-5.0, 0.0)
-        );
-        let off = GeneralSettings {
-            snapping_enabled: false,
-            ..g
-        };
-        assert_eq!(
-            snap_offset(
-                &off,
-                (4.0, 3.0),
-                (104.0, 103.0),
-                (1920.0, 1080.0),
-                &[],
-                10.0
-            ),
-            (0.0, 0.0)
-        );
     }
 }

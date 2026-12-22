@@ -518,6 +518,10 @@ pub struct Stats {
     pub dropped_frames: AtomicU64,
     pub failed: AtomicBool,
     pub connected: AtomicBool,
+    /// why it stopped (obs_output stop code) and the last error text
+    pub error: Mutex<Option<(crate::StopCode, String)>>,
+    /// rtmp_stream_congestion: queued video / drop threshold, in 1/1000
+    pub congestion: AtomicU64,
     /// `Publisher::run` returned (stream ended or failed)
     pub finished: AtomicBool,
 }
@@ -888,6 +892,12 @@ impl Publisher {
         let (sock, mut reader, stream_id) = match connect_publish(&u) {
             Ok(v) => v,
             Err(e) => {
+                let code = match e.kind() {
+                    io::ErrorKind::PermissionDenied => crate::StopCode::InvalidStream,
+                    io::ErrorKind::InvalidInput => crate::StopCode::BadPath,
+                    _ => crate::StopCode::ConnectFailed,
+                };
+                *stats.error.lock() = Some((code, e.to_string()));
                 stats.failed.store(true, Ordering::Relaxed);
                 return Err(e);
             }
@@ -976,6 +986,8 @@ impl Publisher {
                     let mut g = m.lock();
                     g.push(t);
                     stats.dropped_frames.store(g.dropped, Ordering::Relaxed);
+                    let c = g.video_span() as u64 * 1000 / DROP_THRESHOLD_MS as u64;
+                    stats.congestion.store(c.min(1000), Ordering::Relaxed);
                     cv.notify_one();
                     if sender.is_finished() {
                         break Err(io::Error::new(
@@ -1016,7 +1028,8 @@ impl Publisher {
         let _ = send(&sock, &out);
         let _ = sock.lock().tcp().shutdown(std::net::Shutdown::Both);
         let r = res.and(sent);
-        if r.is_err() {
+        if let Err(e) = &r {
+            *stats.error.lock() = Some((crate::StopCode::Disconnected, e.to_string()));
             stats.failed.store(true, Ordering::Relaxed);
         }
         r

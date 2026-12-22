@@ -50,7 +50,6 @@ impl App {
         self.settings = None;
         self.props = None;
         self.filters_for = None;
-        self.transform_edit = None;
         self.about_open = false;
         self.remux.open = false;
         self.missing.open = false;
@@ -65,6 +64,8 @@ impl App {
         self.edit.audio_open = false;
         self.wizard = None;
         self.update_window = false;
+        self.source_select.open = false;
+        self.transform_edit = false;
     }
 
     pub(super) fn uitest_tick(&mut self, ctx: &egui::Context) {
@@ -187,7 +188,7 @@ fn plan() -> Vec<Step> {
         Ok(())
     }));
     v.push(step("transform", |a| {
-        a.transform_edit = a.selected_item;
+        a.transform_edit = true;
         Ok(())
     }));
     v.push(step("about", |a| {

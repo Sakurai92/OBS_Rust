@@ -45,7 +45,8 @@ pub struct EngineStats {
     pub recording_paused: bool,
     /// Stream reconnect pending: (attempt, retry at ns). Driven by the frontend.
     pub reconnect: Option<(u32, u64)>,
-    pub last_error: Option<String>,
+    /// when the stream first started (kept across reconnects)
+    pub stream_began: Option<u64>,
     /// Bytes allocated by the core for frames/audio (for the memory display).
     pub core_bytes: usize,
 }
@@ -55,6 +56,10 @@ pub enum OutputKind {
     Recording,
     Streaming,
     ReplayBuffer,
+}
+
+impl OutputKind {
+    pub const ALL: [Self; 3] = [Self::Recording, Self::Streaming, Self::ReplayBuffer];
 }
 
 struct ActiveOutput {
@@ -86,9 +91,16 @@ pub struct ScriptFrame {
 
 /// Virtual camera output type (OBS 30 vcam config): None = program,
 /// Some("\u{1}preview") = preview scene, Some(name) = that scene / source.
+/// Graphics start-up failure, shown once by the frontend.
+pub static GFX_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
 pub static VCAM_SOURCE: Mutex<Option<String>> = Mutex::new(None);
 
 pub struct Shared {
+    /// outputs that stopped by themselves: kind, stop code, error text
+    pub stopped: Mutex<Vec<(OutputKind, obsr_core::StopCode, String)>>,
+    /// status bar messages: locale key and argument
+    pub status_msgs: Arc<Mutex<Vec<(&'static str, String)>>>,
     /// script-defined sources: name -> latest frame (filled by the frontend)
     pub script_frames: Mutex<HashMap<String, ScriptFrame>>,
     pub collection: Mutex<SceneCollection>,
@@ -236,6 +248,8 @@ impl Engine {
         obsr_core::audio_filters::set_external_factory(crate::vst::factory);
         let encoder = VideoEncoder::from_obs_id(&profile.stream_encoder);
         let shared = Arc::new(Shared {
+            stopped: Default::default(),
+            status_msgs: Default::default(),
             collection: Mutex::new(collection),
             profile: Mutex::new(profile),
             preview: Mutex::new(PreviewFrame::default()),
@@ -285,7 +299,8 @@ impl Engine {
                 .spawn(move || {
                     if let Err(e) = graphics_thread(&s1) {
                         log::error!("graphics thread: {e}");
-                        s1.stats.lock().last_error = Some(format!("グラフィックス初期化失敗: {e}"));
+                        log::error!("graphics: {e}");
+                        *GFX_ERROR.lock() = Some(e.to_string());
                     }
                 })
                 .unwrap(),
@@ -583,7 +598,12 @@ impl EngineHandle {
                 st.recording_since = Some(now_ns());
                 *self.shared.chapters.lock() = (now_ns(), Vec::new());
             }
-            OutputKind::Streaming => st.streaming_since = Some(now_ns()),
+            OutputKind::Streaming => {
+                st.streaming_since = Some(now_ns());
+                if st.reconnect.is_none() {
+                    st.stream_began = st.streaming_since;
+                }
+            }
             OutputKind::ReplayBuffer => st.replay_since = Some(now_ns()),
         }
         Ok(())
@@ -608,6 +628,26 @@ impl EngineHandle {
                 o.out.frames(),
             )
         })
+    }
+
+    /// The stream reached the server (OBS' "start" / "reconnect_success").
+    pub fn output_connected(&self, kind: OutputKind) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.shared.outputs.lock().get(&kind).is_some_and(|o| match &o.out.rtmp {
+            Some(r) => r.connected.load(Relaxed),
+            None => o.out.progress.total_size.load(Relaxed) > 0,
+        })
+    }
+
+    /// obs_output_get_congestion of the stream, 0..1
+    pub fn output_congestion(&self) -> f32 {
+        let o = self.shared.outputs.lock();
+        let r = o.get(&OutputKind::Streaming).and_then(|o| o.out.rtmp.clone());
+        r.map(|r| r.congestion.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0).unwrap_or(0.0)
+    }
+
+    pub fn stream_failed(&self, code: obsr_core::StopCode, err: String) {
+        stream_failed(&self.shared, code, err)
     }
 
     /// Start the virtual camera (OBSBasic::StartVirtualCam).
@@ -711,8 +751,12 @@ impl EngineHandle {
         *self.shared.last_replay.lock() = Some(out.clone());
         let sh = self.shared.clone();
         std::thread::spawn(move || {
-            if let Err(e) = crate::ffmpeg_out::save_flv(&find_ffmpeg(), &flv, &o2, &fmt) {
-                sh.stats.lock().last_error = Some(format!("リプレイの保存に失敗: {e}"));
+            match crate::ffmpeg_out::save_flv(&find_ffmpeg(), &flv, &o2, &fmt) {
+                Ok(()) => sh
+                    .status_msgs
+                    .lock()
+                    .push(("Basic.StatusBar.ReplayBufferSavedTo", o2.display().to_string())),
+                Err(e) => sh.stopped.lock().push((OutputKind::ReplayBuffer, obsr_core::StopCode::Error, e)),
             }
         });
         Ok(out)
@@ -897,6 +941,26 @@ impl Drop for Engine {
     }
 }
 
+/// can_reconnect / output_reconnect: a lost connection (or a failed retry)
+/// is tried again after RetryDelay, growing 1.5x up to 15 minutes; anything
+/// else is reported.
+fn stream_failed(shared: &Shared, code: obsr_core::StopCode, err: String) {
+    let p = shared.profile.lock().clone();
+    let mut st = shared.stats.lock();
+    let tries = st.reconnect.map(|r| r.0).unwrap_or(0);
+    let lost = code == obsr_core::StopCode::Disconnected || tries > 0;
+    if p.reconnect && lost && tries < p.max_retries {
+        let sec = (p.retry_delay as f64 * 1.5f64.powi(tries as i32)).min(900.0);
+        st.reconnect = Some((tries + 1, now_ns() + (sec * 1e9) as u64));
+        return;
+    }
+    st.reconnect = None;
+    st.stream_began = None;
+    drop(st);
+    let code = if tries > 0 { obsr_core::StopCode::Disconnected } else { code };
+    shared.stopped.lock().push((OutputKind::Streaming, code, err));
+}
+
 fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     let o = shared.outputs.lock().remove(&kind)?;
     if let Some(v) = shared.video.lock().as_ref() {
@@ -928,6 +992,7 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
     };
     let path = o.path.clone();
     let remux = kind == OutputKind::Recording && shared.profile.lock().auto_remux;
+    let msgs = shared.status_msgs.clone();
     std::thread::spawn(move || {
         out.stop();
         if let (Some(p), false) = (&path, chapters.is_empty()) {
@@ -936,15 +1001,16 @@ fn stop_output(shared: &Shared, kind: OutputKind) -> Option<PathBuf> {
             }
         }
         if let (Some(p), true) = (&path, remux) {
-            if let Err(e) = crate::ffmpeg_out::remux_to_mp4(&find_ffmpeg(), p) {
-                log::warn!("auto remux: {e}");
+            match crate::ffmpeg_out::remux_to_mp4(&find_ffmpeg(), p) {
+                Ok(_) => msgs.lock().push(("Basic.StatusBar.AutoRemuxedTo", p.with_extension("mp4").display().to_string())),
+                Err(e) => log::warn!("auto remux: {e}"),
             }
         }
     });
     o.path
 }
 
-fn default_video_dir() -> PathBuf {
+pub fn default_video_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(|p| PathBuf::from(p).join("Videos"))
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1021,6 +1087,7 @@ struct Flat {
     crop: Crop,
     filter: ScaleFilter,
     blend: BlendType,
+    srgb_off: bool,
     opacity: f32,
     color: Option<([f32; 4], u32, u32)>,
     effect: Option<obsr_core::video_filters::VideoEffect>,
@@ -1047,7 +1114,7 @@ fn obs_color(v: i64) -> [f32; 4] {
 
 /// Update transforms and flatten a scene, recursing into nested scenes.
 /// Base size of a source as the scene sees it (obs_source_get_width/height).
-fn source_size(
+pub fn source_size(
     c: &SceneCollection,
     name: &str,
     sizes: &HashMap<String, (u32, u32)>,
@@ -1072,6 +1139,9 @@ fn source_size(
 
 /// Scenes shown in the multiview (private setting show_in_multiview).
 /// Size as obs_source_get_width/height report it (scenes: the canvas).
+/// Set while the preview stretches an item inside a group.
+pub static DEFER_GROUP_RESIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn source_size_of(shared: &Shared, name: &str) -> (u32, u32) {
     let canvas = {
         let p = shared.profile.lock();
@@ -1196,7 +1266,9 @@ fn flatten(
             // libobs resize_group, then keep the items where they were on screen
             let old = c.group_size(&src_name).unwrap_or(canvas);
             let f = |c: &SceneCollection, n: &str| source_size(c, n, sizes, canvas);
-            if let Some((min, (nw, nh))) = c.resize_group(&src_name, &f) {
+            // obs_sceneitem_defer_group_resize_begin/end while a child is stretched
+            let hold = DEFER_GROUP_RESIZE.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some((min, (nw, nh))) = (!hold).then(|| c.resize_group(&src_name, &f)).flatten() {
                 let it = &mut c.scenes[sc].items[idx];
                 if it.needs_update(old.0, old.1) || it.box_scale == obsr_core::Vec2::ZERO {
                     it.update_transform(old.0, old.1);
@@ -1268,7 +1340,7 @@ fn flatten(
             Some(_) => ScaleFilter::Bilinear,
             None => it.scale_filter,
         };
-        let blend = it.blend;
+        let (blend, srgb_off) = (it.blend, it.srgb_off());
         match src.kind {
             SourceKind::Scene | SourceKind::Group => {
                 flatten(
@@ -1295,6 +1367,7 @@ fn flatten(
                     crop,
                     filter,
                     blend,
+                    srgb_off,
                     opacity,
                     color,
                     effect,
@@ -1495,6 +1568,8 @@ fn to_items<'a>(
                     .and_then(|e| e.clut.as_ref())
                     .and_then(|(p, a)| get(p).map(|t| (t, *a))),
                 // game_capture "premultiplied_alpha" (with transparency)
+                srgb_off: f.srgb_off,
+                gamma_alpha: !(f.source_id.starts_with("color_source") || f.source_id.starts_with("text_")),
                 premultiplied: f.source_id == "game_capture"
                     && f.settings_key.contains("\"premultiplied_alpha\":true")
                     && f.settings_key.contains("\"allow_transparency\":true"),
@@ -2382,6 +2457,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         crop: Crop::default(),
                         filter: ScaleFilter::Bilinear,
                         blend: BlendType::Normal,
+                        srgb_off: false,
                         opacity: 1.0,
                         color: None,
                         effect: None,
@@ -2400,6 +2476,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                         crop: Crop::default(),
                         filter: ScaleFilter::Disable,
                         blend: BlendType::Normal,
+                        srgb_off: false,
                         opacity: col[3],
                         color: Some(([col[0], col[1], col[2], 1.0], canvas.0, canvas.1)),
                         effect: None,
@@ -2944,26 +3021,19 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
+            let (code, err) = shared
+                .outputs
+                .lock()
+                .get(&k)
+                .map(|o| o.out.stop_reason())
+                .unwrap_or((obsr_core::StopCode::Error, String::new()));
+            log::warn!("{k:?} stopped: {code:?} {err}");
             stop_output(shared, k);
             if k == OutputKind::Streaming {
-                let p = shared.profile.lock().clone();
-                let mut st = shared.stats.lock();
-                let attempt = st.reconnect.map(|r| r.0).unwrap_or(0) + 1;
-                if p.reconnect && attempt <= p.max_retries {
-                    st.reconnect = Some((attempt, now_ns() + p.retry_delay as u64 * 1_000_000_000));
-                    st.last_error = Some(format!(
-                        "配信が切断されました。再接続中... ({attempt}/{})",
-                        p.max_retries
-                    ));
-                    continue;
-                }
-                st.reconnect = None;
+                stream_failed(shared, code, err);
+            } else {
+                shared.stopped.lock().push((k, code, err));
             }
-            shared.stats.lock().last_error = Some(match k {
-                OutputKind::Recording => "録画が停止しました（ffmpegが終了）".into(),
-                OutputKind::Streaming => "配信が切断されました（ffmpegが終了）".into(),
-                OutputKind::ReplayBuffer => "リプレイバッファが停止しました（ffmpegが終了）".into(),
-            });
         }
     }
     *shared.video.lock() = None;

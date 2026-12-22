@@ -180,6 +180,14 @@ impl SceneItem {
         }
     }
 
+    /// OBS_BLEND_METHOD_SRGB_OFF: blend without going through linear light.
+    pub fn srgb_off(&self) -> bool {
+        self.extra.get("blend_method").and_then(|v| v.as_str()) == Some("srgb_off")
+    }
+    pub fn set_srgb_off(&mut self, off: bool) {
+        self.extra.insert("blend_method".into(), if off { "srgb_off" } else { "default" }.into());
+    }
+
     /// Port of update_item_transform() (absolute-coordinate mode).
     pub fn update_transform(&mut self, src_width: u32, src_height: u32) {
         self.bounds_crop = Crop::default();

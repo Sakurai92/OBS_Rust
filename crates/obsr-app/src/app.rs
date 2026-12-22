@@ -2,6 +2,13 @@ use crate::paths::Paths;
 
 mod dockarea;
 mod docks;
+mod controls;
+mod icons;
+mod fonts;
+mod lists;
+mod preview;
+mod icons_data;
+mod outputs;
 mod edit;
 mod filters_ui;
 mod frontend;
@@ -19,19 +26,19 @@ mod source_select;
 mod startup;
 mod stats;
 mod tools;
+mod transform;
 mod transition_ui;
 mod uitest;
 mod view;
 mod wizard;
 use eframe::egui::{
-    self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EVec2,
+    self, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2 as EVec2,
 };
 use obsr_core::audio::FaderType;
-use obsr_core::math::Vec2;
 use obsr_core::profile::Profile;
-use obsr_core::scene::{Align, BoundsType, Crop};
 use obsr_core::{SceneCollection, Source, SourceKind};
 use obsr_win::capture;
+use obsr_core::locale::tr;
 use obsr_win::clock::now_ns;
 use obsr_win::ffmpeg_out::VideoEncoder;
 use obsr_win::wasapi;
@@ -76,64 +83,6 @@ const ADDABLE: &[(&str, &str)] = &[
     ("group", "グループ"),
 ];
 
-fn type_label(id: &str) -> &str {
-    ADDABLE
-        .iter()
-        .find(|(i, _)| *i == id)
-        .map(|(_, l)| *l)
-        .unwrap_or(id)
-}
-
-struct Drag {
-    item: i64,
-    start_pos: Vec2,
-    start_canvas: Vec2,
-    /// Corner resize (OBSBasicPreview::StretchItem): opposite corner in unit
-    /// box coords, plus the item state at drag start.
-    resize: Option<Resize>,
-    /// Bounding box at drag start (for snapping).
-    start_bbox: (Vec2, Vec2),
-    /// Rotation handle (OBSBasicPreview::RotateItem): center, start rot, start angle.
-    rotate: Option<(Vec2, f32, f32)>,
-}
-
-/// Axis-aligned bounding box of an item in canvas coords.
-fn item_bbox(it: &obsr_core::SceneItem) -> (Vec2, Vec2) {
-    let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-        .map(|(x, y)| it.box_transform.apply(Vec2::new(x, y)));
-    let mut mn = pts[0];
-    let mut mx = pts[0];
-    for p in &pts[1..] {
-        mn = Vec2::new(mn.x.min(p.x), mn.y.min(p.y));
-        mx = Vec2::new(mx.x.max(p.x), mx.y.max(p.y));
-    }
-    (mn, mx)
-}
-
-/// Rotation handle position on screen: 25 px "above" the top edge center.
-fn rot_handle(it: &obsr_core::SceneItem, to_screen: &dyn Fn(Vec2) -> Pos2) -> Pos2 {
-    let top = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.0)));
-    let mid = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.5)));
-    let d = top - mid;
-    let n = if d.length() > 0.001 {
-        d / d.length()
-    } else {
-        EVec2::new(0.0, -1.0)
-    };
-    top + n * 25.0
-}
-
-#[derive(Clone)]
-struct Resize {
-    opp: Vec2,
-    corner: Vec2,
-    start_box: obsr_core::math::Affine2,
-    start_scale: Vec2,
-    start_bounds: Vec2,
-    bounded: bool,
-    align: Vec2,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameAction {
     NewCollection,
@@ -143,6 +92,9 @@ enum NameAction {
     DupProfile,
     RenameProfile,
 }
+
+/// Settings pages by number
+const TAB_STREAM: u8 = 0;
 
 struct SettingsDraft {
     profile: Profile,
@@ -163,7 +115,13 @@ struct App {
     preview_serial: u64,
     program_tex: Option<TextureHandle>,
     program_serial: u64,
-    selected_item: Option<i64>,
+    /// selected items, the last one is the current one
+    sel: Vec<obsr_core::editing::Key>,
+    pv: preview::Preview,
+    lists: lists::Lists,
+    /// show/hide transition being edited
+    item_trans: Option<(obsr_core::editing::Key, &'static str)>,
+    mixer_rename: Option<(String, String)>,
     edit: edit::EditState,
     view: view::ViewPrefs,
     /// viewport key -> fullscreen monitor ("projector:N", "srcprojector:N", "multiview")
@@ -175,9 +133,6 @@ struct App {
     always_on_top: bool,
     about_open: bool,
     hidden_to_tray: bool,
-    status_sample: Option<(std::time::Instant, u64, u64)>,
-    status_cpu: f64,
-    status_kbps: f64,
     trans_props: Option<String>,
     trans_rename: Option<(String, String)>,
     yt_was_streaming: bool,
@@ -185,11 +140,10 @@ struct App {
     tray: Option<extras::TrayHandle>,
     title: String,
     layout: Option<dockarea::Layout>,
-    drag: Option<Drag>,
     settings: Option<SettingsDraft>,
     props: Option<String>,
     name_prompt: Option<(NameAction, String)>,
-    transform_edit: Option<i64>,
+    transform_edit: bool,
     /// Open projector windows (OBSProjector): true = program, false = preview.
     projectors: Vec<(u64, bool)>,
     /// SwapScenesMode: scene to put in preview once the transition stops
@@ -205,7 +159,6 @@ struct App {
     next_projector: u64,
     /// Filters window: source name and selected filter index.
     filters_for: Option<(String, usize)>,
-    rename: Option<(String, String)>,
     new_scene: Option<String>,
     message: Option<(String, Instant)>,
     dirty: bool,
@@ -227,7 +180,11 @@ struct App {
     update_started: bool,
     update_shown: bool,
     /// Pending "are you sure" (OBS' WarnBefore* / ConfirmOnExit): output to toggle, or None = exit.
-    confirm: Option<Option<OutputKind>>,
+    boxes: std::collections::VecDeque<outputs::MsgBox>,
+    status: outputs::StatusBar,
+    disk_check: Instant,
+    reconnect_seen: u32,
+    vcam_dialog: Option<controls::VcamConfig>,
     exit_confirmed: bool,
     mv: multiview::MultiviewState,
     wizard: Option<wizard::Wizard>,
@@ -245,7 +202,7 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         *obsr_core::services::PATHS.lock() = crate::paths::services_json_paths();
-        install_japanese_font(ctx);
+        fonts::install(ctx);
         let (mut paths, mut collection, mut profile, note) = Paths::load_or_init();
         // --profile / --collection / --scene
         let o = startup::opts();
@@ -271,7 +228,11 @@ impl App {
             preview_serial: 0,
             program_tex: None,
             program_serial: 0,
-            selected_item: None,
+            sel: Vec::new(),
+            pv: Default::default(),
+            lists: Default::default(),
+            item_trans: None,
+            mixer_rename: None,
             edit: Default::default(),
             view: view::ViewPrefs::load(),
             fullscreen: Default::default(),
@@ -285,9 +246,6 @@ impl App {
             always_on_top: false,
             about_open: false,
             hidden_to_tray: false,
-            status_sample: None,
-            status_cpu: 0.0,
-            status_kbps: 0.0,
             trans_props: None,
             trans_rename: None,
             yt_was_streaming: false,
@@ -295,11 +253,10 @@ impl App {
             tray: None,
             title: String::new(),
             layout: None,
-            drag: None,
             settings: None,
             props: None,
             name_prompt: None,
-            transform_edit: None,
+            transform_edit: false,
             projectors: Vec::new(),
             pending_swap: None,
             src_proj: Default::default(),
@@ -310,7 +267,6 @@ impl App {
             tools: Default::default(),
             next_projector: 0,
             filters_for: None,
-            rename: None,
             new_scene: None,
             message: note.map(|n| (n, Instant::now())),
             dirty: false,
@@ -328,7 +284,11 @@ impl App {
             update_window: false,
             update_started: false,
             update_shown: false,
-            confirm: None,
+            boxes: Default::default(),
+            status: Default::default(),
+            disk_check: Instant::now(),
+            reconnect_seen: 0,
+            vcam_dialog: None,
             exit_confirmed: false,
             mv: Default::default(),
             wizard: None,
@@ -369,13 +329,13 @@ impl App {
         let c = self.engine.shared.collection.lock();
         let b = |k: &str| c.extra.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         self.edit.preview_locked = b("preview_locked");
-        self.edit.preview_scale = if !b("scaling_enabled") {
-            edit::PreviewScale::Window
-        } else if c.extra.get("scaling_level").and_then(|v| v.as_i64()) == Some(1) {
-            edit::PreviewScale::Output
-        } else {
-            edit::PreviewScale::Canvas
-        };
+        let f = |k: &str| c.extra.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let mut sc = preview::Scaling { fixed: b("scaling_enabled"), ..Default::default() };
+        if sc.fixed {
+            sc.set_level(f("scaling_level") as i32);
+            sc.off = egui::vec2(f("scaling_off_x") as f32, f("scaling_off_y") as f32);
+        }
+        self.edit.scaling = sc;
     }
 
     fn msg(&mut self, m: impl Into<String>) {
@@ -435,7 +395,7 @@ impl App {
         self.tools.load_switcher(&c);
         *self.engine.shared.collection.lock() = c;
         self.scripts_load();
-        self.selected_item = None;
+        self.sel.clear();
         self.reset_undo();
         self.load_preview_state();
         self.missing.scan = !startup::opts().disable_missing_files_check;
@@ -664,158 +624,6 @@ impl App {
     }
 
     /// Edit Transform dialog (frontend/dialogs/OBSBasicTransform.cpp).
-    fn transform_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.transform_edit else {
-            return;
-        };
-        let item = {
-            let c = self.engine.shared.collection.lock();
-            c.scene(&c.current_scene)
-                .and_then(|s| s.items.iter().find(|i| i.id == id).cloned())
-        };
-        let Some(mut it) = item else {
-            self.transform_edit = None;
-            return;
-        };
-        let before = it.clone();
-        let mut open = true;
-        let aligns: [(u32, &str); 9] = [
-            (Align::TOP | Align::LEFT, "左上"),
-            (Align::TOP, "上"),
-            (Align::TOP | Align::RIGHT, "右上"),
-            (Align::LEFT, "左"),
-            (Align::CENTER, "中央"),
-            (Align::RIGHT, "右"),
-            (Align::BOTTOM | Align::LEFT, "左下"),
-            (Align::BOTTOM, "下"),
-            (Align::BOTTOM | Align::RIGHT, "右下"),
-        ];
-        let align_combo = |ui: &mut egui::Ui, label: &str, a: &mut Align| {
-            let cur = aligns
-                .iter()
-                .find(|(v, _)| *v == a.0)
-                .map(|(_, l)| *l)
-                .unwrap_or("?");
-            egui::ComboBox::from_label(label)
-                .selected_text(cur)
-                .show_ui(ui, |ui| {
-                    for (v, l) in aligns {
-                        if ui.selectable_label(a.0 == v, l).clicked() {
-                            a.0 = v;
-                        }
-                    }
-                });
-        };
-        egui::Window::new(format!("'{}' の変換の編集", it.source))
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Grid::new("xf").num_columns(2).show(ui, |ui| {
-                    ui.label("位置");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut it.pos.x).speed(1.0).suffix(" px"));
-                        ui.add(egui::DragValue::new(&mut it.pos.y).speed(1.0).suffix(" px"));
-                    });
-                    ui.end_row();
-                    ui.label("回転");
-                    ui.add(
-                        egui::DragValue::new(&mut it.rot)
-                            .range(-360.0..=360.0)
-                            .suffix("°"),
-                    );
-                    ui.end_row();
-                    ui.label("サイズ（倍率）");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut it.scale.x).speed(0.01));
-                        ui.add(egui::DragValue::new(&mut it.scale.y).speed(0.01));
-                    });
-                    ui.end_row();
-                    ui.label("配置");
-                    align_combo(ui, "", &mut it.align);
-                    ui.end_row();
-                    ui.label("境界の種類");
-                    let bt = [
-                        (BoundsType::None, "自動"),
-                        (BoundsType::Stretch, "引き伸ばす"),
-                        (BoundsType::ScaleInner, "内側に合わせる"),
-                        (BoundsType::ScaleOuter, "外側に合わせる"),
-                        (BoundsType::ScaleToWidth, "幅に合わせる"),
-                        (BoundsType::ScaleToHeight, "高さに合わせる"),
-                        (BoundsType::MaxOnly, "最大サイズのみ"),
-                    ];
-                    let cur = bt
-                        .iter()
-                        .find(|(v, _)| *v == it.bounds_type)
-                        .map(|(_, l)| *l)
-                        .unwrap_or("");
-                    egui::ComboBox::from_id_salt("bt")
-                        .selected_text(cur)
-                        .show_ui(ui, |ui| {
-                            for (v, l) in bt {
-                                ui.selectable_value(&mut it.bounds_type, v, l);
-                            }
-                        });
-                    ui.end_row();
-                    if it.bounds_type != BoundsType::None {
-                        ui.label("境界内の配置");
-                        align_combo(ui, " ", &mut it.bounds_align);
-                        ui.end_row();
-                        ui.label("バウンディングボックスのサイズ");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut it.bounds.x)
-                                    .range(1.0..=16384.0)
-                                    .suffix(" px"),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut it.bounds.y)
-                                    .range(1.0..=16384.0)
-                                    .suffix(" px"),
-                            );
-                        });
-                        ui.end_row();
-                        ui.label("");
-                        ui.checkbox(
-                            &mut it.crop_to_bounds,
-                            "境界にクロップ",
-                        );
-                        ui.end_row();
-                    }
-                    ui.label("切り取り（左/上/右/下）");
-                    ui.horizontal(|ui| {
-                        for v in [
-                            &mut it.crop.left,
-                            &mut it.crop.top,
-                            &mut it.crop.right,
-                            &mut it.crop.bottom,
-                        ] {
-                            ui.add(egui::DragValue::new(v).range(0..=16384));
-                        }
-                    });
-                    ui.end_row();
-                });
-                if ui.button("リセット").clicked() {
-                    it.pos = Vec2::ZERO;
-                    it.rot = 0.0;
-                    it.scale = Vec2::new(1.0, 1.0);
-                    it.align = Align::TOP_LEFT;
-                    it.bounds_type = BoundsType::None;
-                    it.crop = Crop::default();
-                }
-            });
-        if it != before {
-            self.with_coll(|c| {
-                let cur = c.current_scene.clone();
-                if let Some(x) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                    *x = it;
-                    x.last_width = u32::MAX;
-                }
-            });
-        }
-        if !open {
-            self.transform_edit = None;
-        }
-    }
-
     fn name_prompt_window(&mut self, ctx: &egui::Context) {
         let Some((act, mut name)) = self.name_prompt.take() else {
             return;
@@ -902,7 +710,7 @@ impl App {
 
     fn save_replay(&mut self) {
         match self.engine.save_replay() {
-            Ok(p) => self.msg(format!("リプレイを保存しています: {}", p.display())),
+            Ok(_) => {}
             Err(e) => self.msg(e),
         }
     }
@@ -915,169 +723,13 @@ impl App {
         }
     }
 
-    /// Start/stop button (OBSBasic::StreamActionTriggered etc.): asks first
-    /// when the matching "warn before" option is on.
-    fn request_toggle(&mut self, kind: OutputKind) {
-        if kind == OutputKind::Streaming && self.youtube_intercept_start() {
-            return;
-        }
-        let active = self.engine.is_active(kind);
-        let g = &self.general;
-        let warn = match kind {
-            OutputKind::Streaming if active => g.warn_before_stop_stream,
-            OutputKind::Streaming => g.warn_before_start_stream,
-            OutputKind::Recording => active && g.warn_before_stop_record,
-            _ => false,
-        };
-        if warn {
-            self.confirm = Some(Some(kind));
-        } else {
-            self.toggle_output(kind);
-        }
-    }
-
-    fn toggle_output(&mut self, kind: OutputKind) {
-        let was_active = self.engine.is_active(kind);
-        self.toggle_output_raw(kind);
-        // OBS: RecordWhenStreaming / ReplayBufferWhileStreaming and their "keep" options
-        if kind == OutputKind::Streaming {
-            let now = self.engine.is_active(kind);
-            if !was_active && now {
-                if self.general.record_when_streaming
-                    && !self.engine.is_active(OutputKind::Recording)
-                {
-                    self.toggle_output_raw(OutputKind::Recording);
-                }
-                if self.general.replay_when_streaming
-                    && !self.engine.is_active(OutputKind::ReplayBuffer)
-                {
-                    self.toggle_output_raw(OutputKind::ReplayBuffer);
-                }
-            } else if was_active && !now {
-                self.engine.shared.stats.lock().reconnect = None;
-                if self.general.record_when_streaming
-                    && !self.general.keep_recording_when_stream_stops
-                    && self.engine.is_active(OutputKind::Recording)
-                {
-                    self.toggle_output_raw(OutputKind::Recording);
-                }
-                if self.general.replay_when_streaming
-                    && !self.general.keep_replay_when_stream_stops
-                    && self.engine.is_active(OutputKind::ReplayBuffer)
-                {
-                    self.toggle_output_raw(OutputKind::ReplayBuffer);
-                }
-            }
-        }
-    }
-
-    /// Stream reconnect (OBS: rtmp reconnect with RetryDelay / MaxRetries).
-    fn reconnect_tick(&mut self) {
-        {
-            let p = self.engine.shared.profile.lock();
-            *obsr_core::rtmp::NETWORK.lock() = (
-                p.bind_ip.parse().ok(),
-                p.low_latency,
-                obsr_core::rtmp::ip_family_code(&p.ip_family),
-            );
-            obsr_core::rtmp::NEW_SOCKET_LOOP.store(p.new_socket_loop, std::sync::atomic::Ordering::Relaxed);
-            obsr_core::rtmp::dbr::ENABLED
-                .store(p.dynamic_bitrate, std::sync::atomic::Ordering::Relaxed);
-        }
-        let due = self.engine.shared.stats.lock().reconnect;
-        if let Some((_, at)) = due {
-            if self.engine.is_active(OutputKind::Streaming) {
-                return;
-            }
-            if now_ns() >= at {
-                match self.engine.start_output(OutputKind::Streaming) {
-                    Ok(()) => {
-                        let mut st = self.engine.shared.stats.lock();
-                        st.reconnect = None;
-                        st.last_error = None;
-                        drop(st);
-                        self.msg("再接続に成功");
-                    }
-                    Err(e) => {
-                        let p = self.engine.shared.profile.lock().clone();
-                        let mut st = self.engine.shared.stats.lock();
-                        let n = st.reconnect.map(|r| r.0).unwrap_or(0) + 1;
-                        if n > p.max_retries {
-                            st.reconnect = None;
-                            st.last_error = Some(format!("再接続に失敗しました: {e}"));
-                        } else {
-                            st.reconnect =
-                                Some((n, now_ns() + p.retry_delay as u64 * 1_000_000_000));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn confirm_window(&mut self, ctx: &egui::Context) {
-        let Some(what) = self.confirm else { return };
-        let text = match what {
-            None => "OBSは現在アクティブです。 すべての配信/録画はシャットダウンされます。",
-            Some(OutputKind::Streaming) if self.engine.is_active(OutputKind::Streaming) => {
-                "配信を停止しますか？"
-            }
-            Some(OutputKind::Streaming) => "配信を開始しますか？",
-            Some(_) => "録画を停止しますか？",
-        };
-        let mut answer = None;
-        egui::Window::new("確認")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(text);
-                ui.horizontal(|ui| {
-                    if ui.button("はい").clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button("いいえ").clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
-        match answer {
-            Some(true) => {
-                self.confirm = None;
-                match what {
-                    Some(k) => self.toggle_output(k),
-                    None => {
-                        self.exit_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
-            }
-            Some(false) => self.confirm = None,
-            None => {}
-        }
-    }
-
-    fn toggle_output_raw(&mut self, kind: OutputKind) {
-        if self.engine.is_active(kind) {
-            let p = self.engine.stop_output(kind);
-            if kind == OutputKind::Recording {
-                if let Some(p) = p {
-                    self.msg(format!("録画が '{}' に保存されました", p.display()));
-                    self.last_rec_path = Some(p);
-                }
-            }
-        } else if let Err(e) = self.engine.start_output(kind) {
-            self.msg(e);
-        }
-    }
-
     /// Frontend hotkeys fired by the engine's global hotkey thread
     /// (OBSBasic::InitHotkeys callbacks).
     fn handle_hotkeys(&mut self) {
         let evs: Vec<String> = std::mem::take(&mut *self.engine.shared.hotkey_events.lock());
         for e in evs {
             let rec = self.engine.is_active(OutputKind::Recording);
-            let st = self.engine.is_active(OutputKind::Streaming);
+            let st = self.streaming();
             match e.as_str() {
                 "OBSBasic.StartRecording" if !rec => self.toggle_output(OutputKind::Recording),
                 "OBSBasic.StopRecording" if rec => self.toggle_output(OutputKind::Recording),
@@ -1085,7 +737,10 @@ impl App {
                 "OBSBasic.StopStreaming" | "OBSBasic.ForceStopStreaming" if st => {
                     self.toggle_output(OutputKind::Streaming)
                 }
-                "OBSBasic.PauseRecording" if rec => self.engine.set_recording_paused(true),
+                "OBSBasic.PauseRecording" if rec => {
+                    self.engine.set_recording_paused(true);
+                    self.replay_pause_warning();
+                }
                 "OBSBasic.UnpauseRecording" if rec => self.engine.set_recording_paused(false),
                 "OBSBasic.SplitFile" if rec => self.split_recording(),
                 "OBSBasic.StartReplayBuffer"
@@ -1395,7 +1050,7 @@ impl App {
             let old = self.pending_swap.take().unwrap();
             if self.engine.shared.collection.lock().scene(&old).is_some() {
                 self.with_coll(|c| c.current_scene = old);
-                self.selected_item = None;
+                self.sel.clear();
             }
         }
     }
@@ -1563,722 +1218,7 @@ impl App {
         }
     }
 
-    fn edit_preview(&mut self, ui: &mut egui::Ui) {
-        let studio = self.studio();
-        let (fw, fh, rgba, serial) = {
-            let p = if studio {
-                self.engine.shared.studio_preview.lock()
-            } else {
-                self.engine.shared.preview.lock()
-            };
-            if p.serial != self.preview_serial {
-                (p.width, p.height, Some(p.rgba.clone()), p.serial)
-            } else {
-                (p.width, p.height, None, p.serial)
-            }
-        };
-        if let Some(rgba) = rgba {
-            if fw > 0 && rgba.len() == (fw * fh * 4) as usize {
-                let img =
-                    egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &rgba);
-                match &mut self.preview {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => {
-                        self.preview = Some(ui.ctx().load_texture(
-                            "preview",
-                            img,
-                            TextureOptions::LINEAR,
-                        ))
-                    }
-                }
-            }
-            self.preview_serial = serial;
-        }
-        let (cw, ch) = {
-            let p = self.engine.shared.profile.lock();
-            (p.base_width as f32, p.base_height as f32)
-        };
-        let avail = ui.available_size();
-        // プレビューのスケーリング: window fit, canvas 1:1, or output size
-        let ppp = ui.ctx().pixels_per_point();
-        let scale = match self.edit.preview_scale {
-            edit::PreviewScale::Window => (avail.x / cw).min(avail.y / ch).max(0.01),
-            edit::PreviewScale::Canvas => 1.0 / ppp,
-            edit::PreviewScale::Output => {
-                let ow = self.engine.shared.profile.lock().output_width as f32;
-                ow / cw / ppp
-            }
-        };
-        let size = EVec2::new(cw * scale, ch * scale);
-        let (outer, outer_resp) = ui.allocate_exact_size(avail, Sense::drag());
-        // scroll a scaled preview: space + drag or middle drag (OBSBasicPreview)
-        if self.edit.preview_scale != edit::PreviewScale::Window {
-            let space = ui.input(|i| i.key_down(egui::Key::Space));
-            let middle = ui.input(|i| i.pointer.middle_down());
-            if (space || middle) && ui.rect_contains_pointer(outer) {
-                let d = ui.input(|i| i.pointer.delta());
-                self.edit.preview_pan += d;
-            }
-            let lim = ((size - outer.size()) / 2.0).max(EVec2::ZERO);
-            self.edit.preview_pan = self.edit.preview_pan.clamp(-lim, lim);
-        } else {
-            self.edit.preview_pan = EVec2::ZERO;
-        }
-        let _ = outer_resp;
-        let rect = Rect::from_center_size(outer.center() + self.edit.preview_pan, size);
-        let locked = self.edit.preview_locked
-            || ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.middle_down());
-        let resp = ui.interact(
-            rect,
-            ui.scope_id().with("preview"),
-            if locked {
-                Sense::click()
-            } else {
-                Sense::click_and_drag()
-            },
-        );
-        let painter = ui.painter_at(outer);
-        painter.rect_filled(outer, 0.0, Color32::from_gray(24));
-        match &self.preview {
-            _ if self.edit.preview_disabled => {
-                painter.text(
-                    outer.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "プレビューは現在無効です",
-                    egui::FontId::proportional(16.0),
-                    Color32::GRAY,
-                );
-            }
-            Some(t) => {
-                painter.image(
-                    t.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            None => {
-                painter.rect_filled(rect, 0.0, Color32::BLACK);
-            }
-        }
-        if let Some(err) = self.engine.shared.stats.lock().last_error.clone() {
-            painter.text(
-                rect.left_top() + EVec2::new(8.0, 8.0),
-                egui::Align2::LEFT_TOP,
-                err,
-                egui::FontId::proportional(14.0),
-                Color32::LIGHT_RED,
-            );
-        }
-
-        let to_canvas = |p: Pos2| Vec2::new((p.x - rect.min.x) / scale, (p.y - rect.min.y) / scale);
-        let to_screen = |v: Vec2| Pos2::new(rect.min.x + v.x * scale, rect.min.y + v.y * scale);
-
-        // selection / move (OBSBasicPreview, simplified: select + drag to move)
-        // corner handles of the selected item take precedence
-        let mut handle_hit = None;
-        if resp.drag_started() {
-            if let (Some(id), Some(p)) = (self.selected_item, resp.interact_pointer_pos()) {
-                let c = self.engine.shared.collection.lock();
-                if let Some(it) = c
-                    .scene(&c.current_scene)
-                    .and_then(|s| s.items.iter().find(|i| i.id == id))
-                {
-                    if !it.locked && (rot_handle(it, &to_screen) - p).length() < 10.0 {
-                        let center = it.box_transform.apply(Vec2::new(0.5, 0.5));
-                        let cp = to_canvas(p);
-                        let ang = (cp.y - center.y).atan2(cp.x - center.x).to_degrees();
-                        handle_hit = Some(Drag {
-                            item: id,
-                            start_pos: it.pos,
-                            start_canvas: cp,
-                            resize: None,
-                            start_bbox: item_bbox(it),
-                            rotate: Some((center, it.rot, ang)),
-                        });
-                    }
-                    for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
-                        if handle_hit.is_some() {
-                            break;
-                        }
-                        let sp = to_screen(it.box_transform.apply(Vec2::new(cx, cy)));
-                        if (sp - p).length() < 10.0 && !it.locked {
-                            let ax = if it.align.0 & Align::LEFT != 0 {
-                                0.0
-                            } else if it.align.0 & Align::RIGHT != 0 {
-                                1.0
-                            } else {
-                                0.5
-                            };
-                            let ay = if it.align.0 & Align::TOP != 0 {
-                                0.0
-                            } else if it.align.0 & Align::BOTTOM != 0 {
-                                1.0
-                            } else {
-                                0.5
-                            };
-                            handle_hit = Some(Drag {
-                                item: id,
-                                start_pos: it.pos,
-                                start_canvas: to_canvas(p),
-                                resize: Some(Resize {
-                                    opp: Vec2::new(1.0 - cx, 1.0 - cy),
-                                    corner: Vec2::new(cx, cy),
-                                    start_box: it.box_transform,
-                                    start_scale: it.scale,
-                                    start_bounds: it.bounds,
-                                    bounded: it.bounds_type != BoundsType::None,
-                                    align: Vec2::new(ax, ay),
-                                }),
-                                start_bbox: item_bbox(it),
-                                rotate: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(d) = handle_hit {
-            self.drag = Some(d);
-        } else if (resp.drag_started() || resp.clicked()) && !locked {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let cp = to_canvas(p);
-                let hit = {
-                    let c = self.engine.shared.collection.lock();
-                    c.scene(&c.current_scene).and_then(|s| {
-                        s.items
-                            .iter()
-                            .rev()
-                            .find(|i| i.visible && !i.locked && i.contains(cp))
-                            .map(|i| (i.id, i.pos, item_bbox(i)))
-                    })
-                };
-                self.selected_item = hit.map(|h| h.0);
-                if resp.drag_started() {
-                    self.drag = hit.map(|(id, pos, bb)| Drag {
-                        item: id,
-                        start_pos: pos,
-                        start_canvas: cp,
-                        resize: None,
-                        start_bbox: bb,
-                        rotate: None,
-                    });
-                }
-            }
-        }
-        if resp.dragged() {
-            if let (Some(d), Some(p)) = (&self.drag, resp.interact_pointer_pos()) {
-                let cp = to_canvas(p);
-                let (id, sp, sc) = (d.item, d.start_pos, d.start_canvas);
-                let (bb, rot) = (d.start_bbox, d.rotate);
-                if let Some((center, r0, a0)) = rot {
-                    // rotate around the item's center; Shift = 15° steps
-                    let a = (cp.y - center.y).atan2(cp.x - center.x).to_degrees();
-                    let mut r = r0 + a - a0;
-                    if ui.input(|i| i.modifiers.shift) {
-                        r = (r / 15.0).round() * 15.0;
-                    }
-                    let r = r.rem_euclid(360.0);
-                    let delta = (r - r0).to_radians();
-                    let (s, c) = delta.sin_cos();
-                    let (vx, vy) = (sp.x - center.x, sp.y - center.y);
-                    let np = Vec2::new(center.x + vx * c - vy * s, center.y + vx * s + vy * c);
-                    self.with_coll(|cl| {
-                        let cur = cl.current_scene.clone();
-                        if let Some(it) = cl.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                            it.rot = r;
-                            it.pos = np;
-                            it.last_width = u32::MAX;
-                        }
-                    });
-                } else if let Some(r) = d.resize.clone() {
-                    let free = ui.input(|i| i.modifiers.shift);
-                    if let Some(inv) = r.start_box.inverse() {
-                        let u = inv.apply(cp);
-                        let dx = r.corner.x - r.opp.x;
-                        let dy = r.corner.y - r.opp.y;
-                        let mut k = Vec2::new(
-                            ((u.x - r.opp.x) / dx).max(0.01),
-                            ((u.y - r.opp.y) / dy).max(0.01),
-                        );
-                        if !free {
-                            // keep aspect ratio (default for corner handles in OBS)
-                            let m = k.x.max(k.y);
-                            k = Vec2::new(m, m);
-                        }
-                        let a = Vec2::new(
-                            r.opp.x + (r.align.x - r.opp.x) * k.x,
-                            r.opp.y + (r.align.y - r.opp.y) * k.y,
-                        );
-                        let new_pos = r.start_box.apply(a);
-                        self.with_coll(|c| {
-                            let cur = c.current_scene.clone();
-                            if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                                if r.bounded {
-                                    it.bounds = Vec2::new(
-                                        (r.start_bounds.x * k.x).round().max(1.0),
-                                        (r.start_bounds.y * k.y).round().max(1.0),
-                                    );
-                                } else {
-                                    it.scale =
-                                        Vec2::new(r.start_scale.x * k.x, r.start_scale.y * k.y);
-                                }
-                                it.pos = Vec2::new(new_pos.x.round(), new_pos.y.round());
-                                it.last_width = u32::MAX;
-                            }
-                        });
-                    }
-                } else {
-                    let (mut ox, mut oy) = (cp.x - sc.x, cp.y - sc.y);
-                    // OBSBasicPreview::SnapItemMovement (Ctrl disables, like OBS)
-                    if !ui.input(|i| i.modifiers.ctrl) {
-                        let (canvas, others) = {
-                            let c = self.engine.shared.collection.lock();
-                            let p = self.engine.shared.profile.lock();
-                            let others: Vec<_> = c
-                                .scene(&c.current_scene)
-                                .map(|s| {
-                                    s.items
-                                        .iter()
-                                        .filter(|i| i.id != id && i.visible)
-                                        .map(|i| {
-                                            let (a, b) = item_bbox(i);
-                                            ((a.x, a.y), (b.x, b.y))
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            ((p.base_width as f32, p.base_height as f32), others)
-                        };
-                        let (dx, dy) = general::snap_offset(
-                            &self.general,
-                            (bb.0.x + ox, bb.0.y + oy),
-                            (bb.1.x + ox, bb.1.y + oy),
-                            canvas,
-                            &others,
-                            self.general.snap_distance / scale.max(0.01),
-                        );
-                        ox += dx;
-                        oy += dy;
-                    }
-                    self.with_coll(|c| {
-                        let cur = c.current_scene.clone();
-                        if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                            it.pos = Vec2::new((sp.x + ox).round(), (sp.y + oy).round());
-                            it.last_width = u32::MAX; // force transform update
-                        }
-                    });
-                }
-            }
-        }
-        if resp.drag_stopped() {
-            self.drag = None;
-        }
-        // arrow keys nudge like OBS
-        if let Some(id) = self.selected_item {
-            let (dx, dy) = ui.input(|i| {
-                let mut d = (0.0, 0.0);
-                if i.key_pressed(egui::Key::ArrowLeft) {
-                    d.0 -= 1.0;
-                }
-                if i.key_pressed(egui::Key::ArrowRight) {
-                    d.0 += 1.0;
-                }
-                if i.key_pressed(egui::Key::ArrowUp) {
-                    d.1 -= 1.0;
-                }
-                if i.key_pressed(egui::Key::ArrowDown) {
-                    d.1 += 1.0;
-                }
-                d
-            });
-            let ctrl = ui.input(|i| i.modifiers.command);
-            if (dx, dy) != (0.0, 0.0) && resp.hovered() && !ctrl && !self.edit.preview_locked {
-                self.with_coll(|c| {
-                    let cur = c.current_scene.clone();
-                    if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                        it.pos.x += dx;
-                        it.pos.y += dy;
-                        it.last_width = u32::MAX;
-                    }
-                });
-            }
-        }
-        let selc = self.general.selection_color();
-        // overflow (OBS: OverflowHidden / OverflowAlwaysVisible /
-        // OverflowSelectionHidden): hatch item areas outside the canvas
-        if !self.general.overflow_hidden {
-            let c = self.engine.shared.collection.lock();
-            if let Some(sc) = c.scene(&c.current_scene) {
-                for it in &sc.items {
-                    let sel = Some(it.id) == self.selected_item;
-                    if !(sel || self.general.overflow_always_visible) {
-                        continue;
-                    }
-                    if !it.visible && !self.general.overflow_selection_hidden {
-                        continue;
-                    }
-                    let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-                        .iter()
-                        .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
-                        .collect();
-                    let bb = Rect::from_points(&pts);
-                    if rect.contains_rect(bb) {
-                        continue;
-                    }
-                    let strips = [
-                        Rect::from_min_max(bb.min, Pos2::new(bb.max.x, rect.min.y)),
-                        Rect::from_min_max(Pos2::new(bb.min.x, rect.max.y), bb.max),
-                        Rect::from_min_max(Pos2::new(bb.min.x, rect.min.y.max(bb.min.y)), Pos2::new(rect.min.x, rect.max.y.min(bb.max.y))),
-                        Rect::from_min_max(Pos2::new(rect.max.x, rect.min.y.max(bb.min.y)), Pos2::new(bb.max.x, rect.max.y.min(bb.max.y))),
-                    ];
-                    let col = Color32::from_rgba_unmultiplied(selc.r(), selc.g(), selc.b(), 110);
-                    for st in strips {
-                        if st.width() <= 0.0 || st.height() <= 0.0 {
-                            continue;
-                        }
-                        let p = painter.with_clip_rect(st.intersect(painter.clip_rect()));
-                        let mut x = st.min.x - st.height();
-                        while x < st.max.x {
-                            p.line_segment(
-                                [Pos2::new(x, st.max.y), Pos2::new(x + st.height(), st.min.y)],
-                                Stroke::new(1.0, col),
-                            );
-                            x += 8.0;
-                        }
-                    }
-                }
-            }
-        }
-        // hover box (OBSBasicPreview: hovered item outline in GetHoverColor)
-        if self.drag.is_none() {
-            if let Some(hp) = resp.hover_pos() {
-                let cp = to_canvas(hp);
-                let c = self.engine.shared.collection.lock();
-                if let Some(it) = c.scene(&c.current_scene).and_then(|s| {
-                    s.items.iter().rev().find(|i| i.visible && i.contains(cp))
-                }) {
-                    if Some(it.id) != self.selected_item {
-                        let hc = self.general.hover_color();
-                        let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-                            .iter()
-                            .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
-                            .collect();
-                        for i in 0..4 {
-                            painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.0, hc));
-                        }
-                    }
-                }
-            }
-        }
-        // selection box
-        if let Some(id) = self.selected_item {
-            let c = self.engine.shared.collection.lock();
-            if let Some(it) = c
-                .scene(&c.current_scene)
-                .and_then(|s| s.items.iter().find(|i| i.id == id))
-            {
-                let pts: Vec<Pos2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-                    .iter()
-                    .map(|&(x, y)| to_screen(it.box_transform.apply(Vec2::new(x, y))))
-                    .collect();
-                // cropped edges in GetCropColor (top, right, bottom, left)
-                let cropc = self.general.crop_color();
-                let cropped = [it.crop.top > 0, it.crop.right > 0, it.crop.bottom > 0, it.crop.left > 0];
-                for i in 0..4 {
-                    let ec = if cropped[i] { cropc } else { selc };
-                    painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, ec));
-                    painter.rect_filled(
-                        Rect::from_center_size(pts[i], EVec2::splat(6.0)),
-                        0.0,
-                        selc,
-                    );
-                }
-                if !it.locked {
-                    let h = rot_handle(it, &to_screen);
-                    let top = to_screen(it.box_transform.apply(Vec2::new(0.5, 0.0)));
-                    painter.line_segment([top, h], Stroke::new(1.5, selc));
-                    painter.circle_filled(h, 5.0, selc);
-                }
-            }
-        }
-        // OBSBasic::CreateSourcePopupMenu(preview = true)
-        let sel = self.selected_item;
-        resp.context_menu(|ui| {
-            self.preview_menu(ui);
-            if let Some(id) = sel {
-                ui.separator();
-                self.item_menu(ui, id);
-            }
-        });
-    }
-
     // ------------------------------------------------------------ docks
-
-    fn scenes_dock(&mut self, ui: &mut egui::Ui) {
-        let (order, current) = {
-            let c = self.engine.shared.collection.lock();
-            (c.scene_order.clone(), c.current_scene.clone())
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("scenes")
-            .max_height(ui.available_height() - 30.0)
-            .show(ui, |ui| {
-                let grid = self.view.scene_grid;
-                let cell = 110.0;
-                let cols = ((ui.available_width() / (cell + 4.0)).floor() as usize).max(1);
-                let rows: Vec<&[String]> = if grid { order.chunks(cols).collect() } else { order.chunks(1).collect() };
-                for row in rows {
-                ui.horizontal(|ui| {
-                for name in row {
-                    let r = if grid {
-                        ui.add_sized([cell, 48.0], egui::Button::selectable(*name == current, name.as_str()))
-                    } else {
-                        let w = ui.available_width();
-                        ui.add_sized([w, 18.0], egui::Button::selectable(*name == current, name.as_str()))
-                    };
-                    if r.clicked() && *name != current {
-                        self.with_coll(|c| c.current_scene = name.clone());
-                        if !self.studio() {
-                            self.engine.transition_to(name);
-                        }
-                        self.selected_item = None;
-                    }
-                    // OBS: TransitionOnDoubleClick (studio mode)
-                    if r.double_clicked()
-                        && self.studio()
-                        && self.general.transition_on_double_click
-                    {
-                        self.engine.transition_to(name);
-                    }
-                    r.context_menu(|ui| self.scene_menu(ui, name));
-                }
-                });
-                }
-            });
-        if !self.view.listbox_toolbars {
-            return;
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .small_button("＋")
-                .on_hover_text("シーンを追加")
-                .clicked()
-            {
-                let n = self.unique_name("シーン");
-                self.new_scene = Some(n);
-            }
-            if ui
-                .small_button("－")
-                .on_hover_text("シーンを削除")
-                .clicked()
-            {
-                self.remove_scene(&current);
-            }
-            if ui.small_button("⚙").on_hover_text("シーンのフィルタを開く").clicked() {
-                self.filters_for = Some((current.clone(), 0));
-            }
-            if ui.small_button("▲").clicked() {
-                self.with_coll(|c| move_in(&mut c.scene_order, &current, -1));
-            }
-            if ui.small_button("▼").clicked() {
-                self.with_coll(|c| move_in(&mut c.scene_order, &current, 1));
-            }
-        });
-    }
-
-    /// Scene list context menu (OBSBasic::on_scenes_customContextMenuRequested).
-    fn scene_menu(&mut self, ui: &mut egui::Ui, name: &str) {
-        if ui.button("複製").clicked() {
-            let n = self.unique_name(name);
-            let src = name.to_string();
-            self.with_coll(|c| {
-                c.add_scene(&n);
-                let items = c.scene(&src).map(|s| s.items.clone()).unwrap_or_default();
-                let settings = c.source(&src).map(|s| (s.filters.clone(), s.extra.clone()));
-                if let Some(sc) = c.scene_mut(&n) {
-                    sc.items = items;
-                }
-                if let (Some((f, e)), Some(dst)) = (settings, c.source_mut(&n)) {
-                    dst.filters = f;
-                    dst.extra = e;
-                }
-            });
-            ui.close();
-        }
-        if ui.button("名前を変更").clicked() {
-            self.rename = Some((name.to_string(), name.to_string()));
-            ui.close();
-        }
-        if ui.button("削除").clicked() {
-            self.remove_scene(name);
-            ui.close();
-        }
-        ui.separator();
-        ui.menu_button("順序", |ui| {
-            let n = name.to_string();
-            for (l, d) in [
-                ("上へ", -1),
-                ("下へ", 1),
-                ("最上部へ", -10000),
-                ("最下部へ", 10000),
-            ] {
-                if ui.button(l).clicked() {
-                    self.with_coll(|c| move_in(&mut c.scene_order, &n, d));
-                    ui.close();
-                }
-            }
-        });
-        ui.separator();
-        if let Some(m) = view::monitor_menu(ui, "全画面プロジェクター (シーン)") {
-            self.open_source_projector_fullscreen(name, m);
-        }
-        if ui.button("ウィンドウプロジェクター (シーン)").clicked() {
-            self.open_source_projector(name);
-            ui.close();
-        }
-        if ui.button("スクリーンショット (シーン)").clicked() {
-            let p = self.engine.save_screenshot(Some(name.to_string()));
-            self.msg(format!("スクリーンショットが '{}' に保存されました", p.display()));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("フィルタ").clicked() {
-            self.filters_for = Some((name.to_string(), 0));
-            ui.close();
-        }
-        ui.separator();
-        // per-scene transition override (OBSBasic::CreatePerSceneTransitionMenu)
-        let (cur, dur, list) = {
-            let c = self.engine.shared.collection.lock();
-            let ps = c
-                .source(name)
-                .and_then(|s| s.extra.get("private_settings"))
-                .cloned();
-            let cur = ps
-                .as_ref()
-                .and_then(|p| p.get("transition"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let dur = ps
-                .as_ref()
-                .and_then(|p| p.get("transition_duration"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(300);
-            let mut list = vec!["Fade".to_string(), "Cut".to_string()];
-            list.extend(
-                c.transitions
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .filter(|n| n != "Fade" && n != "Cut"),
-            );
-            (cur, dur, list)
-        };
-        let set = |app: &mut Self, t: Option<String>, d: Option<i64>| {
-            let n = name.to_string();
-            app.with_coll(|c| {
-                if let Some(s) = c.source_mut(&n) {
-                    let ps = s
-                        .extra
-                        .entry("private_settings")
-                        .or_insert_with(|| serde_json::json!({}));
-                    if !ps.is_object() {
-                        *ps = serde_json::json!({});
-                    }
-                    let m = ps.as_object_mut().unwrap();
-                    match &t {
-                        Some(t) if t.is_empty() => {
-                            m.remove("transition");
-                        }
-                        Some(t) => {
-                            m.insert("transition".into(), t.clone().into());
-                        }
-                        None => {}
-                    }
-                    if let Some(d) = d {
-                        m.insert("transition_duration".into(), d.into());
-                    }
-                }
-            });
-        };
-        ui.menu_button("トランジションを上書き", |ui| {
-            if ui.radio(cur.is_empty(), "なし").clicked() {
-                set(self, Some(String::new()), None);
-                ui.close();
-            }
-            for t in &list {
-                let label = match t.as_str() {
-                    "Fade" => "フェード",
-                    "Cut" => "カット",
-                    t => t,
-                };
-                if ui.radio(cur == *t, label).clicked() {
-                    set(self, Some(t.clone()), None);
-                    ui.close();
-                }
-            }
-            ui.separator();
-            let mut d = dur;
-            ui.horizontal(|ui| {
-                ui.label("期間");
-                if ui
-                    .add(egui::DragValue::new(&mut d).range(50..=20000).suffix(" ms"))
-                    .changed()
-                {
-                    set(self, None, Some(d));
-                }
-            });
-        });
-        // OBS: "Show in Multiview" (private setting show_in_multiview)
-        let mut mv = {
-            let c = self.engine.shared.collection.lock();
-            c.source(name)
-                .and_then(|s| s.extra.get("private_settings"))
-                .and_then(|p| p.get("show_in_multiview"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-        };
-        if ui.checkbox(&mut mv, "マルチビューで表示").changed() {
-            let n = name.to_string();
-            self.with_coll(|c| {
-                if let Some(s) = c.source_mut(&n) {
-                    let ps = s
-                        .extra
-                        .entry("private_settings")
-                        .or_insert_with(|| serde_json::json!({}));
-                    if let Some(m) = ps.as_object_mut() {
-                        m.insert("show_in_multiview".into(), mv.into());
-                    }
-                }
-            });
-        }
-        ui.separator();
-        let grid = self.view.scene_grid;
-        if ui.button(if grid { "リストモード" } else { "グリッドモード" }).clicked() {
-            self.view.scene_grid = !grid;
-            self.view.save();
-            ui.close();
-        }
-    }
-
-    fn remove_scene(&mut self, name: &str) {
-        let n = self.engine.shared.collection.lock().scenes.len();
-        if n <= 1 {
-            self.msg("最後のシーンは削除できません");
-            return;
-        }
-        let name = name.to_string();
-        let next = self.with_coll(|c| {
-            c.remove_scene(&name);
-            let first = c.scene_order.first().cloned().unwrap_or_default();
-            if c.current_scene == name {
-                c.current_scene = first.clone();
-            }
-            first
-        });
-        self.engine.transition_to(&next);
-    }
 
     fn unique_name(&self, base: &str) -> String {
         let c = self.engine.shared.collection.lock();
@@ -2291,126 +1231,6 @@ impl App {
             .map(|i| format!("{base} {i}"))
             .find(|n| !exists(n))
             .unwrap()
-    }
-
-    fn sources_dock(&mut self, ui: &mut egui::Ui) {
-        let (items, scene) = {
-            let c = self.engine.shared.collection.lock();
-            let scene = c.current_scene.clone();
-            let items: Vec<(i64, String, bool, bool, String, Option<Color32>)> = c
-                .scene(&scene)
-                .map(|s| {
-                    s.items
-                        .iter()
-                        .rev()
-                        .map(|i| {
-                            let id = c
-                                .source(&i.source)
-                                .map(|s| s.id.clone())
-                                .unwrap_or_default();
-                            let col = i
-                                .extra
-                                .get("private_settings")
-                                .and_then(|p| p.get("color"))
-                                .and_then(|v| v.as_str())
-                                .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
-                                .map(|v| Color32::from_rgba_unmultiplied((v >> 16) as u8, (v >> 8) as u8, v as u8, 90));
-                            (i.id, i.source.clone(), i.visible, i.locked, id, col)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            (items, scene)
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("sources")
-            .max_height(ui.available_height() - 30.0)
-            .show(ui, |ui| {
-                for (id, name, visible, locked, sid, col) in items {
-                    egui::Frame::new().fill(col.unwrap_or(Color32::TRANSPARENT)).show(ui, |ui| ui.horizontal(|ui| {
-                        let mut v = visible;
-                        if ui
-                            .checkbox(&mut v, "")
-                            .on_hover_text("表示/非表示")
-                            .changed()
-                        {
-                            self.with_coll(|c| {
-                                if let Some(it) = c.scene_mut(&scene).and_then(|s| s.item_mut(id)) {
-                                    it.visible = v;
-                                }
-                            });
-                        }
-                        let mut l = locked;
-                        if ui
-                            .toggle_value(&mut l, if locked { "🔒" } else { "🔓" })
-                            .changed()
-                        {
-                            self.with_coll(|c| {
-                                if let Some(it) = c.scene_mut(&scene).and_then(|s| s.item_mut(id)) {
-                                    it.locked = l;
-                                }
-                            });
-                        }
-                        let shown = if self.view.source_icons {
-                            format!("{} {name}", view::source_icon(&sid))
-                        } else {
-                            name.clone()
-                        };
-                        let r = ui
-                            .selectable_label(self.selected_item == Some(id), shown)
-                            .on_hover_text(type_label(&sid));
-                        if r.clicked() {
-                            self.selected_item = Some(id);
-                        }
-                        if r.double_clicked() {
-                            self.open_props(&name);
-                        }
-                        r.context_menu(|ui| self.item_menu(ui, id));
-                    }));
-                }
-            });
-        if !self.view.listbox_toolbars {
-            return;
-        }
-        ui.horizontal(|ui| {
-            if ui.button("＋").on_hover_text("ソース追加").clicked() {
-                self.open_source_select();
-            }
-            if ui
-                .small_button("－")
-                .on_hover_text("選択したソースを削除")
-                .clicked()
-            {
-                if let Some(id) = self.selected_item {
-                    self.ask_remove_item(id);
-                }
-            }
-            if ui.small_button("⚙").on_hover_text("プロパティ").clicked() {
-                if let Some(n) = self.selected_source_name() {
-                    self.open_props(&n);
-                }
-            }
-            if ui.small_button("▲").clicked() {
-                if let Some(id) = self.selected_item {
-                    self.with_coll(|c| c.scene_mut(&scene).map(|s| s.reorder(id, 1)));
-                }
-            }
-            if ui.small_button("▼").clicked() {
-                if let Some(id) = self.selected_item {
-                    self.with_coll(|c| c.scene_mut(&scene).map(|s| s.reorder(id, -1)));
-                }
-            }
-        });
-    }
-
-    fn selected_source_name(&self) -> Option<String> {
-        let id = self.selected_item?;
-        let c = self.engine.shared.collection.lock();
-        c.scene(&c.current_scene)?
-            .items
-            .iter()
-            .find(|i| i.id == id)
-            .map(|i| i.source.clone())
     }
 
     fn add_source(&mut self, id: &str, label: &str) {
@@ -2449,7 +1269,7 @@ impl App {
             }
             c.scene_mut(&scene).map(|s| s.add(name.clone()).id)
         });
-        self.selected_item = new_id;
+        self.select_id(new_id);
         if id != "scene" && id != "group" {
             self.open_props(&name);
         }
@@ -2458,418 +1278,6 @@ impl App {
     fn open_props(&mut self, name: &str) {
         self.refresh_device_lists();
         self.props = Some(name.to_string());
-    }
-
-    fn item_menu(&mut self, ui: &mut egui::Ui, id: i64) {
-        // OBSBasic::CreateSourcePopupMenu order
-        self.selected_item = Some(id);
-        if ui.button("ソース追加").clicked() {
-            self.open_source_select();
-            ui.close();
-        }
-        ui.separator();
-        if ui.add(egui::Button::new("コピー").shortcut_text("Ctrl+C")).clicked() {
-            self.copy_items();
-            ui.close();
-        }
-        let can_paste = !self.edit.copied.is_empty();
-        if ui.add_enabled(can_paste, egui::Button::new("貼り付け (参照)").shortcut_text("Ctrl+V")).clicked() {
-            self.paste_items(false);
-            ui.close();
-        }
-        if ui.add_enabled(can_paste, egui::Button::new("貼り付け (複製)")).clicked() {
-            self.paste_items(true);
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("フィルタをコピー").clicked() {
-            self.edit.copied_filters = self.target_source();
-            ui.close();
-        }
-        if ui.add_enabled(self.edit.copied_filters.is_some(), egui::Button::new("フィルタを貼り付け")).clicked() {
-            self.paste_filters();
-            ui.close();
-        }
-        ui.separator();
-        // groups (OBSBasic::GroupItems / UngroupItems / move into group)
-        let (is_group, groups) = {
-            let c = self.engine.shared.collection.lock();
-            let sc = c.scene(&c.current_scene);
-            let src = sc
-                .and_then(|s| s.items.iter().find(|i| i.id == id))
-                .map(|i| i.source.clone());
-            let is_group = src
-                .as_ref()
-                .and_then(|n| c.source(n))
-                .map(|s| s.kind == SourceKind::Group)
-                .unwrap_or(false);
-            let groups: Vec<String> = sc
-                .map(|s| {
-                    s.items
-                        .iter()
-                        .filter(|i| {
-                            i.id != id
-                                && c.source(&i.source)
-                                    .map(|x| x.kind == SourceKind::Group)
-                                    .unwrap_or(false)
-                        })
-                        .map(|i| i.source.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            (is_group, groups)
-        };
-        if is_group {
-            if ui.button("グループ化の解除").clicked() {
-                self.with_coll(|c| {
-                    let cur = c.current_scene.clone();
-                    c.ungroup(&cur, id);
-                });
-                self.selected_item = None;
-                ui.close();
-            }
-        } else {
-            if ui.button("グループ化").clicked() {
-                self.with_coll(|c| {
-                    let mut n = 1;
-                    while c.source(&format!("グループ化 {n}")).is_some() {
-                        n += 1;
-                    }
-                    let cur = c.current_scene.clone();
-                    c.group_items(&cur, &[id], &format!("グループ化 {n}"));
-                });
-                self.selected_item = None;
-                ui.close();
-            }
-            if !groups.is_empty() {
-                ui.menu_button("グループに移動", |ui| {
-                    for g in &groups {
-                        if ui.button(g).clicked() {
-                            self.with_coll(|c| {
-                                let cur = c.current_scene.clone();
-                                let Some(it) = c
-                                    .scene(&cur)
-                                    .and_then(|s| s.items.iter().find(|i| i.id == id))
-                                    .cloned()
-                                else {
-                                    return;
-                                };
-                                if let Some(gs) = c.scene_mut(g) {
-                                    let mut it = it;
-                                    it.id = gs.next_id;
-                                    gs.next_id += 1;
-                                    it.last_width = u32::MAX;
-                                    gs.items.push(it);
-                                }
-                                if let Some(s) = c.scene_mut(&cur) {
-                                    s.remove(id);
-                                }
-                            });
-                            self.selected_item = None;
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        }
-        ui.separator();
-        if ui.button("名前を変更").clicked() {
-            if let Some(n) = self.selected_source_name() {
-                self.rename = Some((n.clone(), n));
-            }
-            ui.close();
-        }
-        if ui
-            .add(egui::Button::new("削除").shortcut_text("Del"))
-            .clicked()
-        {
-            self.ask_remove_item(id);
-            ui.close();
-        }
-        ui.separator();
-        ui.menu_button("順序", |ui| self.order_menu(ui));
-        ui.menu_button("変換", |ui| self.transform_menu(ui));
-        ui.separator();
-        self.item_render_menus(ui, id);
-        if let Some(n) = self.selected_source_name() {
-            let (is_async, mode) = {
-                let c = self.engine.shared.collection.lock();
-                c.source(&n)
-                    .map(|s| {
-                        (
-                            s.id == "dshow_input" || s.id == "ffmpeg_source",
-                            s.extra
-                                .get("deinterlace_mode")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((false, 0))
-            };
-            if is_async {
-                ui.menu_button("インターレース解除", |ui| {
-                    for (v, l) in [
-                        (0, "無効"),
-                        (1, "破棄"),
-                        (2, "レトロ"),
-                        (3, "ブレンド"),
-                        (4, "ブレンド 2x"),
-                        (5, "線形"),
-                        (6, "線形 2x"),
-                        (7, "Yadif"),
-                        (8, "Yadif 2x"),
-                    ] {
-                        if ui.radio(mode == v, l).clicked() {
-                            let n2 = n.clone();
-                            self.with_coll(|c| {
-                                if let Some(s) = c.source_mut(&n2) {
-                                    s.extra.insert("deinterlace_mode".into(), v.into());
-                                }
-                            });
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    let order = self
-                        .engine
-                        .shared
-                        .collection
-                        .lock()
-                        .source(&n)
-                        .and_then(|s| {
-                            s.extra
-                                .get("deinterlace_field_order")
-                                .and_then(|v| v.as_i64())
-                        })
-                        .unwrap_or(0);
-                    for (v, l) in [(0, "トップフィールドが先"), (1, "ボトムフィールドが先")]
-                    {
-                        if ui.radio(order == v, l).clicked() {
-                            let n2 = n.clone();
-                            self.with_coll(|c| {
-                                if let Some(s) = c.source_mut(&n2) {
-                                    s.extra.insert("deinterlace_field_order".into(), v.into());
-                                }
-                            });
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        }
-        ui.separator();
-        if let Some(n) = self.selected_source_name() {
-            if let Some(m) = view::monitor_menu(ui, "全画面プロジェクター (ソース)") {
-                self.open_source_projector_fullscreen(&n, m);
-            }
-            if ui.button("ウィンドウプロジェクター (ソース)").clicked() {
-                self.open_source_projector(&n);
-                ui.close();
-            }
-            if ui.button("スクリーンショット (ソース)").clicked() {
-                let p = self.engine.save_screenshot(Some(n));
-                self.msg(format!("スクリーンショットが '{}' に保存されました", p.display()));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if let Some(n) = self.selected_source_name() {
-            let size = obsr_win::engine::source_size_of(&self.engine.shared, &n);
-            if ui.add_enabled(size.0 > 0 && size.1 > 0, egui::Button::new("出力サイズ変更 (ソースサイズ)")).clicked() {
-                self.menu_confirm = Some(menus::Confirm::ResizeOutput(size.0, size.1));
-                ui.close();
-            }
-        }
-        if let Some(n) = self.selected_source_name() {
-            let is_browser = self
-                .engine
-                .shared
-                .collection
-                .lock()
-                .source(&n)
-                .map(|s| s.id == "browser_source")
-                .unwrap_or(false);
-            if is_browser {
-                if ui.button("対話 (操作)").clicked() {
-                    self.open_interact(&n);
-                    ui.close();
-                }
-                if ui.button("現在のページのキャッシュを更新").clicked() {
-                    self.engine
-                        .shared
-                        .browser_input
-                        .lock()
-                        .push((n.clone(), obsr_win::browser::Cmd::refresh_nocache()));
-                    ui.close();
-                }
-            }
-        }
-        if ui.button("フィルタ").clicked() {
-            if let Some(n) = self.selected_source_name() {
-                self.filters_for = Some((n, 0));
-            }
-            ui.close();
-        }
-        if ui.button("プロパティ").clicked() {
-            if let Some(n) = self.selected_source_name() {
-                self.open_props(&n);
-            }
-            ui.close();
-        }
-    }
-
-    /// Hide in mixer / scale filtering / blending mode of the item.
-    fn item_render_menus(&mut self, ui: &mut egui::Ui, id: i64) {
-        use obsr_core::scene::{BlendType, ScaleFilter};
-        let (it, has_audio, hidden) = {
-            let c = self.engine.shared.collection.lock();
-            let it = c.scene(&c.current_scene).and_then(|s| s.items.iter().find(|i| i.id == id)).cloned();
-            let src = it.as_ref().and_then(|i| c.source(&i.source));
-            (
-                it.clone(),
-                src.map(|s| s.has_audio()).unwrap_or(false),
-                src.and_then(|s| s.extra.get("private_settings"))
-                    .and_then(|p| p.get("mixer_hidden"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-            )
-        };
-        let Some(it) = it else { return };
-        if has_audio {
-            let mut h = hidden;
-            if ui.checkbox(&mut h, "ミキサーから非表示").changed() {
-                self.mixer_set_priv(&it.source, "mixer_hidden", h);
-                ui.close();
-            }
-        }
-        let set = |app: &mut App, f: &dyn Fn(&mut obsr_core::SceneItem)| {
-            app.with_coll(|c| {
-                let cur = c.current_scene.clone();
-                if let Some(i) = c.scene_mut(&cur).and_then(|s| s.items.iter_mut().find(|i| i.id == id)) {
-                    f(i);
-                }
-            });
-        };
-        ui.menu_button("スケールフィルタ", |ui| {
-            for (v, l) in [
-                (ScaleFilter::Disable, "無効"),
-                (ScaleFilter::Point, "ポイント"),
-                (ScaleFilter::Bicubic, "バイキュービック"),
-                (ScaleFilter::Bilinear, "バイリニア"),
-                (ScaleFilter::Lanczos, "ランチョス"),
-                (ScaleFilter::Area, "エリア"),
-            ] {
-                if ui.radio(it.scale_filter == v, l).clicked() {
-                    set(self, &|i| i.scale_filter = v);
-                    ui.close();
-                }
-            }
-        });
-        // OBS 30 "色の設定" (private_settings color-preset / color)
-        ui.menu_button("色の設定", |ui| {
-            const PRESETS: [(&str, &str); 8] = [
-                ("#ff5555", "赤"),
-                ("#ffaa55", "オレンジ"),
-                ("#ffff55", "黄"),
-                ("#55ff55", "緑"),
-                ("#55ffff", "シアン"),
-                ("#5555ff", "青"),
-                ("#aa55ff", "紫"),
-                ("#ff55ff", "ピンク"),
-            ];
-            let mut pick: Option<Option<(i64, String)>> = None;
-            if ui.button("なし").clicked() {
-                pick = Some(None);
-            }
-            ui.horizontal(|ui| {
-                for (i, (hex, name)) in PRESETS.iter().enumerate() {
-                    let v = u32::from_str_radix(&hex[1..], 16).unwrap_or(0);
-                    let c = Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
-                    if ui.add(egui::Button::new("  ").fill(c)).on_hover_text(*name).clicked() {
-                        pick = Some(Some((i as i64 + 1, hex.to_string())));
-                    }
-                }
-            });
-            if let Some(p) = pick {
-                set(self, &|i| {
-                    let ps = i.extra.entry("private_settings".to_string()).or_insert_with(|| serde_json::json!({}));
-                    if let Some(o) = ps.as_object_mut() {
-                        match &p {
-                            Some((n, hex)) => {
-                                o.insert("color-preset".into(), (*n).into());
-                                o.insert("color".into(), hex.clone().into());
-                            }
-                            None => {
-                                o.remove("color-preset");
-                                o.remove("color");
-                            }
-                        }
-                    }
-                });
-                ui.close();
-            }
-        });
-        for (key, label) in [("show_transition", "表示トランジション"), ("hide_transition", "非表示トランジション")] {
-            let cur = it.extra.get(key).cloned().unwrap_or(serde_json::Value::Null);
-            let cur_id = cur.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let mut dur = cur.get("duration").and_then(|v| v.as_u64()).unwrap_or(300);
-            ui.menu_button(label, |ui| {
-                for (tid, tl) in [
-                    ("", "なし"),
-                    ("fade_transition", "フェード"),
-                    ("cut_transition", "カット"),
-                    ("slide_transition", "スライド"),
-                    ("swipe_transition", "スワイプ"),
-                ] {
-                    if ui.radio(cur_id == tid, tl).clicked() {
-                        let v = if tid.is_empty() {
-                            None
-                        } else {
-                            Some(serde_json::json!({"id": tid, "name": tl, "settings": {}, "duration": dur}))
-                        };
-                        set(self, &|i| match &v {
-                            Some(v) => {
-                                i.extra.insert(key.to_string(), v.clone());
-                            }
-                            None => {
-                                i.extra.remove(key);
-                            }
-                        });
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("期間");
-                    if ui
-                        .add_enabled(!cur_id.is_empty(), egui::DragValue::new(&mut dur).range(50..=20000).suffix(" ms"))
-                        .changed()
-                    {
-                        set(self, &|i| {
-                            if let Some(o) = i.extra.get_mut(key).and_then(|v| v.as_object_mut()) {
-                                o.insert("duration".into(), dur.into());
-                            }
-                        });
-                    }
-                });
-            });
-        }
-        ui.menu_button("ブレンドモード", |ui| {
-            for (v, l) in [
-                (BlendType::Normal, "通常"),
-                (BlendType::Additive, "加算"),
-                (BlendType::Subtract, "減算"),
-                (BlendType::Screen, "スクリーン"),
-                (BlendType::Multiply, "乗算"),
-                (BlendType::Lighten, "比較 (明)"),
-                (BlendType::Darken, "比較 (暗)"),
-            ] {
-                if ui.radio(it.blend == v, l).clicked() {
-                    set(self, &|i| i.blend = v);
-                    ui.close();
-                }
-            }
-        });
     }
 
     /// Transition properties / rename dialogs (transitions dock ⚙).
@@ -3038,297 +1446,12 @@ impl App {
         }
     }
 
-    fn controls_dock(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width();
-        let streaming = self.engine.is_active(OutputKind::Streaming);
-        let recording = self.engine.is_active(OutputKind::Recording);
-        self.youtube_manage_button(ui, w);
-        if ui
-            .add_sized(
-                [w, 26.0],
-                egui::Button::new(if streaming {
-                    "配信終了"
-                } else {
-                    "配信開始"
-                }),
-            )
-            .clicked()
-        {
-            self.request_toggle(OutputKind::Streaming);
-        }
-        if ui
-            .add_sized(
-                [w, 26.0],
-                egui::Button::new(if recording {
-                    "録画終了"
-                } else {
-                    "録画開始"
-                }),
-            )
-            .clicked()
-        {
-            self.request_toggle(OutputKind::Recording);
-        }
-        if recording {
-            let paused = self.engine.shared.stats.lock().recording_paused;
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if paused {
-                        "▶"
-                    } else {
-                        "⏸"
-                    })
-                    .clicked()
-                {
-                    self.engine.set_recording_paused(!paused);
-                }
-                if ui
-                    .button("✂ 分割")
-                    .on_hover_text("録画ファイルの分割")
-                    .clicked()
-                {
-                    self.split_recording();
-                }
-            });
-        }
-        let replay = self.engine.is_active(OutputKind::ReplayBuffer);
-        let replay_on = replay || self.engine.shared.profile.lock().replay_enabled;
-        if replay_on { ui.horizontal(|ui| {
-            if ui
-                .add_sized(
-                    [w - 40.0, 26.0],
-                    egui::Button::new(if replay {
-                        "リプレイバッファ停止"
-                    } else {
-                        "リプレイバッファ開始"
-                    }),
-                )
-                .clicked()
-            {
-                self.toggle_output(OutputKind::ReplayBuffer);
-            }
-            if ui
-                .add_enabled(replay, egui::Button::new("💾"))
-                .on_hover_text("リプレイを保存")
-                .clicked()
-            {
-                self.save_replay();
-            }
-        }); }
-        // OBS order: virtual camera, studio mode, settings, exit
-        let vc = self.engine.virtualcam_active();
-        ui.horizontal(|ui| {
-            if ui
-                .add_sized([w - 30.0, 26.0], egui::Button::new(if vc { "仮想カメラ停止" } else { "仮想カメラ開始" }).selected(vc))
-                .clicked()
-            {
-                self.toggle_vcam();
-            }
-            ui.menu_button("⚙", |ui| {
-                ui.label("出力の種類");
-                let (scenes, inputs): (Vec<String>, Vec<String>) = {
-                    let c = self.engine.shared.collection.lock();
-                    (
-                        c.scenes.iter().map(|s| s.name.clone()).collect(),
-                        c.sources
-                            .iter()
-                            .filter(|s| s.kind == SourceKind::Input)
-                            .map(|s| s.name.clone())
-                            .collect(),
-                    )
-                };
-                let mut sel = obsr_win::engine::VCAM_SOURCE.lock();
-                if ui.radio(sel.is_none(), "プログラム").clicked() {
-                    *sel = None;
-                }
-                if ui.radio(sel.as_deref() == Some("\u{1}preview"), "プレビュー").clicked() {
-                    *sel = Some("\u{1}preview".into());
-                }
-                ui.menu_button("シーン", |ui| {
-                    for n in &scenes {
-                        if ui.radio(sel.as_deref() == Some(n.as_str()), n).clicked() {
-                            *sel = Some(n.clone());
-                        }
-                    }
-                });
-                ui.menu_button("ソース", |ui| {
-                    for n in &inputs {
-                        if ui.radio(sel.as_deref() == Some(n.as_str()), n).clicked() {
-                            *sel = Some(n.clone());
-                        }
-                    }
-                });
-                // persist like OBS (collection "virtual-camera")
-                let v = match sel.as_deref() {
-                    None => serde_json::json!({"type2": 0}),
-                    Some("\u{1}preview") => serde_json::json!({"type2": 1}),
-                    Some(n) if scenes.iter().any(|s| s == n) => serde_json::json!({"type2": 2, "scene": n}),
-                    Some(n) => serde_json::json!({"type2": 3, "source": n}),
-                };
-                self.engine.shared.collection.lock().extra.insert("virtual-camera".into(), v);
-            });
-        });
-        let studio = self.studio();
-        if ui
-            .add_sized([w, 26.0], egui::Button::new("スタジオモード").selected(studio))
-            .clicked()
-        {
-            self.set_studio(!studio);
-        }
-        if ui.add_sized([w, 26.0], egui::Button::new("設定")).clicked() {
-            self.open_settings();
-        }
-        if ui.add_sized([w, 26.0], egui::Button::new("終了")).clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
-
-    fn toggle_vcam(&mut self) {
-        if self.engine.virtualcam_active() {
-            self.engine.stop_virtualcam();
-        } else {
-            // first start: register the module (UAC), like OBS
-            if !obsr_win::virtualcam::module_installed() {
-                if let Err(e) = obsr_win::virtualcam::install_module() {
-                    self.msg(format!("仮想カメラをインストールできません: {e}"));
-                }
-            }
-            if let Err(e) = self.engine.start_virtualcam() {
-                self.msg(format!("仮想カメラを開始できません: {e}"));
-            }
-        }
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let st = self.engine.shared.stats.lock().clone();
-        let fmt_t = |since: Option<u64>| {
-            since.map(|s| {
-                let secs = (now_ns() - s) / 1_000_000_000;
-                format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-            })
-        };
-        ui.horizontal(|ui| {
-            if let Some((m, t)) = &self.message {
-                if t.elapsed() < Duration::from_secs(8) {
-                    ui.label(m);
-                }
-            }
-            // OBSBasicStatusBar: (right to left) kb/s, CPU + fps, REC, LIVE, dropped frames, delay
-            let now = std::time::Instant::now();
-            let cpu_t = obsr_win::engine::process_cpu_time();
-            let out = self.engine.output_stats(OutputKind::Streaming);
-            let (bytes, dropped, total) = out.unwrap_or((0, 0, 0));
-            match self.status_sample {
-                Some((t, c, b)) if now.duration_since(t).as_secs_f64() >= 1.0 => {
-                    let dt = now.duration_since(t).as_secs_f64();
-                    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
-                    self.status_cpu = cpu_t.saturating_sub(c) as f64 / 1e7 / dt / cores * 100.0;
-                    self.status_kbps = bytes.saturating_sub(b) as f64 * 8.0 / 1000.0 / dt;
-                    self.status_sample = Some((now, cpu_t, bytes));
-                }
-                None => self.status_sample = Some((now, cpu_t, bytes)),
-                _ => {}
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let streaming = out.is_some();
-                let kbps = if streaming { self.status_kbps } else { 0.0 };
-                ui.label(format!("{kbps:.0} kb/s"));
-                // stream health square (green / yellow / red by dropped %)
-                let dpct = if total > 0 { dropped as f64 * 100.0 / total as f64 } else { 0.0 };
-                let col = if !streaming {
-                    Color32::from_gray(90)
-                } else if dpct > 5.0 {
-                    Color32::from_rgb(220, 60, 60)
-                } else if dpct > 0.5 {
-                    Color32::from_rgb(220, 200, 60)
-                } else {
-                    Color32::from_rgb(70, 200, 90)
-                };
-                let (r, _) = ui.allocate_exact_size(EVec2::splat(10.0), Sense::hover());
-                ui.painter().rect_filled(r, 2.0, col);
-                ui.label(format!("CPU: {:.1}%, {:.2} fps", self.status_cpu, st.fps));
-                ui.label(format!(
-                    "REC: {}{}",
-                    fmt_t(st.recording_since).unwrap_or_else(|| "00:00:00".into()),
-                    if st.recording_paused { " (一時停止中)" } else { "" }
-                ));
-                ui.label(format!(
-                    "LIVE: {}",
-                    fmt_t(st.streaming_since).unwrap_or_else(|| "00:00:00".into())
-                ));
-                if streaming {
-                    ui.label(format!("ドロップしたフレーム {dropped} ({dpct:.1}%)"));
-                }
-                let delay = {
-                    let p = self.engine.shared.profile.lock();
-                    p.delay_enable.then_some(p.delay_sec)
-                };
-                if let (Some(d), true) = (delay, streaming) {
-                    ui.label(format!("遅延 ({d} 秒)"));
-                }
-                if st.replay_since.is_some() {
-                    ui.label("リプレイ ●");
-                }
-            });
-        });
-    }
-
     // ------------------------------------------------------------ dialogs
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        // new scene
-        if let Some(mut name) = self.new_scene.take() {
-            let mut open = true;
-            let mut done = false;
-            egui::Window::new("シーンを追加")
-                .collapsible(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label("シーンの名前を入力してください");
-                    let r = ui.text_edit_singleline(&mut name);
-                    r.request_focus();
-                    if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        done = true;
-                    }
-                });
-            if done && !name.trim().is_empty() {
-                let n = name.trim().to_string();
-                if self.engine.shared.collection.lock().source(&n).is_some() {
-                    self.msg("この名前は既に使用されています。");
-                    self.new_scene = Some(n);
-                } else {
-                    self.with_coll(|c| {
-                        c.add_scene(&n);
-                        c.current_scene = n.clone();
-                    });
-                    self.engine.transition_to(&n);
-                }
-            } else if open && !done {
-                self.new_scene = Some(name);
-            }
-        }
-        // rename
-        if let Some((old, mut new)) = self.rename.take() {
-            let mut open = true;
-            let mut done = false;
-            egui::Window::new("名前を変更")
-                .collapsible(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut new);
-                    if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        done = true;
-                    }
-                });
-            if done {
-                let ok = self.with_coll(|c| new == old || c.rename_source(&old, new.trim()));
-                if !ok {
-                    self.msg("この名前は既に使用されています。");
-                }
-            } else if open {
-                self.rename = Some((old, new));
-            }
-        }
+        self.new_scene_window(ctx);
+        self.mixer_rename_window(ctx);
+        self.item_transition_window(ctx);
         self.props_window(ctx);
         self.filters_window(ctx);
         self.name_prompt_window(ctx);
@@ -4421,6 +2544,9 @@ impl App {
                                 });
                             });
                             ui.end_row();
+                            ui.label("");
+                            ui.checkbox(&mut g.spacing_helpers, tr("Basic.Settings.General.SpacingHelpers"));
+                            ui.end_row();
                             ui.label("スタジオモード");
                             ui.vertical(|ui| {
                                 ui.checkbox(&mut g.transition_on_double_click, "ダブルクリックしたときにシーンに遷移する");
@@ -5507,7 +3633,6 @@ impl eframe::App for App {
         self.edit_tick(&ctx);
         self.view_tick(&ctx);
         self.audio_advanced_window(&ctx);
-        self.confirm_remove_window(&ctx);
         self.menu_confirm_window(&ctx);
         self.remux_window(&ctx);
         self.missing_files_window(&ctx);
@@ -5530,7 +3655,7 @@ impl eframe::App for App {
                 self.msg(format!("プロファイルを保存できません: {e}"));
             }
         }
-        self.reconnect_tick();
+        self.outputs_tick();
         // VST editor state -> filter settings (obs-vst saves the chunk)
         for (path, chunk) in obsr_win::vst::take_chunk_updates() {
             self.with_coll(|c| {
@@ -5552,13 +3677,17 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.exit_confirmed
             && self.general.confirm_on_exit
-            && (self.engine.is_active(OutputKind::Streaming)
+            && (self.streaming()
                 || self.engine.is_active(OutputKind::Recording))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm = Some(None);
+            let (t, x) = (tr("ConfirmExit.Title"), tr("ConfirmExit.Text"));
+            if self.boxes.is_empty() {
+                self.ask(t, x, vec![(tr("Yes"), outputs::Act::Exit), (tr("No"), outputs::Act::None)]);
+            }
         }
-        self.confirm_window(&ctx);
+        self.message_boxes(&ctx);
+        self.vcam_window(&ctx);
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         if self.view.status_bar {
             egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -5587,32 +3716,6 @@ impl eframe::App for App {
         self.save_now();
         if let Some(d) = &self.layout {
             dockarea::save(d);
-        }
-    }
-}
-
-/// egui's default fonts have no Japanese glyphs; use the system's.
-fn install_japanese_font(ctx: &egui::Context) {
-    let dir =
-        std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
-            .join("Fonts");
-    for f in ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"] {
-        if let Ok(bytes) = std::fs::read(dir.join(f)) {
-            ctx.add_font(egui::epaint::text::FontInsert::new(
-                "jp",
-                egui::FontData::from_owned(bytes),
-                vec![
-                    egui::epaint::text::InsertFontFamily {
-                        family: egui::FontFamily::Proportional,
-                        priority: egui::epaint::text::FontPriority::Lowest,
-                    },
-                    egui::epaint::text::InsertFontFamily {
-                        family: egui::FontFamily::Monospace,
-                        priority: egui::epaint::text::FontPriority::Lowest,
-                    },
-                ],
-            ));
-            return;
         }
     }
 }

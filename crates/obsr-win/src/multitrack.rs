@@ -2,6 +2,7 @@
 //! and MultitrackVideoOutput::PrepareStreaming): ask the service for the
 //! track layout, then hand the tracks to the in-process encoder.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::ffmpeg_out::MultitrackVideo;
 use obsr_core::golive::{self, Status};
 use obsr_core::profile::Profile;
@@ -125,7 +126,22 @@ fn strip_html(s: &str) -> String {
 }
 
 /// None when Enhanced Broadcasting is off or not offered for the service.
+/// The user chose to stream without multitrack video this time.
+pub static SKIP_ONCE: AtomicBool = AtomicBool::new(false);
+/// The user accepted the service's warning.
+pub static ACCEPT_WARNING: AtomicBool = AtomicBool::new(false);
+
 pub fn prepare(p: &Profile) -> Result<Option<Prepared>, String> {
+    if SKIP_ONCE.swap(false, Ordering::Relaxed) {
+        return Ok(None);
+    }
+    prepare_inner(p, ACCEPT_WARNING.swap(false, Ordering::Relaxed)).map_err(|e| {
+        // the frontend offers to go on
+        if e.starts_with('\u{1}') { e } else { format!("\u{1}multitrack:{e}") }
+    })
+}
+
+fn prepare_inner(p: &Profile, accept: bool) -> Result<Option<Prepared>, String> {
     let m = &p.multitrack;
     if !m.enabled || p.stream_service_type == "whip_custom" || p.stream_server.starts_with("srt") {
         return Ok(None);
@@ -173,6 +189,7 @@ pub fn prepare(p: &Profile) -> Result<Option<Prepared>, String> {
     match &cfg.status {
         Some(Status::Error(h)) => return Err(strip_html(h)),
         Some(Status::Warning(h)) if cfg.video.is_empty() => return Err(strip_html(h)),
+        Some(Status::Warning(h)) if !accept => return Err(format!("\u{1}warning:{}", strip_html(h))),
         Some(Status::Warning(h)) => log::warn!("{name}: {}", strip_html(h)),
         _ => {}
     }

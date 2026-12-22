@@ -2,7 +2,9 @@
 //! filters and transforms, item order, preview lock and scaling, and the
 //! Advanced Audio Properties dialog.
 
+use super::outputs::Act;
 use super::App;
+use obsr_core::locale::{tr, trf};
 use eframe::egui;
 use obsr_core::scene::{Align, BoundsType, Crop};
 use obsr_core::{math::Vec2, SceneCollection, SceneItem, SourceKind};
@@ -29,15 +31,12 @@ pub struct EditState {
     /// copied scene items: (source, item)
     pub(super) copied: Vec<(String, SceneItem)>,
     pub(super) copied_filters: Option<String>,
-    copied_transform: Option<SceneItem>,
+    pub(super) copied_transform: Option<SceneItem>,
     pub preview_locked: bool,
     /// 「プレビューを有効化」 off
     pub preview_disabled: bool,
-    pub preview_scale: PreviewScale,
-    /// preview scroll offset in canvas pixels (non-window scaling)
-    pub preview_pan: egui::Vec2,
+    pub scaling: super::preview::Scaling,
     pub audio_open: bool,
-    confirm_remove: Option<(i64, String)>,
     audio_active_only: bool,
     audio_percent: bool,
 }
@@ -93,12 +92,12 @@ fn describe(old: &str, new: &str) -> String {
     let (sa, sb) = (names(&a), names(&b));
     if let Some((n, _)) = sb.iter().find(|(n, _)| !sa.iter().any(|(m, _)| m == n)) {
         if sa.len() == sb.len() {
-            return format!("'{n}' の名前を変更");
+            return trf("Undo.Rename", &[n]);
         }
-        return format!("'{n}' を追加");
+        return trf("Undo.Add", &[n]);
     }
     if let Some((n, _)) = sa.iter().find(|(n, _)| !sb.iter().any(|(m, _)| m == n)) {
-        return format!("'{n}' の削除");
+        return trf("Undo.Delete", &[n]);
     }
     for (n, x) in &sb {
         let Some((_, y)) = sa.iter().find(|(m, _)| m == n) else {
@@ -109,15 +108,15 @@ fn describe(old: &str, new: &str) -> String {
         }
         let f = |k: &str| x.get(k) != y.get(k);
         if f("filters") {
-            return format!("'{n}' のフィルタ変更");
+            return trf("Undo.Filters", &[n]);
         }
         if f("settings") {
             if x.get("id").and_then(|v| v.as_str()) == Some("scene")
                 || x.get("id").and_then(|v| v.as_str()) == Some("group")
             {
-                return format!("'{n}' のソース変換");
+                return scene_change(x, y);
             }
-            return format!("'{n}' のプロパティ変更");
+            return trf("Undo.Properties", &[n]);
         }
         if f("volume")
             || f("muted")
@@ -132,6 +131,49 @@ fn describe(old: &str, new: &str) -> String {
         return format!("'{n}' の変更");
     }
     "変更".into()
+}
+
+/// What changed in a scene or group (new, old source data).
+fn scene_change(new: &Value, old: &Value) -> String {
+    let scene = new["name"].as_str().unwrap_or("");
+    let items = |v: &Value| v["settings"]["items"].as_array().cloned().unwrap_or_default();
+    let (a, b) = (items(old), items(new));
+    let find = |l: &[Value], i: &Value| l.iter().find(|x| x["id"] == i["id"]).cloned();
+    let name = |i: &Value| i["name"].as_str().unwrap_or("").to_string();
+    if let Some(i) = b.iter().find(|i| find(&a, i).is_none()) {
+        return trf("Undo.Add", &[&name(i)]);
+    }
+    let gone: Vec<&Value> = a.iter().filter(|i| find(&b, i).is_none()).collect();
+    match gone.len() {
+        0 => {}
+        1 => return trf("Undo.Delete", &[&name(gone[0])]),
+        n => return trf("Undo.Sources.Multi", &[&n]),
+    }
+    let ids = |l: &[Value]| l.iter().map(|i| i["id"].as_i64()).collect::<Vec<_>>();
+    if ids(&a) != ids(&b) {
+        return trf("Undo.ReorderSources", &[&scene]);
+    }
+    for i in &b {
+        let Some(o) = find(&a, i).filter(|o| o != i) else { continue };
+        let n = name(i);
+        let diff = |k: &str| i[k] != o[k];
+        return if diff("visible") {
+            trf(if i["visible"] == true { "Undo.ShowSceneItem" } else { "Undo.HideSceneItem" }, &[&n, &scene])
+        } else if diff("scale_filter") {
+            trf("Undo.ScaleFiltering", &[&n, &scene])
+        } else if diff("blend_type") {
+            trf("Undo.BlendingMode", &[&n, &scene])
+        } else if diff("blend_method") {
+            trf("Undo.BlendingMethod", &[&n, &scene])
+        } else if diff("show_transition") {
+            trf("Undo.ShowTransition", &[&n])
+        } else if diff("hide_transition") {
+            trf("Undo.HideTransition", &[&n])
+        } else {
+            trf("Undo.Transform", &[&n])
+        };
+    }
+    trf("Undo.Transform", &[&scene])
 }
 
 fn restore(c: &mut SceneCollection, snap: &str) {
@@ -277,21 +319,14 @@ impl App {
                 order,
             )
         });
-        if let (Some(how), Some(id)) = (order, self.selected_item) {
-            self.with_coll(|c| {
-                let cur = c.current_scene.clone();
-                order_item(c, &cur, id, how as u8);
-            });
+        if let Some(how) = order {
+            self.order_selected(how as u8);
         }
         if del {
-            if let Some(id) = self.selected_item {
-                self.ask_remove_item(id);
-            }
+            self.ask_remove_items();
         }
         if f2 {
-            if let Some(n) = self.selected_source_name() {
-                self.rename = Some((n.clone(), n));
-            }
+            self.rename_selected();
         }
         if z {
             self.undo();
@@ -329,7 +364,7 @@ impl App {
         self.with_coll(|c| restore(c, &snap));
         self.edit.committed = Some(snapshot(&self.engine.shared.collection.lock()));
         self.edit.redo.push((label, cur));
-        self.selected_item = None;
+        self.sel.clear();
     }
 
     pub(super) fn redo(&mut self) {
@@ -341,7 +376,7 @@ impl App {
         self.with_coll(|c| restore(c, &snap));
         self.edit.committed = Some(snapshot(&self.engine.shared.collection.lock()));
         self.edit.undo.push((label, cur));
-        self.selected_item = None;
+        self.sel.clear();
     }
 
     /// Reset history (scene collection switched / loaded).
@@ -353,20 +388,21 @@ impl App {
     }
 
     fn selected(&self) -> Option<(String, SceneItem)> {
-        let id = self.selected_item?;
-        let c = self.engine.shared.collection.lock();
-        let it = c
-            .scene(&c.current_scene)?
-            .items
-            .iter()
-            .find(|i| i.id == id)?
-            .clone();
+        let it = self.item(&self.prim()?)?;
         Some((it.source.clone(), it))
     }
 
+    /// on_actionCopySource_triggered: all selected items, bottom one first
     pub(super) fn copy_items(&mut self) {
-        if let Some(s) = self.selected() {
-            self.edit.copied = vec![s];
+        let c = self.engine.shared.collection.lock();
+        let v: Vec<_> = obsr_core::editing::nodes(&c, &c.current_scene)
+            .into_iter()
+            .filter(|n| self.sel.contains(&n.key))
+            .map(|n| (n.item.source.clone(), n.item))
+            .collect();
+        drop(c);
+        if !v.is_empty() {
+            self.edit.copied = v;
         }
     }
 
@@ -381,7 +417,7 @@ impl App {
                 src.clone()
             });
         }
-        let mut last = None;
+        let mut new = Vec::new();
         self.with_coll(|c| {
             let cur = c.current_scene.clone();
             for ((src, item), name) in copied.iter().zip(names) {
@@ -409,12 +445,14 @@ impl App {
                     it.visible = item.visible;
                     it.scale_filter = item.scale_filter;
                     it.blend = item.blend;
-                    last = Some(it.id);
+                    it.locked = item.locked;
+                    it.extra = item.extra.clone();
+                    new.push((cur.clone(), it.id));
                 }
             }
         });
-        if last.is_some() {
-            self.selected_item = last;
+        if !new.is_empty() {
+            self.sel = new;
         }
     }
 
@@ -462,29 +500,22 @@ impl App {
         });
     }
 
-    fn edit_item(&mut self, f: impl Fn(&mut SceneItem, Vec2, Vec2)) {
-        let Some(id) = self.selected_item else { return };
+    /// Change every selected item that isn't locked.
+    fn edit_items(&mut self, f: impl Fn(&mut SceneItem, Vec2, Vec2)) {
         let canvas = {
             let p = self.engine.shared.profile.lock();
             Vec2::new(p.base_width as f32, p.base_height as f32)
         };
-        let size = self
-            .selected()
-            .map(|(s, _)| {
-                let (w, h) = obsr_win::engine::source_size_of(&self.engine.shared, &s);
-                Vec2::new(w as f32, h as f32)
-            })
-            .unwrap_or(canvas);
-        self.with_coll(|c| {
-            let cur = c.current_scene.clone();
-            if let Some(it) = c.scene_mut(&cur).and_then(|s| s.item_mut(id)) {
-                if it.locked {
-                    return;
+        for k in self.sel.clone() {
+            let Some(it) = self.item(&k) else { continue };
+            let (w, h) = obsr_win::engine::source_size_of(&self.engine.shared, &it.source);
+            self.with_item(&k, |it| {
+                if !it.locked {
+                    f(it, canvas, Vec2::new(w as f32, h as f32));
+                    it.last_width = u32::MAX;
                 }
-                f(it, canvas, size);
-                it.last_width = u32::MAX;
-            }
-        });
+            });
+        }
     }
 
     /// Item's on-canvas size (bounds or scaled source).
@@ -537,170 +568,89 @@ impl App {
         }
     }
 
-    /// "削除の確認" before removing a scene item (OBSBasic::on_actionRemoveSource_triggered).
-    pub(super) fn ask_remove_item(&mut self, id: i64) {
-        let name = {
-            let c = self.engine.shared.collection.lock();
-            c.scene(&c.current_scene)
-                .and_then(|s| s.items.iter().find(|i| i.id == id))
-                .map(|i| i.source.clone())
+    /// on_actionRemoveSource_triggered / removeSelectedSceneItems
+    pub(super) fn ask_remove_items(&mut self) {
+        let n = self.sel.iter().filter(|k| self.item(k).is_some()).count();
+        let text = match (n, self.selected_source_name()) {
+            (1, Some(name)) => trf("ConfirmRemove.Text", &[&name]),
+            (0, _) | (_, None) => return,
+            _ => trf("ConfirmRemove.TextMultiple", &[&n]),
         };
-        if let Some(n) = name {
-            self.edit.confirm_remove = Some((id, n));
-        }
+        self.ask(tr("ConfirmRemove.Title"), &text, vec![(tr("Yes"), Act::RemoveItems), (tr("No"), Act::None)]);
     }
 
-    pub(super) fn confirm_remove_window(&mut self, ctx: &egui::Context) {
-        let Some((id, name)) = self.edit.confirm_remove.clone() else {
-            return;
-        };
-        let mut done = None;
-        egui::Window::new("削除の確認")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!("'{name}' を削除してもよろしいですか？"));
-                ui.horizontal(|ui| {
-                    if ui.button("はい").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        done = Some(true);
+    pub(super) fn remove_items_now(&mut self) {
+        let sel = std::mem::take(&mut self.sel);
+        self.with_coll(|c| {
+            for (from, id) in &sel {
+                let group = c.scene(from).and_then(|s| s.items.iter().find(|i| i.id == *id)).map(|i| i.source.clone());
+                if let Some(s) = c.scene_mut(from) {
+                    s.remove(*id);
+                }
+                // a group goes away with its last item
+                if let Some(g) = group.filter(|g| c.source(g).is_some_and(|s| s.kind == SourceKind::Group)) {
+                    if !c.scenes.iter().any(|s| s.items.iter().any(|i| i.source == g)) {
+                        c.scenes.retain(|s| s.name != g);
+                        c.sources.retain(|s| s.name != g);
                     }
-                    if ui.button("いいえ").clicked()
-                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
-                        done = Some(false);
-                    }
-                });
-            });
-        if let Some(yes) = done {
-            if yes {
-                self.with_coll(|c| {
-                    let cur = c.current_scene.clone();
-                    if let Some(s) = c.scene_mut(&cur) {
-                        s.remove(id);
-                    }
-                });
-                if self.selected_item == Some(id) {
-                    self.selected_item = None;
                 }
             }
-            self.edit.confirm_remove = None;
-        }
+        });
     }
 
     /// The Edit menu, in OBS' order.
     pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui) {
-        let sc = |s: &str| egui::Button::new(s.to_string());
-        let undo_label = match self.edit.undo.last() {
-            Some((l, _)) if !l.is_empty() => format!("元に戻す {l}"),
-            _ => "元に戻す".into(),
+        let on = |b: bool, l: String, key: &str| (b, egui::Button::new(l).shortcut_text(key.to_string()));
+        let undo = match self.edit.undo.last() {
+            Some((l, _)) if !l.is_empty() => trf("Undo.Item.Undo", &[&l]),
+            _ => tr("Undo.Undo").into(),
         };
-        let redo_label = match self.edit.redo.last() {
-            Some((l, _)) if !l.is_empty() => format!("やり直し {l}"),
-            _ => "やり直し".into(),
+        let redo = match self.edit.redo.last() {
+            Some((l, _)) if !l.is_empty() => trf("Undo.Item.Redo", &[&l]),
+            _ => tr("Undo.Redo").into(),
         };
-        if ui
-            .add_enabled(
-                !self.edit.undo.is_empty() || self.edit.pending.is_some(),
-                sc(&undo_label).shortcut_text("Ctrl+Z"),
-            )
-            .clicked()
-        {
+        let (e, b) = on(!self.edit.undo.is_empty() || self.edit.pending.is_some(), undo, "Ctrl+Z");
+        if ui.add_enabled(e, b).clicked() {
             self.undo();
             ui.close();
         }
-        if ui
-            .add_enabled(
-                !self.edit.redo.is_empty(),
-                sc(&redo_label).shortcut_text("Ctrl+Y"),
-            )
-            .clicked()
-        {
+        let (e, b) = on(!self.edit.redo.is_empty(), redo, "Ctrl+Y");
+        if ui.add_enabled(e, b).clicked() {
             self.redo();
             ui.close();
         }
         ui.separator();
-        let has_sel = self.selected_item.is_some();
-        if ui
-            .add_enabled(has_sel, sc("コピー").shortcut_text("Ctrl+C"))
-            .clicked()
-        {
+        let has_sel = self.prim().is_some();
+        let (e, b) = on(has_sel, tr("Copy").into(), "Ctrl+C");
+        if ui.add_enabled(e, b).clicked() {
             self.copy_items();
             ui.close();
         }
-        let can_paste = !self.edit.copied.is_empty();
-        if ui
-            .add_enabled(can_paste, sc("貼り付け (参照)").shortcut_text("Ctrl+V"))
-            .clicked()
-        {
-            self.paste_items(false);
-            ui.close();
-        }
-        if ui.add_enabled(can_paste, sc("貼り付け (複製)")).clicked() {
-            self.paste_items(true);
-            ui.close();
-        }
+        self.paste_entries(ui);
         ui.separator();
-        if ui.add_enabled(true, sc("フィルタをコピー")).clicked() {
-            self.edit.copied_filters = self.target_source();
+        let filters = self.selected_source_name().filter(|n| self.engine.shared.collection.lock().source(n).is_some_and(|s| !s.filters.is_empty()));
+        if ui.add_enabled(filters.is_some(), egui::Button::new(tr("Copy.Filters"))).clicked() {
+            self.edit.copied_filters = filters;
             ui.close();
         }
-        if ui
-            .add_enabled(self.edit.copied_filters.is_some(), sc("フィルタを貼り付け"))
-            .clicked()
-        {
+        if ui.add_enabled(self.edit.copied_filters.is_some() && has_sel, egui::Button::new(tr("Paste.Filters"))).clicked() {
             self.paste_filters();
             ui.close();
         }
         ui.separator();
         ui.add_enabled_ui(has_sel, |ui| {
-            ui.menu_button("変換", |ui| self.transform_menu(ui));
-            ui.menu_button("順序", |ui| self.order_menu(ui));
+            ui.menu_button(tr("Basic.MainMenu.Edit.Transform"), |ui| self.transform_menu(ui));
+            ui.menu_button(tr("Basic.MainMenu.Edit.Order"), |ui| self.order_menu(ui));
         });
-        ui.separator();
+        ui.menu_button(tr("Basic.MainMenu.Edit.Scale"), |ui| self.scaling_menu(ui));
         let mut locked = self.edit.preview_locked;
-        if ui.checkbox(&mut locked, "プレビューをロック(L)").clicked() {
+        if ui.checkbox(&mut locked, tr("Basic.MainMenu.Edit.LockPreview")).clicked() {
             self.set_preview_locked(locked);
             ui.close();
         }
-        ui.menu_button("プレビュースケーリング(S)", |ui| {
-            self.scaling_menu(ui)
-        });
         ui.separator();
-        if ui.button("オーディオの詳細プロパティ").clicked() {
+        if ui.button(tr("Basic.MainMenu.Edit.AdvAudio")).clicked() {
             self.edit.audio_open = true;
-            ui.close();
-        }
-    }
-
-    /// Preview context menu head (enable / lock / scaling / projector / screenshot).
-    pub(super) fn preview_menu(&mut self, ui: &mut egui::Ui) {
-        let mut en = !self.edit.preview_disabled;
-        if ui.checkbox(&mut en, "プレビュー有効化").clicked() {
-            self.edit.preview_disabled = !en;
-            ui.close();
-        }
-        let mut locked = self.edit.preview_locked;
-        if ui.checkbox(&mut locked, "プレビューをロック(L)").clicked() {
-            self.set_preview_locked(locked);
-            ui.close();
-        }
-        ui.menu_button("プレビュースケーリング(S)", |ui| {
-            self.scaling_menu(ui)
-        });
-        if let Some(m) = super::view::monitor_menu(ui, "全画面プロジェクター (プレビュー)")
-        {
-            self.open_fullscreen_projector(false, m);
-        }
-        if ui.button("ウィンドウプロジェクター (プレビュー)").clicked() {
-            self.projectors.push((self.next_projector, false));
-            self.next_projector += 1;
-            ui.close();
-        }
-        if ui.button("スクリーンショット (プレビュー)").clicked() {
-            let p = self.engine.save_screenshot(None);
-            self.msg(format!("スクリーンショットが '{}' に保存されました", p.display()));
             ui.close();
         }
     }
@@ -718,77 +668,71 @@ impl App {
     }
 
     pub(super) fn scaling_menu(&mut self, ui: &mut egui::Ui) {
-        let (bw, bh, ow, oh) = {
-            let p = self.engine.shared.profile.lock();
-            (p.base_width, p.base_height, p.output_width, p.output_height)
-        };
-        for (m, l) in [
-            (PreviewScale::Window, "ウィンドウに合わせて拡大縮小".to_string()),
-            (PreviewScale::Canvas, format!("基本(キャンバス) ({bw}x{bh})")),
-            (
-                PreviewScale::Output,
-                format!("出力(スケーリング) ({ow}x{oh})"),
-            ),
-        ] {
-            if ui.radio(self.edit.preview_scale == m, l).clicked() {
-                self.edit.preview_scale = m;
-                self.edit.preview_pan = egui::Vec2::ZERO;
-                let mut c = self.engine.shared.collection.lock();
-                c.extra
-                    .insert("scaling_enabled".into(), (m != PreviewScale::Window).into());
-                c.extra.insert(
-                    "scaling_level".into(),
-                    (if m == PreviewScale::Output { 1 } else { 0 }).into(),
-                );
-                drop(c);
-                self.dirty = true;
+        for (m, l, on) in self.scalings() {
+            if ui.radio(on, l).clicked() {
+                self.set_scaling(m);
                 ui.close();
             }
         }
+        ui.separator();
+        for (l, by) in [("Basic.MainMenu.Edit.Scale.ZoomIn", 1), ("Basic.MainMenu.Edit.Scale.ZoomOut", -1)] {
+            if ui.button(tr(l)).clicked() {
+                self.zoom(by);
+                ui.close();
+            }
+        }
+        if ui.add_enabled(self.edit.scaling.fixed, egui::Button::new(tr("Basic.MainMenu.Edit.Scale.ResetZoom"))).clicked() {
+            self.reset_zoom();
+            ui.close();
+        }
+    }
+
+    pub(super) fn reset_transform(&mut self) {
+        self.edit_items(|it, _, _| {
+            it.pos = Vec2::ZERO;
+            it.scale = Vec2::ONE;
+            it.rot = 0.0;
+            it.crop = Crop::default();
+            it.bounds_type = BoundsType::None;
+            it.align = Align::TOP_LEFT;
+            it.crop_to_bounds = false;
+        });
     }
 
     /// Edit > Transform (also the source context menu's "変換").
     pub(super) fn transform_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("変換の編集(E)...").clicked() {
-            self.transform_edit = self.selected_item;
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.EditTransform")).clicked() {
+            self.transform_edit = true;
             ui.close();
         }
-        if ui.button("変換をコピー").clicked() {
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.CopyTransform")).clicked() {
             self.edit.copied_transform = self.selected().map(|(_, i)| i);
             ui.close();
         }
         if ui
             .add_enabled(
                 self.edit.copied_transform.is_some(),
-                egui::Button::new("変換を貼り付け"),
+                egui::Button::new(tr("Basic.MainMenu.Edit.Transform.PasteTransform")),
             )
             .clicked()
         {
             if let Some(t) = self.edit.copied_transform.clone() {
-                self.edit_item(move |it, _, _| copy_transform_fields(it, &t));
+                self.edit_items(move |it, _, _| copy_transform_fields(it, &t));
             }
             ui.close();
         }
-        if ui.button("変換をリセット(R)").clicked() {
-            self.edit_item(|it, _, _| {
-                it.pos = Vec2::ZERO;
-                it.scale = Vec2::ONE;
-                it.rot = 0.0;
-                it.crop = Crop::default();
-                it.bounds_type = BoundsType::None;
-                it.align = Align::TOP_LEFT;
-                it.crop_to_bounds = false;
-            });
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.ResetTransform")).clicked() {
+            self.reset_transform();
             ui.close();
         }
         ui.separator();
         for (l, d) in [
-            ("時計回りに 90 度回転", 90.0f32),
-            ("反時計回りに 90 度回転", 270.0),
-            ("180 度回転", 180.0),
+            (tr("Basic.MainMenu.Edit.Transform.Rotate90CW"), 90.0f32),
+            (tr("Basic.MainMenu.Edit.Transform.Rotate90CCW"), 270.0),
+            (tr("Basic.MainMenu.Edit.Transform.Rotate180"), 180.0),
         ] {
             if ui.button(l).clicked() {
-                self.edit_item(move |it, _, size| {
+                self.edit_items(move |it, _, size| {
                     // rotate around the item's center (OBS rotates about the center)
                     let e = Self::item_extent(it, size);
                     let old = it.align;
@@ -823,17 +767,17 @@ impl App {
             }
         }
         ui.separator();
-        if ui.button("水平反転(H)").clicked() {
-            self.edit_item(|it, _, _| it.scale.x = -it.scale.x);
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.FlipHorizontal")).clicked() {
+            self.edit_items(|it, _, _| it.scale.x = -it.scale.x);
             ui.close();
         }
-        if ui.button("垂直反転(V)").clicked() {
-            self.edit_item(|it, _, _| it.scale.y = -it.scale.y);
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.FlipVertical")).clicked() {
+            self.edit_items(|it, _, _| it.scale.y = -it.scale.y);
             ui.close();
         }
         ui.separator();
-        if ui.button("画面に合わせる(F)").clicked() {
-            self.edit_item(|it, canvas, _| {
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.FitToScreen")).clicked() {
+            self.edit_items(|it, canvas, _| {
                 it.bounds_type = BoundsType::ScaleInner;
                 it.bounds_align = Align(Align::CENTER);
                 it.bounds = canvas;
@@ -843,8 +787,8 @@ impl App {
             });
             ui.close();
         }
-        if ui.button("画面に引き延ばして置く(S)").clicked() {
-            self.edit_item(|it, canvas, _| {
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.StretchToScreen")).clicked() {
+            self.edit_items(|it, canvas, _| {
                 it.bounds_type = BoundsType::Stretch;
                 it.bounds_align = Align(Align::CENTER);
                 it.bounds = canvas;
@@ -854,33 +798,32 @@ impl App {
             });
             ui.close();
         }
-        if ui.button("画面中央に置く(C)").clicked() {
-            self.edit_item(|it, canvas, size| Self::center(it, canvas, size, true, true));
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.CenterToScreen")).clicked() {
+            self.edit_items(|it, canvas, size| Self::center(it, canvas, size, true, true));
             ui.close();
         }
-        if ui.button("垂直方向に中央揃え").clicked() {
-            self.edit_item(|it, canvas, size| Self::center(it, canvas, size, false, true));
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.VerticalCenter")).clicked() {
+            self.edit_items(|it, canvas, size| Self::center(it, canvas, size, false, true));
             ui.close();
         }
-        if ui.button("水平方向に中央揃え").clicked() {
-            self.edit_item(|it, canvas, size| Self::center(it, canvas, size, true, false));
+        if ui.button(tr("Basic.MainMenu.Edit.Transform.HorizontalCenter")).clicked() {
+            self.edit_items(|it, canvas, size| Self::center(it, canvas, size, true, false));
             ui.close();
         }
     }
 
     pub(super) fn order_menu(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.selected_item else { return };
         for (l, how, key) in [
-            ("上へ移動", 0u8, "Ctrl+Up"),
-            ("下へ移動", 1, "Ctrl+Down"),
-            ("最上部に移動(T)", 2, "Ctrl+Home"),
-            ("最下部に移動(B)", 3, "Ctrl+End"),
+            ("Basic.MainMenu.Edit.Order.MoveUp", 0u8, "Ctrl+Up"),
+            ("Basic.MainMenu.Edit.Order.MoveDown", 1, "Ctrl+Down"),
+            ("Basic.MainMenu.Edit.Order.MoveToTop", 2, "Ctrl+Home"),
+            ("Basic.MainMenu.Edit.Order.MoveToBottom", 3, "Ctrl+End"),
         ] {
-            if ui.add(egui::Button::new(l).shortcut_text(key)).clicked() {
-                self.with_coll(|c| {
-                    let cur = c.current_scene.clone();
-                    order_item(c, &cur, id, how);
-                });
+            if how == 2 {
+                ui.separator();
+            }
+            if ui.add(egui::Button::new(tr(l)).shortcut_text(key)).clicked() {
+                self.order_selected(how);
                 ui.close();
             }
         }

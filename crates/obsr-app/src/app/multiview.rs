@@ -215,7 +215,7 @@ impl App {
         );
         if let Some((name, dbl)) = clicked.filter(|_| self.general.multiview_mouse_switch) {
             self.with_coll(|c| c.current_scene = name.clone());
-            self.selected_item = None;
+            self.sel.clear();
             if !studio || dbl {
                 self.engine.transition_to(&name);
             }

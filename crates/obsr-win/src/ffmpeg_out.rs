@@ -579,6 +579,10 @@ pub struct FfmpegOutput {
     interleave: parking_lot::Mutex<Vec<u8>>,
     channels: usize,
     failed: AtomicBool,
+    /// the in-process encoder reported the error
+    native_failed: AtomicBool,
+    /// ffmpeg's error output (newest last)
+    log_lines: Arc<parking_lot::Mutex<Vec<String>>>,
     gpu_failed: Arc<AtomicBool>,
     /// Recording pause (obs_output_pause): data is dropped while paused, so
     /// the file continues seamlessly after resume.
@@ -700,9 +704,10 @@ impl FfmpegOutput {
                     }
                     log::warn!("ffmpeg: {line}");
                     let mut l = ll.lock();
-                    if l.len() < 20 {
-                        l.push(line);
+                    if l.len() >= 20 {
+                        l.remove(0);
                     }
+                    l.push(line);
                 }
             });
         }
@@ -757,6 +762,8 @@ impl FfmpegOutput {
             tracks: tracks.iter().map(|t| t.0).collect(),
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
+            native_failed: AtomicBool::new(false),
+            log_lines,
             failed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             frames_written: AtomicU64::new(0),
@@ -875,6 +882,8 @@ impl FfmpegOutput {
             tracks: vec![cfg.tracks()[0].0],
             interleave: parking_lot::Mutex::new(Vec::new()),
             channels: cfg.channels,
+            native_failed: AtomicBool::new(false),
+            log_lines: Default::default(),
             failed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             frames_written: AtomicU64::new(0),
@@ -906,6 +915,33 @@ impl FfmpegOutput {
         self.frames_written.load(Ordering::Relaxed)
     }
 
+    /// Why the output failed: stop code and the last error text.
+    pub fn stop_reason(&self) -> (obsr_core::StopCode, String) {
+        use obsr_core::StopCode as C;
+        if let Some(e) = self.rtmp.as_ref().and_then(|r| r.error.lock().clone()) {
+            return e;
+        }
+        let err = self.log_lines.lock().last().cloned().unwrap_or_default();
+        if self.gpu_failed.load(Ordering::Relaxed) || self.native_failed.load(Ordering::Relaxed) {
+            return (C::EncodeError, err);
+        }
+        let low = err.to_lowercase();
+        let code = if low.contains("no space left") {
+            C::NoSpace
+        } else if low.contains("error while opening encoder") || low.contains("error initializing output") {
+            C::EncodeError
+        } else if low.contains("could not find tag for codec") || low.contains("not currently supported in container") {
+            C::Unsupported
+        } else if low.contains("connection refused") || low.contains("failed to resolve") || low.contains("timed out") {
+            C::ConnectFailed
+        } else if self.progress.total_size.load(Ordering::Relaxed) > 0 {
+            C::Disconnected
+        } else {
+            C::Error
+        };
+        (code, err)
+    }
+
     pub fn failed(&self) -> bool {
         self.gpu_failed.load(Ordering::Relaxed)
             || self.failed.load(Ordering::Relaxed)
@@ -926,6 +962,8 @@ impl FfmpegOutput {
             let mut n = n.lock();
             if let Err(e) = n.video(planes) {
                 log::warn!("native video: {e}");
+                self.log_lines.lock().push(e.to_string());
+                self.native_failed.store(true, Ordering::Relaxed);
                 self.failed.store(true, Ordering::Relaxed);
             }
             self.progress.total_size.store(n.bytes, Ordering::Relaxed);
@@ -965,6 +1003,8 @@ impl FfmpegOutput {
             let mut n = n.lock();
             if let Err(e) = n.audio(planar) {
                 log::warn!("native audio: {e}");
+                self.log_lines.lock().push(e.to_string());
+                self.native_failed.store(true, Ordering::Relaxed);
                 self.failed.store(true, Ordering::Relaxed);
             }
             self.progress.total_size.store(n.bytes, Ordering::Relaxed);

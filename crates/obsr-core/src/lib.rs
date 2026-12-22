@@ -28,6 +28,7 @@ pub mod audio_filters;
 pub mod autoconfig;
 pub mod caption;
 pub mod collection;
+pub mod editing;
 pub mod color;
 pub mod flv;
 pub mod hotkey;
@@ -60,3 +61,16 @@ pub use math::{Affine2, Vec2};
 pub use scene::{Align, BoundsType, Crop, Scene, SceneItem};
 pub use source::{Source, SourceKind};
 pub use video_io::{VideoFormat, VideoFrame, VideoOutput, VideoOutputInfo};
+
+/// obs_output_stop codes shown to the user (OBS_OUTPUT_*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCode {
+    BadPath,
+    ConnectFailed,
+    InvalidStream,
+    Error,
+    Disconnected,
+    Unsupported,
+    NoSpace,
+    EncodeError,
+}
