@@ -3,6 +3,7 @@
 //! fullscreen projectors on a chosen monitor.
 
 use super::App;
+use obsr_core::locale::tr;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -205,26 +206,6 @@ impl App {
     }
 }
 
-/// Icon per source type (OBS' source icons in the sources list / context bar).
-pub fn source_icon(id: &str) -> &'static str {
-    match id {
-        "scene" => "🎬",
-        "group" => "📁",
-        "monitor_capture" => "🖥",
-        "window_capture" => "▭",
-        "game_capture" => "🎮",
-        "dshow_input" => "📷",
-        "wasapi_input_capture" => "🎤",
-        "wasapi_output_capture" | "wasapi_process_output_capture" => "🔊",
-        "image_source" | "slideshow" | "slideshow_v2" => "🖼",
-        "color_source" | "color_source_v3" => "🎨",
-        "browser_source" => "🌐",
-        "ffmpeg_source" | "vlc_source" => "🎞",
-        x if x.starts_with("text_") => "🔤",
-        _ => "❔",
-    }
-}
-
 impl App {
     /// ソースツールバー (OBSBasic context bar / source-toolbar/*): type-specific
     /// quick controls for the selected source plus Properties / Filters.
@@ -243,7 +224,7 @@ impl App {
             let mut set: Vec<(String, serde_json::Value)> = Vec::new();
             ui.horizontal(|ui| {
                 if self.view.source_icons {
-                    ui.label(source_icon(&id));
+                    ui.add(super::icons::image(ui.ctx(), super::icons::source(&id), 16.0));
                 }
                 ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate());
                 ui.separator();
@@ -478,10 +459,10 @@ impl App {
                     _ => {}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("フィルタ").clicked() {
+                    if ui.add(egui::Button::image_and_text(super::icons::image(ui.ctx(), "filter", 16.0), tr("Filters"))).clicked() {
                         self.filters_for = Some((name.clone(), 0));
                     }
-                    if ui.button("⚙ プロパティ").clicked() {
+                    if ui.add(egui::Button::image_and_text(super::icons::image(ui.ctx(), "cogs", 16.0), tr("Properties"))).clicked() {
                         self.open_props(&name);
                     }
                 });

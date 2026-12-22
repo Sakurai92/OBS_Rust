@@ -508,7 +508,7 @@ impl App {
                         let mut remove = None;
                         for (i, (inp, out, st)) in self.remux.rows.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                if !self.remux.running && ui.small_button("✖").clicked() {
+                                if !self.remux.running && super::icons::button(ui, "entry-clear", "").clicked() {
                                     remove = Some(i);
                                 }
                                 ui.label(inp.display().to_string());

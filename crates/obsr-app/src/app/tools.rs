@@ -333,7 +333,7 @@ impl App {
                     for (i, (t, s)) in self.tools.switches.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(format!("「{t}」 → {s}"));
-                            if ui.small_button("🗑").clicked() {
+                            if super::icons::button(ui, "trash", "").clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -351,7 +351,7 @@ impl App {
                                     ui.selectable_value(&mut self.tools.new_scene, s.clone(), s);
                                 }
                             });
-                        if ui.button("＋").clicked()
+                        if super::icons::button(ui, "plus", "").clicked()
                             && !self.tools.new_title.is_empty()
                             && !self.tools.new_scene.is_empty()
                         {

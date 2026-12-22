@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 /// setStyleSheet of AddBackgroundColorMenu (rgba, 33 %)
 const PRESETS: [u32; 8] = [0xff4444, 0xffff44, 0x44ff44, 0x44ffff, 0x4444ff, 0xff44ff, 0x444444, 0xffffff];
 
-const TRANSITIONS: [(&str, &str); 7] = [
+pub const TRANSITIONS: [(&str, &str); 7] = [
     ("cut_transition", "CutTransition"),
     ("fade_transition", "FadeTransition"),
     ("swipe_transition", "SwipeTransition"),

@@ -1,7 +1,7 @@
 //! OBSBasicSourceSelect: "add source" with the type list on the left and the
 //! existing sources (thumbnails) on the right.
 
-use super::{view, App, ADDABLE};
+use super::{App, ADDABLE};
 use eframe::egui::{self, Color32, Sense, TextureHandle};
 use obsr_core::locale::{tr, trf};
 use std::collections::HashMap;
@@ -157,7 +157,7 @@ impl App {
                             };
                             item(ui, RECENT, tr("Basic.SourceSelect.Recent").to_string());
                             for (id, l) in &types {
-                                item(ui, id, format!("{} {l}", view::source_icon(id)));
+                                item(ui, id, l.to_string());
                             }
                         });
                     });
@@ -251,13 +251,8 @@ impl App {
                 );
             }
             None => {
-                p.text(
-                    img.center(),
-                    egui::Align2::CENTER_CENTER,
-                    view::source_icon(id),
-                    egui::FontId::proportional(32.0),
-                    v.text_color(),
-                );
+                let at = egui::Rect::from_center_size(img.center(), egui::Vec2::splat(32.0));
+                super::icons::image(ui.ctx(), super::icons::source(id), 32.0).paint_at(ui, at);
             }
         }
         let g = ui.painter().layout(name.to_string(), egui::FontId::proportional(12.0), v.text_color(), f32::INFINITY);

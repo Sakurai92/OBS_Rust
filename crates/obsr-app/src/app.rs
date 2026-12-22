@@ -106,6 +106,14 @@ struct SettingsDraft {
     general: general::GeneralSettings,
     services: Vec<obsr_core::services::Service>,
     show_all_services: bool,
+    /// values when opened or last applied
+    orig: (Profile, VideoEncoder, general::GeneralSettings),
+}
+
+impl SettingsDraft {
+    fn changed(&self) -> bool {
+        self.profile != self.orig.0 || self.encoder != self.orig.1 || self.general != self.orig.2
+    }
 }
 
 struct App {
@@ -122,6 +130,7 @@ struct App {
     /// show/hide transition being edited
     item_trans: Option<(obsr_core::editing::Key, &'static str)>,
     mixer_rename: Option<(String, String)>,
+    settings_confirm: bool,
     edit: edit::EditState,
     view: view::ViewPrefs,
     /// viewport key -> fullscreen monitor ("projector:N", "srcprojector:N", "multiview")
@@ -233,6 +242,7 @@ impl App {
             lists: Default::default(),
             item_trans: None,
             mixer_rename: None,
+            settings_confirm: false,
             edit: Default::default(),
             view: view::ViewPrefs::load(),
             fullscreen: Default::default(),
@@ -932,9 +942,11 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        let orig = (self.engine.shared.profile.lock().clone(), *self.engine.shared.encoder.lock(), self.general.clone());
         self.settings = Some(SettingsDraft {
-            profile: self.engine.shared.profile.lock().clone(),
-            encoder: *self.engine.shared.encoder.lock(),
+            profile: orig.0.clone(),
+            encoder: orig.1,
+            orig,
             tab: 4,
             capturing: None,
             general: self.general.clone(),
@@ -1095,7 +1107,7 @@ impl App {
                 if ui.add_sized([88.0, 22.0], egui::Button::new(label)).clicked() {
                     fire = Some((name.clone(), dur as u32, ftb));
                 }
-                ui.menu_button("⋮", |ui| {
+                icons::menu(ui, "dots-vert", |ui| {
                     if ui.button("削除").clicked() {
                         remove = Some(i);
                         ui.close();
@@ -1104,7 +1116,7 @@ impl App {
             });
         }
         ui.horizontal(|ui| {
-            ui.menu_button("＋", |ui| {
+            icons::menu(ui, "plus", |ui| {
                 for n in &names {
                     if ui.button(n).clicked() {
                         let id = qts.iter().filter_map(|q| q["id"].as_i64()).max().unwrap_or(0) + 1;
@@ -1114,7 +1126,7 @@ impl App {
                 }
             });
             // OBSBasic::CreateProgramOptions configTransitions menu
-            ui.menu_button("⚙", |ui| {
+            icons::menu(ui, "cogs", |ui| {
                 if ui
                     .checkbox(&mut self.general.swap_scenes_mode, "トランジション後に プレビュー/プログラム シーンを入れ替え")
                     .on_hover_text("トランジション後にプレビューとプログラムシーンを入れ替えます。(プログラムのオリジナルシーンがまだ存在する場合)\nこれはプログラムのオリジナルシーンに加えられた可能性があるすべての変更を元に戻しません。")
@@ -1346,97 +1358,63 @@ impl App {
         }
     }
 
+    /// The scene transitions dock (transitionsDock in OBSBasic.ui).
     fn transitions_dock(&mut self, ui: &mut egui::Ui) {
-        let (mut cur, mut dur) = {
+        let (mut cur, mut dur, custom) = {
             let c = self.engine.shared.collection.lock();
-            (c.current_transition.clone(), c.transition_duration_ms)
+            let l: Vec<String> = c.transitions.iter().map(|t| t.name.clone()).filter(|n| n != "Fade" && n != "Cut").collect();
+            (c.current_transition.clone(), c.transition_duration_ms, l)
         };
-        let label = |n: &str| match n {
-            "Cut" => "カット".to_string(),
-            "Fade" => "フェード".to_string(),
-            x => x.to_string(),
-        };
-        let custom: Vec<String> = self
-            .engine
-            .shared
-            .collection
-            .lock()
-            .transitions
-            .iter()
-            .map(|t| t.name.clone())
-            .collect();
         let before = (cur.clone(), dur);
-        egui::ComboBox::from_id_salt("transition")
-            .selected_text(label(&cur))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut cur, "Fade".to_string(), "フェード");
-                ui.selectable_value(&mut cur, "Cut".to_string(), "カット");
-                for n in &custom {
-                    if n != "Fade" && n != "Cut" {
-                        ui.selectable_value(&mut cur, n.clone(), n);
+        egui::ComboBox::from_id_salt("transition").width(ui.available_width()).selected_text(lists::transition_label(&cur)).show_ui(ui, |ui| {
+            for n in ["Fade", "Cut"].into_iter().chain(custom.iter().map(|s| s.as_str())) {
+                ui.selectable_value(&mut cur, n.to_string(), lists::transition_label(n));
+            }
+        });
+        let fixed = cur == "Cut" || self.engine.shared.collection.lock().transitions.iter().any(|t| t.name == cur && t.id == "obs_stinger_transition");
+        ui.add_enabled_ui(!fixed, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr("Basic.TransitionDuration"));
+                let w = ui.available_width();
+                ui.add_sized([w, ui.spacing().interact_size.y], egui::DragValue::new(&mut dur).range(50..=20000).suffix(" ms").speed(10));
+            });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let builtin = cur == "Fade" || cur == "Cut";
+            // right to left: menu, remove, add
+            ui.add_enabled_ui(!builtin, |ui| {
+                icons::menu(ui, "dots-vert", |ui| {
+                    if ui.button(tr("Rename")).clicked() {
+                        self.trans_rename = Some((cur.clone(), cur.clone()));
+                        ui.close();
                     }
+                    if ui.button(tr("Properties")).clicked() {
+                        self.trans_props = Some(cur.clone());
+                        ui.close();
+                    }
+                });
+                if icons::button(ui, "trash", tr("Basic.RemoveTransition")).clicked() {
+                    let n = std::mem::replace(&mut cur, "Fade".into());
+                    self.with_coll(|c| c.transitions.retain(|t| t.name != n));
                 }
             });
-        ui.horizontal(|ui| {
-            ui.menu_button("＋", |ui| {
-                for (id, l) in [
-                    ("swipe_transition", "スワイプ"),
-                    ("slide_transition", "スライド"),
-                    ("fade_to_color_transition", "カラーにフェード"),
-                    ("wipe_transition", "輝度ワイプ"),
-                    ("obs_stinger_transition", "スティンガー"),
-                ] {
+            icons::menu(ui, "plus", |ui| {
+                for (id, l) in lists::TRANSITIONS {
+                    if id == "cut_transition" || id == "fade_transition" {
+                        continue;
+                    }
+                    let l = obsr_core::locale::module("obs-transitions", l);
                     if ui.button(l).clicked() {
-                        let mut name = l.to_string();
-                        let mut k = 2;
-                        while custom.contains(&name) {
-                            name = format!("{l} {k}");
-                            k += 1;
-                        }
-                        let n2 = name.clone();
+                        let name = (1..).map(|k| if k == 1 { l.to_string() } else { format!("{l} {k}") }).find(|n| !custom.contains(n)).unwrap();
                         self.with_coll(|c| {
-                            c.transitions.push(obsr_core::collection::Transition {
-                                id: id.into(),
-                                name: n2,
-                                settings: Default::default(),
-                            })
+                            c.transitions.push(obsr_core::collection::Transition { id: id.into(), name: name.clone(), settings: Default::default() })
                         });
+                        self.trans_props = Some(name.clone());
                         cur = name;
                         ui.close();
                     }
                 }
             });
-            let builtin = cur == "Fade" || cur == "Cut";
-            if ui
-                .add_enabled(!builtin, egui::Button::new("－"))
-                .on_hover_text("設定可能なトランジションを削除")
-                .clicked()
-            {
-                let n = cur.clone();
-                self.with_coll(|c| c.transitions.retain(|t| t.name != n));
-                cur = "Fade".into();
-            }
-            ui.add_enabled_ui(!builtin, |ui| {
-                ui.menu_button("⚙", |ui| {
-                    if ui.button("名前を変更").clicked() {
-                        self.trans_rename = Some((cur.clone(), cur.clone()));
-                        ui.close();
-                    }
-                    if ui.button("プロパティ").clicked() {
-                        self.trans_props = Some(cur.clone());
-                        ui.close();
-                    }
-                });
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label("期間");
-            ui.add(
-                egui::DragValue::new(&mut dur)
-                    .range(50..=20000)
-                    .suffix(" ms")
-                    .speed(10),
-            );
         });
         if (cur.clone(), dur) != before {
             self.with_coll(|c| {
@@ -1786,7 +1764,7 @@ impl App {
                             if ui.add(egui::TextEdit::singleline(&mut r).desired_width(110.0)).changed() {
                                 s.insert("resolution".into(), r.clone().into());
                             }
-                            egui::ComboBox::from_id_salt("dshow_res").selected_text("▼").width(120.0).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("dshow_res").selected_text("").width(120.0).show_ui(ui, |ui| {
                                 for (w, h) in &sizes {
                                     let t = format!("{w}x{h}");
                                     if ui.selectable_label(t == r, &t).clicked() {
@@ -1815,7 +1793,7 @@ impl App {
                     combo(ui, s, "color_space", "色空間", &[("default".into(), "既定".into()), ("709".into(), "Rec. 709".into()), ("601".into(), "Rec. 601".into()), ("2100PQ".into(), "Rec. 2100 (PQ)".into()), ("2100HLG".into(), "Rec. 2100 (HLG)".into())], "default".into());
                     combo(ui, s, "color_range", "色範囲", &[("default".into(), "既定".into()), ("partial".into(), "リミテッド".into()), ("full".into(), "フル".into())], "default".into());
                     combo(ui, s, "buffering", "バッファリング", &[(0.into(), "自動検出".into()), (1.into(), "有効".into()), (2.into(), "無効".into())], 0.into());
-                    ui.label("ⓘ").on_hover_text("有効の場合、最も正確で滑らかな再生を可能にするために映像/音声のデータをバッファしますが、遅延は増加します。\nビデオキャプチャカードでバッファリングを使用する場合は、最良の結果を得るためにカードとプログラムに同じフレームレートを設定することを推奨します。\n\n無効の場合、再生の遅延は最小になりますが、フレーム再生の精度が落ちます。\nこれは顔カメラや、コンソールで再生してプログラムのプレビューウィンドウを使用したい場合に最適です。\n\n自動検出 (既定) ではデバイスに遅延がある場合は有効にし、遅延がない場合は無効にします。");
+                    ui.add(icons::image(ui.ctx(), "help", 14.0)).on_hover_text("有効の場合、最も正確で滑らかな再生を可能にするために映像/音声のデータをバッファしますが、遅延は増加します。\nビデオキャプチャカードでバッファリングを使用する場合は、最良の結果を得るためにカードとプログラムに同じフレームレートを設定することを推奨します。\n\n無効の場合、再生の遅延は最小になりますが、フレーム再生の精度が落ちます。\nこれは顔カメラや、コンソールで再生してプログラムのプレビューウィンドウを使用したい場合に最適です。\n\n自動検出 (既定) ではデバイスに遅延がある場合は有効にし、遅延がない場合は無効にします。");
                     let mut flip = gb(s, "flip_vertically", false);
                     if ui.checkbox(&mut flip, "垂直方向に反転").changed() {
                         s.insert("flip_vertically".into(), flip.into());
@@ -1871,13 +1849,13 @@ impl App {
                         let v = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
                         ui.horizontal(|ui| {
                             ui.label(v);
-                            if ui.small_button("－").clicked() {
+                            if icons::button(ui, "trash", tr("Remove")).clicked() {
                                 rm = Some(i);
                             }
-                            if i > 0 && ui.small_button("▲").clicked() {
+                            if i > 0 && icons::button(ui, "up", tr("MoveUp")).clicked() {
                                 mv = Some((i, i - 1));
                             }
-                            if i + 1 < n && ui.small_button("▼").clicked() {
+                            if i + 1 < n && icons::button(ui, "down", tr("MoveDown")).clicked() {
                                 mv = Some((i, i + 1));
                             }
                         });
@@ -2114,7 +2092,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("バウンディングサイズ/アスペクト比");
                         let r = ui.add(egui::TextEdit::singleline(&mut size).desired_width(120.0));
-                        egui::ComboBox::from_id_salt("ss_size").selected_text("▾").show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("ss_size").selected_text("").show_ui(ui, |ui| {
                             // ss_properties lists the canvas size only
                             for o in [canvas.clone()] {
                                 if ui.selectable_label(size == o, &o).clicked() {
@@ -2133,7 +2111,7 @@ impl App {
                     for (i, f) in files.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(f.get("value").and_then(|v| v.as_str()).unwrap_or(""));
-                            if ui.small_button("🗑").clicked() {
+                            if icons::button(ui, "trash", tr("Remove")).clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -2356,22 +2334,43 @@ impl App {
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new("設定")
+        let mut ok = false;
+        let screen = ctx.content_rect().size();
+        egui::Window::new(tr("Settings"))
             .open(&mut open)
-            .default_width(520.0)
+            .collapsible(false)
+            .default_size([980.0f32.min(screen.x - 40.0), 700.0f32.min(screen.y - 60.0)])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut d.tab, 4, "一般");
-                    ui.selectable_value(&mut d.tab, 8, "外観");
-                    ui.selectable_value(&mut d.tab, 0, "配信");
-                    ui.selectable_value(&mut d.tab, 1, "出力");
-                    ui.selectable_value(&mut d.tab, 5, "音声");
-                    ui.selectable_value(&mut d.tab, 2, "映像");
-                    ui.selectable_value(&mut d.tab, 3, "ホットキー");
-                    ui.selectable_value(&mut d.tab, 7, "アクセシビリティ");
-                    ui.selectable_value(&mut d.tab, 6, "詳細設定");
+                egui::Panel::bottom("settings_buttons").show_separator_line(false).show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(d.changed(), egui::Button::new(tr("Apply"))).clicked() {
+                            apply = true;
+                        }
+                        cancel = ui.button(tr("Cancel")).clicked();
+                        ok = ui.button(tr("OK")).clicked();
+                    });
                 });
-                ui.separator();
+                egui::Panel::left("settings_pages").resizable(false).exact_size(180.0).show_separator_line(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (t, icon, l) in [
+                        (4u8, "set_general", tr("Basic.Settings.General")),
+                        (8, "set_appearance", tr("Basic.Settings.Appearance")),
+                        (0, "set_stream", tr("Basic.Settings.Stream")),
+                        (1, "set_output", tr("Basic.Settings.Output")),
+                        (5, "set_audio", tr("Basic.Settings.Audio")),
+                        (2, "set_video", tr("Basic.Settings.Video")),
+                        (3, "set_hotkeys", tr("Basic.Settings.Hotkeys")),
+                        (7, "set_accessibility", tr("Basic.Settings.Accessibility")),
+                        (6, "set_advanced", tr("Basic.Settings.Advanced")),
+                    ] {
+                        if icons::list_item(ui, icon, l, d.tab == t).clicked() {
+                            d.tab = t;
+                        }
+                    }
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                 if d.tab == 3 {
                     let script_hk = self.scripts.registered_hotkeys();
                     hotkeys_tab(
@@ -3522,17 +3521,36 @@ impl App {
                             ui.end_row();
                         }
                     });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
-                        apply = true;
-                    }
-                    if ui.button("キャンセル").clicked() {
-                        cancel = true;
+                });
+                });
+            });
+        if !(apply || ok || cancel || open) && d.changed() {
+            // QueryChanges
+            open = true;
+            self.settings_confirm = true;
+        }
+        if self.settings_confirm {
+            let mut pick = None;
+            egui::Modal::new(egui::Id::unique("settings_confirm")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.strong(tr("Basic.Settings.ConfirmTitle"));
+                ui.label(tr("Basic.Settings.Confirm"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    for (i, l) in ["Cancel", "No", "Yes"].into_iter().enumerate() {
+                        if ui.button(tr(l)).clicked() {
+                            pick = Some(i);
+                        }
                     }
                 });
             });
-        if apply {
+            match pick {
+                Some(2) => ok = true,
+                Some(1) => cancel = true,
+                _ => {}
+            }
+            self.settings_confirm = pick.is_none();
+        }
+        if (ok || apply) && d.changed() {
             // service maximums unless "ignore recommended" (whatever tab was open)
             if !d.profile.ignore_recommended && d.profile.stream_service_type == "rtmp_common" {
                 if let Some(sv) = d.services.iter().find(|s| s.name == d.profile.stream_service_name) {
@@ -3587,7 +3605,9 @@ impl App {
             if let Err(e) = self.paths.save_profile(&d.profile, d.encoder.obs_id()) {
                 self.msg(format!("設定を保存できません: {e}"));
             }
-        } else if open && !cancel {
+            d.orig = (d.profile.clone(), d.encoder, d.general.clone());
+        }
+        if open && !cancel && !ok {
             self.settings = Some(d);
         }
     }
@@ -4300,7 +4320,7 @@ fn hotkeys_tab(
             {
                 d.capturing = Some((target.to_string(), name.to_string()));
             }
-            if ui.small_button("✖").on_hover_text("クリア").clicked() {
+            if icons::button(ui, "entry-clear", tr("Clear")).clicked() {
                 clear = true;
             }
         });
@@ -4536,7 +4556,7 @@ fn generic_settings_editor(
                         }
                     }
                 }
-                if ui.small_button("🗑").clicked() {
+                if icons::button(ui, "trash", tr("Remove")).clicked() {
                     remove = Some(k.clone());
                 }
                 ui.end_row();
@@ -4578,26 +4598,23 @@ pub(crate) fn media_controls(
     ui.horizontal(|ui| {
         let st = m.state();
         let playing = st == state::PLAYING;
-        if ui
-            .button(if playing { "⏸" } else { "▶" })
-            .on_hover_text(if playing { "一時停止" } else { "再生" })
-            .clicked()
-        {
+        let (icon, tip) = if playing { ("media_pause", "ContextBar.MediaControls.PauseMedia") } else { ("media_play", "ContextBar.MediaControls.PlayMedia") };
+        if icons::button(ui, icon, tr(tip)).clicked() {
             m.play_pause(playing);
         }
-        if ui.button("⏹").on_hover_text("停止").clicked() {
+        if icons::button(ui, "media_stop", tr("ContextBar.MediaControls.StopMedia")).clicked() {
             m.stop();
         }
-        if ui.button("⟲").on_hover_text("再始動").clicked() {
+        if icons::button(ui, "media_restart", tr("ContextBar.MediaControls.RestartMedia")).clicked() {
             m.restart();
         }
         // MediaControls: previous / next for playlists, slide counter
         // instead of the seek bar for slide shows
         if m.queue.load(Relaxed) {
-            if ui.button("⏮").on_hover_text("プレイリスト内の前").clicked() {
+            if icons::button(ui, "media_previous", tr("ContextBar.MediaControls.PlaylistPrevious")).clicked() {
                 m.previous();
             }
-            if ui.button("⏭").on_hover_text("プレイリスト内の次").clicked() {
+            if icons::button(ui, "media_next", tr("ContextBar.MediaControls.PlaylistNext")).clicked() {
                 m.next();
             }
             let total = m.slide_total.load(Relaxed);

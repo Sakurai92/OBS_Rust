@@ -2,6 +2,8 @@
 //! pages generated from the same keys/defaults as obs-filters' get_properties.
 
 use super::propview::P;
+use super::icons;
+use obsr_core::locale::{tr, trf};
 use super::App;
 use eframe::egui;
 use obsr_core::source::Filter;
@@ -423,7 +425,7 @@ impl App {
         let mut open = true;
         // OBS shows the filtered source above the filter properties
         let preview = if has_video { self.source_view_tex(ctx, &name) } else { None };
-        egui::Window::new(format!("'{name}' のフィルタ"))
+        egui::Window::new(trf("Basic.Filters.Title", &[&name]))
             .open(&mut open)
             .default_width(640.0)
             .show(ctx, |ui| {
@@ -434,51 +436,63 @@ impl App {
                         id == "async_delay_filter" || SPECS.iter().any(|sp| sp.id == id && sp.audio)
                     };
                     let mut action: Option<(usize, i32)> = None;
-                    for (av, title) in [(true, "音声/映像フィルタ"), (false, "エフェクトフィルタ")] {
+                    for (av, title) in [(true, if has_video { "Basic.Filters.AsyncFilters" } else { "Basic.Filters.AudioFilters" }), (false, "Basic.Filters.EffectFilters")] {
                         if (av && !has_audio && !has_video) || (!av && !has_video) {
                             continue;
                         }
-                        ui.strong(title);
+                        ui.strong(tr(title));
                         let idx: Vec<usize> = (0..filters.len()).filter(|&i| is_av(&filters[i].id) == av).collect();
-                        for (k, &i) in idx.iter().enumerate() {
-                            let f = &mut filters[i];
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut f.enabled, "");
-                                if ui.selectable_label(sel == i, &f.name).clicked() {
-                                    sel = i;
-                                }
-                                if k > 0 && ui.small_button("▲").clicked() {
-                                    action = Some((i, idx[k - 1] as i32 - i as i32));
-                                }
-                                if k + 1 < idx.len() && ui.small_button("▼").clicked() {
-                                    action = Some((i, idx[k + 1] as i32 - i as i32));
-                                }
-                                if ui.small_button("🗑").clicked() {
-                                    action = Some((i, 0));
+                        let h = if has_audio && has_video || av && has_video { 130.0 } else { 300.0 };
+                        egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(4.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt(title).max_height(h).min_scrolled_height(h).auto_shrink(false).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for &i in &idx {
+                                    let f = &mut filters[i];
+                                    ui.horizontal(|ui| {
+                                        let eye = if f.enabled { "visible" } else { "invisible" };
+                                        let w = ui.available_width() - 32.0;
+                                        ui.allocate_ui(egui::vec2(w, 24.0), |ui| {
+                                            if icons::list_item(ui, "filter", &f.name, sel == i).clicked() {
+                                                sel = i;
+                                            }
+                                        });
+                                        if icons::button(ui, eye, tr("Basic.Main.Sources.Visibility")).clicked() {
+                                            f.enabled = !f.enabled;
+                                        }
+                                    });
                                 }
                             });
-                        }
-                        ui.menu_button("＋ フィルタを追加", |ui| {
+                        });
+                        let k = idx.iter().position(|i| *i == sel);
+                        ui.horizontal(|ui| {
+                        icons::menu(ui, "plus", |ui| {
                             for sp in SPECS.iter().filter(|sp| {
                                 is_av(sp.id) == av && ((sp.audio && has_audio) || (!sp.audio && has_video))
                             }) {
                                 if ui.button(sp.label).clicked() {
-                                    let mut n = sp.label.to_string();
-                                    let mut k = 2;
-                                    while filters.iter().any(|f| f.name == n) {
-                                        n = format!("{} {k}", sp.label);
-                                        k += 1;
-                                    }
-                                    filters.push(Filter {
-                                        id: sp.id.into(),
-                                        name: n,
-                                        enabled: true,
-                                        settings: Map::new(),
-                                    });
+                                    let n = (1..)
+                                        .map(|k| if k == 1 { sp.label.to_string() } else { format!("{} {k}", sp.label) })
+                                        .find(|n| filters.iter().all(|f| f.name != *n))
+                                        .unwrap();
+                                    filters.push(Filter { id: sp.id.into(), name: n, enabled: true, settings: Map::new() });
                                     sel = filters.len() - 1;
                                     ui.close();
                                 }
                             }
+                        });
+                        ui.add_enabled_ui(k.is_some(), |ui| {
+                            let k = k.unwrap_or(0);
+                            let i = idx.get(k).copied().unwrap_or(0);
+                            if icons::button(ui, "trash", tr("Remove")).clicked() {
+                                action = Some((i, 0));
+                            }
+                            if icons::button(ui, "up", tr("MoveUp")).clicked() && k > 0 {
+                                action = Some((i, idx[k - 1] as i32 - i as i32));
+                            }
+                            if icons::button(ui, "down", tr("MoveDown")).clicked() && k + 1 < idx.len() {
+                                action = Some((i, idx[k + 1] as i32 - i as i32));
+                            }
+                        });
                         });
                         ui.add_space(6.0);
                     }
@@ -579,7 +593,7 @@ impl App {
                                             }
                                         });
                                 }
-                                if ui.button("既定値").clicked() {
+                                if ui.button(tr("Defaults")).clicked() {
                                     f.settings.clear();
                                 }
                             }

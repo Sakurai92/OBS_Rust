@@ -677,7 +677,7 @@ impl App {
                     return;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("＋ 追加").clicked() {
+                    if super::icons::button(ui, "plus", "追加").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("スクリプト", &["lua", "py"])
                             .pick_file()
@@ -695,7 +695,7 @@ impl App {
                             self.dirty = true;
                         }
                     }
-                    if ui.button("－ 削除").clicked()
+                    if super::icons::button(ui, "trash", "削除").clicked()
                         && self.scripts.selected < self.scripts.list.len()
                     {
                         let mut s = self.scripts.list.remove(self.scripts.selected);

@@ -2,6 +2,7 @@
 //! components/VolumeMeter).
 
 use super::{view, App};
+use super::icons;
 use eframe::egui::{self, Color32, Rect, Sense};
 use obsr_core::audio::{db_to_mul, mul_to_db, Levels};
 use obsr_core::locale::{tr, trf};
@@ -337,8 +338,8 @@ impl App {
 
     /// Mute and monitor buttons.
     fn volume_buttons(&mut self, ui: &mut egui::Ui, s: &Source, st: Status) {
-        let icon = if !s.muted && st.unassigned { "⚠" } else if s.muted { "🔇" } else { "🔊" };
-        let mut b = egui::Button::new(icon).min_size(egui::vec2(24.0, 20.0));
+        let icon = if !s.muted && st.unassigned { "unassigned" } else if s.muted { "mute" } else { "set_audio" };
+        let mut b = egui::Button::image(icons::image(ui.ctx(), icon, 16.0)).min_size(egui::vec2(24.0, 20.0));
         if s.muted {
             b = b.fill(Color32::from_rgb(0x8e, 0x2b, 0x2b));
         }
@@ -350,7 +351,7 @@ impl App {
             }
         }
         let on = s.monitoring_type != 0;
-        let b = egui::Button::new("🎧").selected(on).min_size(egui::vec2(24.0, 20.0));
+        let b = egui::Button::image(icons::image(ui.ctx(), if on { "headphones" } else { "headphones-off" }, 16.0)).selected(on).min_size(egui::vec2(24.0, 20.0));
         let tip = tr(if on { "Basic.AudioMixer.Monitoring.Disable" } else { "Basic.AudioMixer.Monitoring.Enable" });
         if ui.add(b).on_hover_text(tip).clicked() {
             self.mixer_edit(&s.name, |x| x.monitoring_type = if on { 0 } else { 2 });
@@ -525,10 +526,10 @@ impl App {
                         ui.close();
                     }
                 });
-                if ui.small_button("⚙").on_hover_text(tr("Basic.AdvAudio")).clicked() {
+                if icons::button(ui, "cogs", tr("Basic.AdvAudio")).clicked() {
                     self.edit.audio_open = true;
                 }
-                if ui.small_button(if v.mixer_vertical { "☰" } else { "▥" }).on_hover_text(layout_text(v.mixer_vertical)).clicked() {
+                if icons::button(ui, if v.mixer_vertical { "layout-horizontal" } else { "layout-vertical" }, layout_text(v.mixer_vertical)).clicked() {
                     v.mixer_vertical ^= true;
                 }
             });

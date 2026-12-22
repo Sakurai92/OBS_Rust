@@ -205,6 +205,10 @@ impl Boot {
                 let _ = std::fs::remove_file(f);
             }
         }
+        // the CI run has nobody to answer
+        if std::env::var_os("OBSR_UI_TEST").is_some() {
+            ask.clear();
+        }
         if !ask.is_empty() {
             super::fonts::install(ctx);
         }
