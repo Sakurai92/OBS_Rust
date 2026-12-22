@@ -5,6 +5,7 @@
 
 use super::App;
 use eframe::egui;
+use obsr_core::locale::{tr, trf};
 use obsr_core::SceneCollection;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -186,7 +187,7 @@ impl App {
             let list = missing_files(&self.engine.shared.collection.lock());
             if list.is_empty() {
                 if self.missing.open {
-                    self.msg("見つからないファイルはありません。");
+                    self.info(tr("MissingFiles.NoMissing.Title"), tr("MissingFiles.NoMissing.Text"));
                 }
                 self.missing.open = false;
                 return;
@@ -202,14 +203,14 @@ impl App {
         }
         let mut close = false;
         let mut apply_all = false;
-        egui::Window::new("ファイルが見つかりません")
+        egui::Window::new(tr("MissingFiles"))
             .collapsible(false)
             .default_width(820.0)
             .show(ctx, |ui| {
-                ui.label("前回OBSを使用してから一部ファイルが見つかりません。");
+                ui.label(tr("MissingFiles.HelpText"));
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     egui::Grid::new("missing").striped(true).num_columns(4).show(ui, |ui| {
-                        for h in ["見つからないファイル", "新規ファイル", "元のソース", "状態"] {
+                        for h in [tr("MissingFiles.MissingFile"), tr("MissingFiles.NewFile"), "元のソース", tr("MissingFiles.State")] {
                             ui.strong(h);
                         }
                         ui.end_row();
@@ -218,12 +219,12 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(new).desired_width(220.0));
                                 if ui.small_button("…").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                    if let Some(f) = rfd::FileDialog::new().set_title(tr("MissingFiles.SelectFile")).pick_file() {
                                         *new = f.display().to_string();
                                         *st = Status::Found;
                                     }
                                 }
-                                if ui.small_button("クリア").clicked() {
+                                if ui.small_button(tr("Clear")).clicked() {
                                     new.clear();
                                     *st = Status::Cleared;
                                 }
@@ -234,19 +235,19 @@ impl App {
                                 format!("{} ({})", r.source, r.filter)
                             });
                             ui.label(match st {
-                                Status::Missing if new.is_empty() => "見つかりません",
-                                Status::Missing | Status::Found => "見つかりました",
-                                Status::Cleared => "クリア",
+                                Status::Missing if new.is_empty() => tr("MissingFiles.Missing"),
+                                Status::Missing | Status::Found => tr("MissingFiles.Found"),
+                                Status::Cleared => tr("MissingFiles.Cleared"),
                             });
                             ui.end_row();
                         }
                     });
                 });
                 let found = self.missing.rows.iter().filter(|r| !r.1.is_empty()).count();
-                ui.label(format!("{} 個中 {} 個見つかりました", self.missing.rows.len(), found));
+                ui.label(trf("MissingFiles.NumFound", &[&found, &self.missing.rows.len()]));
                 ui.horizontal(|ui| {
-                    if ui.button("ディレクトリを検索...").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    if ui.button(tr("MissingFiles.Search")).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_title(tr("MissingFiles.SelectDir")).pick_folder() {
                             for (r, new, st) in &mut self.missing.rows {
                                 if new.is_empty() {
                                     if let Some(name) = Path::new(&r.path).file_name() {
@@ -260,10 +261,10 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("無視").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             close = true;
                         }
-                        if ui.button("適用").clicked() {
+                        if ui.button(tr("Apply")).clicked() {
                             apply_all = true;
                             close = true;
                         }

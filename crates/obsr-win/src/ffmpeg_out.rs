@@ -545,7 +545,8 @@ impl OutputConfig {
     pub fn file_extension(format: &str) -> &'static str {
         match format {
             "mp4" | "hybrid_mp4" | "fragmented_mp4" => "mp4",
-            "mov" => "mov",
+            "mov" | "hybrid_mov" | "fragmented_mov" => "mov",
+            "hls" => "m3u8",
             "flv" => "flv",
             "ts" | "mpegts" => "ts",
             _ => "mkv",
@@ -1407,6 +1408,8 @@ pub fn file_mux_args(path: &std::path::Path, format: &str) -> Vec<String> {
             &["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
         ),
         "mov" => ("mov", &[]),
+        "hybrid_mov" | "fragmented_mov" => ("mov", &["-movflags", "+frag_keyframe+empty_moov+delay_moov"]),
+        "hls" => ("hls", &["-hls_list_size", "0", "-hls_playlist_type", "event"]),
         "flv" => ("flv", &[]),
         "ts" | "mpegts" => ("mpegts", &[]),
         _ => ("matroska", &[]),

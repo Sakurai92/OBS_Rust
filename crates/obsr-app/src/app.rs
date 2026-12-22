@@ -8,7 +8,9 @@ mod fonts;
 mod lists;
 mod preview;
 mod icons_data;
+mod output_page;
 mod outputs;
+mod remux;
 mod edit;
 mod filters_ui;
 mod frontend;
@@ -106,6 +108,8 @@ struct SettingsDraft {
     general: general::GeneralSettings,
     services: Vec<obsr_core::services::Service>,
     show_all_services: bool,
+    output_tab: usize,
+    ask_lossless: bool,
     /// values when opened or last applied
     orig: (Profile, VideoEncoder, general::GeneralSettings),
 }
@@ -136,7 +140,7 @@ struct App {
     /// viewport key -> fullscreen monitor ("projector:N", "srcprojector:N", "multiview")
     fullscreen: std::collections::HashMap<String, view::MonRect>,
     dock_reset: bool,
-    remux: menus::RemuxState,
+    remux: remux::RemuxState,
     missing: missing::MissingState,
     menu_confirm: Option<menus::Confirm>,
     always_on_top: bool,
@@ -952,6 +956,8 @@ impl App {
             general: self.general.clone(),
             services: obsr_core::services::load(&crate::paths::services_json_paths()),
             show_all_services: false,
+            output_tab: 0,
+            ask_lossless: false,
         });
     }
 
@@ -2343,6 +2349,9 @@ impl App {
                 });
                 egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                if d.tab == 1 {
+                    output_page::show(ui, &mut d);
+                }
                 if d.tab == 3 {
                     let script_hk = self.scripts.registered_hotkeys();
                     hotkeys_tab(
@@ -2362,7 +2371,7 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| match d.tab {
-                        3 => {}
+                        1 | 3 => {}
                         7 => {
                             // OBSBasicSettings_A11y (ja-JP.ini の文言)
                             ui.checkbox(&mut g.override_colors, "異なる色を使用する");
@@ -3057,318 +3066,6 @@ impl App {
                                     egui::Checkbox::new(&mut p.delay_preserve, "再接続時にカットオフポイントを保持する (増加遅延)"),
                                 );
                             });
-                            ui.end_row();
-                        }
-                        1 => {
-                            ui.label("映像エンコーダ");
-                            egui::ComboBox::from_id_salt("enc")
-                                .selected_text(d.encoder.label())
-                                .show_ui(ui, |ui| {
-                                    for e in VideoEncoder::ALL {
-                                        ui.selectable_value(&mut d.encoder, e, e.label());
-                                    }
-                                });
-                            ui.end_row();
-                            if p.output_mode == "Advanced" {
-                                tuning_rows(ui, &mut p.stream_tuning, d.encoder, "st");
-                                p.video_bitrate_kbps = p.stream_tuning.bitrate;
-                                rescale_row(ui, &mut p.stream_rescale, (p.output_width, p.output_height), "st");
-                                ui.label("配信の音声トラック");
-                                ui.horizontal(|ui| {
-                                    for t in 1..=6u32 {
-                                        ui.radio_value(&mut p.stream_track, t, t.to_string());
-                                    }
-                                });
-                                ui.end_row();
-                                ui.label("音声トラック設定");
-                                ui.vertical(|ui| {
-                                    for i in 0..6 {
-                                        ui.horizontal(|ui| {
-                                            ui.label(format!("トラック {}", i + 1));
-                                            ui.add(egui::TextEdit::singleline(&mut p.track_names[i]).desired_width(120.0).hint_text("名前"));
-                                            egui::ComboBox::from_id_salt(format!("trk{i}"))
-                                                .selected_text(format!("{} kbps", p.track_bitrates[i]))
-                                                .show_ui(ui, |ui| {
-                                                    for b in [64u32, 96, 128, 160, 192, 256, 320] {
-                                                        ui.selectable_value(&mut p.track_bitrates[i], b, b.to_string());
-                                                    }
-                                                });
-                                        });
-                                    }
-                                });
-                                ui.end_row();
-                            } else {
-                                ui.label("映像ビットレート");
-                                ui.add(
-                                    egui::DragValue::new(&mut p.video_bitrate_kbps)
-                                        .range(200..=100000)
-                                        .suffix(" Kbps")
-                                        .speed(50),
-                                );
-                                ui.end_row();
-                                // OBSBasicSettings::SimpleStreamingEncoderChanged: the preset
-                                // row is always shown, the checkbox only reveals the custom line
-                                {
-                                    let enc = VideoEncoder::from_obs_id(&p.stream_encoder);
-                                    let (cur, opts): (&mut String, Vec<(&str, &str)>) = match enc {
-                                        VideoEncoder::X264 => (
-                                            &mut p.simple_preset_x264,
-                                            vec![
-                                                ("ultrafast", "ultrafast (低CPU使用率、最低品質)"),
-                                                ("superfast", "superfast"),
-                                                ("veryfast", "veryfast (既定値) (中程度のCPU使用率、標準品質)"),
-                                                ("faster", "faster"),
-                                                ("fast", "fast (高いCPU使用率、高品質)"),
-                                            ],
-                                        ),
-                                        VideoEncoder::QsvH264 => (&mut p.simple_preset_qsv, vec![("speed", "speed"), ("balanced", "balanced"), ("quality", "quality")]),
-                                        VideoEncoder::AmfH264 => (&mut p.simple_preset_amd, vec![("speed", "Speed"), ("balanced", "Balanced"), ("quality", "Quality")]),
-                                        _ => (
-                                            &mut p.simple_preset_nvenc,
-                                            vec![("p1", "P1: Fastest (最低品質)"), ("p2", "P2: Faster (より低品質)"), ("p3", "P3: Fast (低品質)"), ("p4", "P4: Medium (中品質)"), ("p5", "P5: Slow (高品質)"), ("p6", "P6: Slower (より高品質)"), ("p7", "P7: Slowest (最高品質)")],
-                                        ),
-                                    };
-                                    ui.label("");
-                                    ui.checkbox(&mut p.simple_use_advanced, "カスタムエンコーダ設定を有効にする (高度)");
-                                    ui.end_row();
-                                    ui.label("エンコーダプリセット");
-                                    egui::ComboBox::from_id_salt("simplepre")
-                                        .selected_text(opts.iter().find(|o| o.0 == cur.as_str()).map(|o| o.1).unwrap_or(cur.as_str()).to_string())
-                                        .show_ui(ui, |ui| {
-                                            for (v, l) in &opts {
-                                                ui.selectable_value(cur, v.to_string(), *l);
-                                            }
-                                        });
-                                    ui.end_row();
-                                    if p.simple_use_advanced {
-                                        ui.label("カスタムエンコーダ設定");
-                                        ui.add(egui::TextEdit::singleline(&mut p.simple_x264_opts).desired_width(280.0).hint_text("key=value ..."));
-                                        ui.end_row();
-                                    }
-                                }
-                            }
-                            ui.label("音声ビットレート");
-                            egui::ComboBox::from_id_salt("ab")
-                                .selected_text(format!("{}", p.audio_bitrate_kbps))
-                                .show_ui(ui, |ui| {
-                                    for b in [64u32, 96, 128, 160, 192, 256, 320] {
-                                        ui.selectable_value(
-                                            &mut p.audio_bitrate_kbps,
-                                            b,
-                                            b.to_string(),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("リプレイバッファ");
-                            ui.checkbox(&mut p.replay_enabled, "リプレイバッファを有効にする");
-                            ui.end_row();
-                            ui.label("最大リプレイ時間");
-                            ui.add(
-                                egui::DragValue::new(&mut p.replay_buffer_seconds)
-                                    .range(1..=21600)
-                                    .suffix(" 秒"),
-                            );
-                            ui.end_row();
-                            ui.label("リプレイバッファの最大メモリ");
-                            ui.add(
-                                egui::DragValue::new(&mut p.replay_buffer_mb)
-                                    .range(1..=65536)
-                                    .suffix(" MB"),
-                            );
-                            ui.end_row();
-                            ui.label("出力モード");
-                            egui::ComboBox::from_id_salt("outmode")
-                                .selected_text(if p.output_mode == "Advanced" { "詳細設定" } else { "基本" })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut p.output_mode, "Simple".to_string(), "基本");
-                                    ui.selectable_value(&mut p.output_mode, "Advanced".to_string(), "詳細設定");
-                                });
-                            ui.end_row();
-                            if p.output_mode != "Advanced" {
-                                ui.label("録画品質");
-                                let qs = [
-                                    ("Stream", "配信と同じ"),
-                                    ("Small", "高品質、ファイルサイズ中"),
-                                    ("HQ", "超高品質、ファイルサイズ大"),
-                                    ("Lossless", "無損失品質、ファイルサイズ特大"),
-                                ];
-                                egui::ComboBox::from_id_salt("recq")
-                                    .selected_text(qs.iter().find(|q| q.0 == p.rec_quality).map(|q| q.1).unwrap_or("配信と同じ"))
-                                    .show_ui(ui, |ui| {
-                                        for (v, l) in qs {
-                                            ui.selectable_value(&mut p.rec_quality, v.to_string(), l);
-                                        }
-                                    });
-                                ui.end_row();
-                                if p.rec_quality != "Stream" {
-                                    ui.label("録画エンコーダ");
-                                    let cur = VideoEncoder::from_obs_id(&p.rec_encoder);
-                                    egui::ComboBox::from_id_salt("recenc")
-                                        .selected_text(cur.label())
-                                        .show_ui(ui, |ui| {
-                                            for e in VideoEncoder::ALL {
-                                                if ui.selectable_label(cur == e, e.label()).clicked() {
-                                                    p.rec_encoder = e.obs_id().to_string();
-                                                }
-                                            }
-                                        });
-                                    ui.end_row();
-                                }
-                            } else {
-                                ui.label("録画の種類");
-                                ui.horizontal(|ui| {
-                                    ui.radio_value(&mut p.ff.enabled, false, "標準");
-                                    ui.radio_value(&mut p.ff.enabled, true, "カスタム出力 (FFmpeg)");
-                                });
-                                ui.end_row();
-                                if p.ff.enabled {
-                                    let f = &mut p.ff;
-                                    ui.label("");
-                                    ui.colored_label(Color32::YELLOW, "カスタム出力 (FFmpeg) は保護機能なしで提供されています。\n録画種別 \"標準\" の使用を検討してください。");
-                                    ui.end_row();
-                                    ui.label("FFmpeg出力の種類");
-                                    ui.horizontal(|ui| {
-                                        ui.radio_value(&mut f.to_file, true, "ファイルに出力");
-                                        ui.radio_value(&mut f.to_file, false, "URLに出力");
-                                    });
-                                    ui.end_row();
-                                    if f.to_file {
-                                        ui.label("ファイルのパス");
-                                        ui.horizontal(|ui| {
-                                            ui.add(egui::TextEdit::singleline(&mut f.path).desired_width(240.0));
-                                            if ui.button("参照").clicked() {
-                                                if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                                                    f.path = d.display().to_string();
-                                                }
-                                            }
-                                        });
-                                        ui.end_row();
-                                        ui.label("拡張子");
-                                        ui.add(egui::TextEdit::singleline(&mut f.extension).desired_width(80.0));
-                                        ui.end_row();
-                                    } else {
-                                        ui.label("ファイルパス または URL");
-                                        ui.add(egui::TextEdit::singleline(&mut f.url).desired_width(280.0));
-                                        ui.end_row();
-                                    }
-                                    ui.label("コンテナフォーマット");
-                                    ui.add(egui::TextEdit::singleline(&mut f.format).desired_width(140.0).hint_text("既定のフォーマット"));
-                                    ui.end_row();
-                                    ui.label("マルチプレクサーの設定 (ある場合)");
-                                    ui.add(egui::TextEdit::singleline(&mut f.mux_custom).desired_width(280.0).hint_text("key=value ..."));
-                                    ui.end_row();
-                                    ui.label("映像ビットレート");
-                                    ui.add(egui::DragValue::new(&mut f.vbitrate).range(0..=300000).suffix(" Kbps").speed(50));
-                                    ui.end_row();
-                                    ui.label("キーフレーム間隔 (フレーム)");
-                                    ui.add(egui::DragValue::new(&mut f.gop).range(0..=10000));
-                                    ui.end_row();
-                                    ui.label("映像エンコーダ");
-                                    ui.add(egui::TextEdit::singleline(&mut f.vencoder).desired_width(160.0).hint_text("libx264 / h264_nvenc ..."));
-                                    ui.end_row();
-                                    ui.label("映像エンコーダ設定 (ある場合)");
-                                    ui.add(egui::TextEdit::singleline(&mut f.vcustom).desired_width(280.0).hint_text("key=value ..."));
-                                    ui.end_row();
-                                    ui.label("音声ビットレート");
-                                    ui.add(egui::DragValue::new(&mut f.abitrate).range(0..=1536).suffix(" Kbps"));
-                                    ui.end_row();
-                                    ui.label("音声エンコーダ");
-                                    ui.add(egui::TextEdit::singleline(&mut f.aencoder).desired_width(160.0).hint_text("aac / libopus ..."));
-                                    ui.end_row();
-                                    ui.label("音声エンコーダ設定 (ある場合)");
-                                    ui.add(egui::TextEdit::singleline(&mut f.acustom).desired_width(280.0).hint_text("key=value ..."));
-                                    ui.end_row();
-                                }
-                                ui.label("録画エンコーダ");
-                                let same = p.rec_encoder == "none" || p.rec_encoder.is_empty();
-                                let cur = VideoEncoder::from_obs_id(&p.rec_encoder);
-                                egui::ComboBox::from_id_salt("advrecenc")
-                                    .selected_text(if same { "(配信エンコーダを使用)" } else { cur.label() })
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(same, "(配信エンコーダを使用)").clicked() {
-                                            p.rec_encoder = "none".into();
-                                        }
-                                        for e in VideoEncoder::ALL {
-                                            if ui.selectable_label(!same && cur == e, e.label()).clicked() {
-                                                p.rec_encoder = e.obs_id().to_string();
-                                            }
-                                        }
-                                    });
-                                ui.end_row();
-                                if !same {
-                                    tuning_rows(ui, &mut p.rec_tuning, cur, "rt");
-                                    rescale_row(ui, &mut p.rec_rescale, (p.output_width, p.output_height), "rt");
-                                }
-                                ui.label("録画の音声トラック");
-                                ui.horizontal(|ui| {
-                                    for t in 0..6u32 {
-                                        let mut on = p.rec_tracks & (1 << t) != 0;
-                                        if ui.checkbox(&mut on, (t + 1).to_string()).changed() {
-                                            p.rec_tracks ^= 1 << t;
-                                            if p.rec_tracks == 0 {
-                                                p.rec_tracks = 1 << t; // at least one
-                                            }
-                                        }
-                                    }
-                                });
-                                ui.end_row();
-                                ui.label("自動ファイル分割");
-                                ui.checkbox(&mut p.rec_split, "");
-                                ui.end_row();
-                                if p.rec_split {
-                                    let ts = [("Time", "時間で分割"), ("Size", "サイズで分割"), ("Manual", "手動で分割")];
-                                    ui.label("");
-                                    egui::ComboBox::from_id_salt("split")
-                                        .selected_text(ts.iter().find(|t| t.0 == p.rec_split_type).map(|t| t.1).unwrap_or("時間で分割"))
-                                        .show_ui(ui, |ui| {
-                                            for (v, l) in ts {
-                                                ui.selectable_value(&mut p.rec_split_type, v.to_string(), l);
-                                            }
-                                        });
-                                    ui.end_row();
-                                    match p.rec_split_type.as_str() {
-                                        "Time" => {
-                                            ui.label("分割時間");
-                                            ui.add(egui::DragValue::new(&mut p.rec_split_time_min).range(1..=1_000_000).suffix(" 分"));
-                                            ui.end_row();
-                                        }
-                                        "Size" => {
-                                            ui.label("分割サイズ");
-                                            ui.add(egui::DragValue::new(&mut p.rec_split_size_mb).range(20..=8_388_608).suffix(" MB"));
-                                            ui.end_row();
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            ui.label("録画ファイルのパス");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut p.rec_path)
-                                        .desired_width(240.0),
-                                );
-                                if ui.button("参照").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
-                                        p.rec_path = f.display().to_string();
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            ui.label("録画フォーマット");
-                            egui::ComboBox::from_id_salt("fmt")
-                                .selected_text(p.rec_format.clone())
-                                .show_ui(ui, |ui| {
-                                    for f in ["mkv", "hybrid_mp4", "mp4", "mov", "flv", "ts"] {
-                                        ui.selectable_value(&mut p.rec_format, f.to_string(), f);
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("");
-                            ui.checkbox(&mut p.no_space_filename, "スペースなしのファイル名を生成する");
-                            ui.end_row();
-                            ui.label("カスタムマルチプレクサ設定");
-                            ui.add(egui::TextEdit::singleline(&mut p.mux_custom).desired_width(280.0).hint_text("key=value ..."));
                             ui.end_row();
                         }
                         _ => {

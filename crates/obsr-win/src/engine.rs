@@ -3835,6 +3835,16 @@ fn hotkey_thread(shared: &Arc<Shared>) {
 }
 
 /// Working set of this process in bytes (what Task Manager shows as memory).
+/// os_get_sys_total_size
+pub fn total_memory_bytes() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    match unsafe { GlobalMemoryStatusEx(&mut m) } {
+        Ok(()) => m.ullTotalPhys,
+        Err(_) => 0,
+    }
+}
+
 pub fn process_memory_bytes() -> u64 {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;

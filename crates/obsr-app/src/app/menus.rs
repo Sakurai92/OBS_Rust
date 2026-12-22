@@ -8,7 +8,6 @@ use crate::paths::{rust_root, Paths};
 use eframe::egui;
 use obsr_core::SceneCollection;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 /// A pending "削除の確認" for a profile / scene collection.
 #[derive(Clone)]
@@ -17,14 +16,6 @@ pub enum Confirm {
     RemoveProfile(String),
     /// Resize output (source size): base + output resolution
     ResizeOutput(u32, u32),
-}
-
-/// Remux Recordings dialog (OBSRemux): rows of (input, output, status).
-#[derive(Default)]
-pub struct RemuxState {
-    pub open: bool,
-    rows: Vec<(PathBuf, PathBuf, Arc<Mutex<String>>)>,
-    running: bool,
 }
 
 fn open_dir(p: &std::path::Path) {
@@ -468,153 +459,6 @@ impl App {
                 self.engine.shared.profile_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.dirty = true;
             }
-        }
-    }
-
-    /// 録画の再多重化 (OBSRemux): mkv/flv/ts/mov → mp4 with ffmpeg (stream copy).
-    pub(super) fn remux_window(&mut self, ctx: &egui::Context) {
-        if !self.remux.open {
-            return;
-        }
-        let mut open = true;
-        let rec_dir = {
-            let p = self.engine.shared.profile.lock().rec_path.clone();
-            if p.is_empty() {
-                PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Videos")
-            } else {
-                PathBuf::from(p)
-            }
-        };
-        if self.remux.running
-            && self.remux.rows.iter().all(|r| {
-                let s = r.2.lock().unwrap();
-                s.starts_with("完了") || s.starts_with("失敗")
-            })
-        {
-            self.remux.running = false;
-        }
-        egui::Window::new("録画の再多重化")
-            .open(&mut open)
-            .default_width(760.0)
-            .show(ctx, |ui| {
-                egui::Grid::new("remux")
-                    .striped(true)
-                    .num_columns(3)
-                    .show(ui, |ui| {
-                        ui.strong("OBS 録画");
-                        ui.strong("対象ファイル");
-                        ui.strong("状態");
-                        ui.end_row();
-                        let mut remove = None;
-                        for (i, (inp, out, st)) in self.remux.rows.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                if !self.remux.running && super::icons::button(ui, "entry-clear", "").clicked() {
-                                    remove = Some(i);
-                                }
-                                ui.label(inp.display().to_string());
-                            });
-                            ui.label(out.display().to_string());
-                            ui.label(st.lock().unwrap().clone());
-                            ui.end_row();
-                        }
-                        if let Some(i) = remove {
-                            self.remux.rows.remove(i);
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.remux.running, egui::Button::new("追加…"))
-                        .clicked()
-                    {
-                        if let Some(files) = rfd::FileDialog::new()
-                            .set_directory(&rec_dir)
-                            .add_filter(
-                                "OBS 録画",
-                                &["mkv", "flv", "mov", "ts", "mts", "m2ts", "mp4", "m4v"],
-                            )
-                            .pick_files()
-                        {
-                            for f in files {
-                                let mut out = f.with_extension("mp4");
-                                if out == f {
-                                    out = f.with_file_name(format!(
-                                        "{}_remuxed.mp4",
-                                        f.file_stem()
-                                            .map(|s| s.to_string_lossy())
-                                            .unwrap_or_default()
-                                    ));
-                                }
-                                self.remux.rows.push((
-                                    f,
-                                    out,
-                                    Arc::new(Mutex::new("準備完了".into())),
-                                ));
-                            }
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.remux.running && !self.remux.rows.is_empty(),
-                            egui::Button::new("リセット"),
-                        )
-                        .clicked()
-                    {
-                        self.remux.rows.clear();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.remux.running && !self.remux.rows.is_empty(),
-                                egui::Button::new("再多重化"),
-                            )
-                            .clicked()
-                        {
-                            self.remux.running = true;
-                            let jobs: Vec<_> = self
-                                .remux
-                                .rows
-                                .iter()
-                                .map(|(a, b, s)| (a.clone(), b.clone(), s.clone()))
-                                .collect();
-                            std::thread::spawn(move || {
-                                let ff = obsr_win::ffmpeg_in::ffmpeg_path();
-                                for (inp, out, st) in jobs {
-                                    *st.lock().unwrap() = "再多重化中…".into();
-                                    let r = std::process::Command::new(&ff)
-                                        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-                                        .arg(&inp)
-                                        .args([
-                                            "-map",
-                                            "0",
-                                            "-c",
-                                            "copy",
-                                            "-movflags",
-                                            "+faststart",
-                                        ])
-                                        .arg(&out)
-                                        .output();
-                                    *st.lock().unwrap() = match r {
-                                        Ok(o) if o.status.success() => "完了".into(),
-                                        Ok(o) => format!(
-                                            "失敗: {}",
-                                            String::from_utf8_lossy(&o.stderr)
-                                                .lines()
-                                                .next()
-                                                .unwrap_or("")
-                                        ),
-                                        Err(e) => format!("失敗: {e}"),
-                                    };
-                                }
-                            });
-                        }
-                    });
-                });
-            });
-        if !open && !self.remux.running {
-            self.remux.open = false;
-        }
-        if self.remux.running {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 }
