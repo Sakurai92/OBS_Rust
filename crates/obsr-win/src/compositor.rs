@@ -378,8 +378,11 @@ float4 ps_item(VOut i) : SV_Target {
     if (lumap.x > 0.5) {
         float l = lumatex.Sample(samp, i.pos.xy / canvas.xy).r;
         if (lumap.w > 0.5) l = 1.0 - l;
+        // stinger track matte: the matte's luma is the alpha
+        if (lumap.x > 1.5) { c *= float4(1.0, 1.0, 1.0, l); } else {
         float t = lumap.y, soft = max(lumap.z, 0.0001);
         c.a *= l <= t - soft ? 1.0 : (l >= t ? 0.0 : (t - l) / soft);
+        }
     }
     c.a *= canvas.w;
     if (hdr0.x > 0.5) {
@@ -1114,7 +1117,9 @@ impl Compositor {
         }
         let luma_srv = match it.luma {
             Some((lt, time, soft, inv)) => {
-                cbd.lumap = [1.0, time, soft, inv as i32 as f32];
+                // softness < 0 marks a track matte
+                let mode = if soft < 0.0 { 2.0 } else { 1.0 };
+                cbd.lumap = [mode, time, soft.max(0.0), inv as i32 as f32];
                 Some(self.srv_for(lt)?)
             }
             None => None,

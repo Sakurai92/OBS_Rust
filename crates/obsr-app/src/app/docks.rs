@@ -116,7 +116,7 @@ impl App {
         if !self.docks.list.is_empty() {
             ui.separator();
         }
-        if ui.button("カスタムブラウザドック...").clicked() {
+        if ui.button("カスタムブラウザドック(D)...").clicked() {
             self.docks.editor_open = true;
             ui.close();
         }
@@ -134,7 +134,7 @@ impl App {
             if !self.docks.list.is_empty() {
                 ui.separator();
             }
-            if ui.button("カスタムブラウザドック...").clicked() {
+            if ui.button("カスタムブラウザドック(D)...").clicked() {
                 self.docks.editor_open = true;
                 ui.close();
             }

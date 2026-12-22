@@ -244,6 +244,12 @@ pub struct SourceAudio {
     /// How far behind the mix clock this source's newest samples arrived
     /// in the last tick (ns); drives adaptive audio buffering.
     late_ns: u64,
+    /// scene transition gain at the start and end of the next tick
+    /// (obs_transition_audio_render mix_a / mix_b); monitoring is unaffected
+    pub fade: (f32, f32),
+    /// tracks this source is silent in (clear_audio_output_buf: monitored
+    /// audio that a desktop capture already picks up)
+    pub silenced: u32,
 }
 
 /// Max samples kept per channel before dropping old audio (1 s @ 48k), mirrors MAX_BUF_SIZE intent.
@@ -271,6 +277,8 @@ impl SourceAudio {
             push: Default::default(),
             monitoring: 0,
             late_ns: 0,
+            fade: (1.0, 1.0),
+            silenced: 0,
         }
     }
 
@@ -538,6 +546,11 @@ impl AudioMixer {
         self.sources.iter_mut().find(|s| s.name == name)
     }
 
+    /// Timestamp of the next tick (audio clock, ns).
+    pub fn next_ts(&self) -> u64 {
+        self.next_ts
+    }
+
     pub fn set_start_time(&mut self, ts: u64) {
         self.next_ts = ts;
     }
@@ -602,7 +615,7 @@ impl AudioMixer {
             }
             for t in 0..MAX_AUDIO_MIXES {
                 let bit = 1 << t;
-                if self.active_tracks & bit == 0 || src.mixers & bit == 0 {
+                if self.active_tracks & bit == 0 || src.mixers & bit == 0 || src.silenced & bit != 0 {
                     continue;
                 }
                 let mix = &mut self.mixes[t];
@@ -617,8 +630,16 @@ impl AudioMixer {
                     };
                     let a = &src.output[sch * AUDIO_OUTPUT_FRAMES..(sch + 1) * AUDIO_OUTPUT_FRAMES];
                     let m = &mut mix[ch * AUDIO_OUTPUT_FRAMES..(ch + 1) * AUDIO_OUTPUT_FRAMES];
-                    for (o, s) in m[src.out_start..].iter_mut().zip(&a[src.out_start..]) {
-                        *o += *s;
+                    let (g0, g1) = src.fade;
+                    if (g0, g1) == (1.0, 1.0) {
+                        for (o, s) in m[src.out_start..].iter_mut().zip(&a[src.out_start..]) {
+                            *o += *s;
+                        }
+                    } else {
+                        let k = (g1 - g0) / AUDIO_OUTPUT_FRAMES as f32;
+                        for i in src.out_start..AUDIO_OUTPUT_FRAMES {
+                            m[i] += a[i] * (g0 + k * i as f32);
+                        }
                     }
                 }
             }

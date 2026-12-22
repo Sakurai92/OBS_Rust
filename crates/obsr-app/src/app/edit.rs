@@ -9,7 +9,7 @@ use obsr_core::{math::Vec2, SceneCollection, SceneItem, SourceKind};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-/// Preview scaling ("プレビューのスケーリング").
+/// Preview scaling ("プレビュースケーリング(S)").
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum PreviewScale {
     #[default]
@@ -93,9 +93,9 @@ fn describe(old: &str, new: &str) -> String {
     let (sa, sb) = (names(&a), names(&b));
     if let Some((n, _)) = sb.iter().find(|(n, _)| !sa.iter().any(|(m, _)| m == n)) {
         if sa.len() == sb.len() {
-            return format!("'{n}' に名前を変更");
+            return format!("'{n}' の名前を変更");
         }
-        return format!("'{n}' の追加");
+        return format!("'{n}' を追加");
     }
     if let Some((n, _)) = sa.iter().find(|(n, _)| !sb.iter().any(|(m, _)| m == n)) {
         return format!("'{n}' の削除");
@@ -115,9 +115,9 @@ fn describe(old: &str, new: &str) -> String {
             if x.get("id").and_then(|v| v.as_str()) == Some("scene")
                 || x.get("id").and_then(|v| v.as_str()) == Some("group")
             {
-                return format!("'{n}' 内の変換");
+                return format!("'{n}' のソース変換");
             }
-            return format!("'{n}' のプロパティ");
+            return format!("'{n}' のプロパティ変更");
         }
         if f("volume")
             || f("muted")
@@ -646,11 +646,11 @@ impl App {
         });
         ui.separator();
         let mut locked = self.edit.preview_locked;
-        if ui.checkbox(&mut locked, "プレビューをロック").clicked() {
+        if ui.checkbox(&mut locked, "プレビューをロック(L)").clicked() {
             self.set_preview_locked(locked);
             ui.close();
         }
-        ui.menu_button("プレビューのスケーリング", |ui| {
+        ui.menu_button("プレビュースケーリング(S)", |ui| {
             self.scaling_menu(ui)
         });
         ui.separator();
@@ -663,16 +663,16 @@ impl App {
     /// Preview context menu head (enable / lock / scaling / projector / screenshot).
     pub(super) fn preview_menu(&mut self, ui: &mut egui::Ui) {
         let mut en = !self.edit.preview_disabled;
-        if ui.checkbox(&mut en, "プレビューを有効化").clicked() {
+        if ui.checkbox(&mut en, "プレビュー有効化").clicked() {
             self.edit.preview_disabled = !en;
             ui.close();
         }
         let mut locked = self.edit.preview_locked;
-        if ui.checkbox(&mut locked, "プレビューをロック").clicked() {
+        if ui.checkbox(&mut locked, "プレビューをロック(L)").clicked() {
             self.set_preview_locked(locked);
             ui.close();
         }
-        ui.menu_button("プレビューのスケーリング", |ui| {
+        ui.menu_button("プレビュースケーリング(S)", |ui| {
             self.scaling_menu(ui)
         });
         if let Some(m) = super::view::monitor_menu(ui, "全画面プロジェクター (プレビュー)")
@@ -686,7 +686,7 @@ impl App {
         }
         if ui.button("スクリーンショット (プレビュー)").clicked() {
             let p = self.engine.save_screenshot(None);
-            self.msg(format!("スクリーンショットを保存しました: {}", p.display()));
+            self.msg(format!("スクリーンショットが '{}' に保存されました", p.display()));
             ui.close();
         }
     }
@@ -709,11 +709,11 @@ impl App {
             (p.base_width, p.base_height, p.output_width, p.output_height)
         };
         for (m, l) in [
-            (PreviewScale::Window, "ウィンドウに合わせる".to_string()),
-            (PreviewScale::Canvas, format!("キャンバス ({bw}x{bh})")),
+            (PreviewScale::Window, "ウィンドウに合わせて拡大縮小".to_string()),
+            (PreviewScale::Canvas, format!("基本(キャンバス) ({bw}x{bh})")),
             (
                 PreviewScale::Output,
-                format!("出力 (スケーリング) ({ow}x{oh})"),
+                format!("出力(スケーリング) ({ow}x{oh})"),
             ),
         ] {
             if ui.radio(self.edit.preview_scale == m, l).clicked() {
@@ -735,7 +735,7 @@ impl App {
 
     /// Edit > Transform (also the source context menu's "変換").
     pub(super) fn transform_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("変換の編集…").clicked() {
+        if ui.button("変換の編集(E)...").clicked() {
             self.transform_edit = self.selected_item;
             ui.close();
         }
@@ -755,7 +755,7 @@ impl App {
             }
             ui.close();
         }
-        if ui.button("変換をリセット").clicked() {
+        if ui.button("変換をリセット(R)").clicked() {
             self.edit_item(|it, _, _| {
                 it.pos = Vec2::ZERO;
                 it.scale = Vec2::ONE;
@@ -769,9 +769,9 @@ impl App {
         }
         ui.separator();
         for (l, d) in [
-            ("時計回りに90度回転", 90.0f32),
-            ("反時計回りに90度回転", 270.0),
-            ("180度回転", 180.0),
+            ("時計回りに 90 度回転", 90.0f32),
+            ("反時計回りに 90 度回転", 270.0),
+            ("180 度回転", 180.0),
         ] {
             if ui.button(l).clicked() {
                 self.edit_item(move |it, _, size| {
@@ -809,16 +809,16 @@ impl App {
             }
         }
         ui.separator();
-        if ui.button("水平反転").clicked() {
+        if ui.button("水平反転(H)").clicked() {
             self.edit_item(|it, _, _| it.scale.x = -it.scale.x);
             ui.close();
         }
-        if ui.button("垂直反転").clicked() {
+        if ui.button("垂直反転(V)").clicked() {
             self.edit_item(|it, _, _| it.scale.y = -it.scale.y);
             ui.close();
         }
         ui.separator();
-        if ui.button("画面に合わせる").clicked() {
+        if ui.button("画面に合わせる(F)").clicked() {
             self.edit_item(|it, canvas, _| {
                 it.bounds_type = BoundsType::ScaleInner;
                 it.bounds_align = Align(Align::CENTER);
@@ -829,7 +829,7 @@ impl App {
             });
             ui.close();
         }
-        if ui.button("画面に引き伸ばす").clicked() {
+        if ui.button("画面に引き延ばして置く(S)").clicked() {
             self.edit_item(|it, canvas, _| {
                 it.bounds_type = BoundsType::Stretch;
                 it.bounds_align = Align(Align::CENTER);
@@ -840,15 +840,15 @@ impl App {
             });
             ui.close();
         }
-        if ui.button("画面の中央に配置").clicked() {
+        if ui.button("画面中央に置く(C)").clicked() {
             self.edit_item(|it, canvas, size| Self::center(it, canvas, size, true, true));
             ui.close();
         }
-        if ui.button("垂直方向中央に配置").clicked() {
+        if ui.button("垂直方向に中央揃え").clicked() {
             self.edit_item(|it, canvas, size| Self::center(it, canvas, size, false, true));
             ui.close();
         }
-        if ui.button("水平方向中央に配置").clicked() {
+        if ui.button("水平方向に中央揃え").clicked() {
             self.edit_item(|it, canvas, size| Self::center(it, canvas, size, true, false));
             ui.close();
         }
@@ -859,8 +859,8 @@ impl App {
         for (l, how, key) in [
             ("上へ移動", 0u8, "Ctrl+Up"),
             ("下へ移動", 1, "Ctrl+Down"),
-            ("最上部へ移動", 2, "Ctrl+Home"),
-            ("最下部へ移動", 3, "Ctrl+End"),
+            ("最上部に移動(T)", 2, "Ctrl+Home"),
+            ("最下部に移動(B)", 3, "Ctrl+End"),
         ] {
             if ui.add(egui::Button::new(l).shortcut_text(key)).clicked() {
                 self.with_coll(|c| {

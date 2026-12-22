@@ -69,6 +69,10 @@ struct Transition {
     start: u64,
     duration: u64,
     kind: obsr_core::transition::TransitionKind,
+    /// unique per transition (the stinger moves `start` to its first frame)
+    id: u64,
+    /// stinger transition point 0..1
+    point: f32,
 }
 
 /// A frame rendered by a script-defined source (obs_register_source), BGRA.
@@ -850,18 +854,23 @@ impl EngineHandle {
             None => (c.current_transition.clone(), c.transition_duration_ms),
         };
         let kind = obsr_core::transition::TransitionKind::from_name(&tname, &list);
-        let dur = if matches!(kind, obsr_core::transition::TransitionKind::Stinger { .. }) {
-            60_000_000_000 // ends when the stinger media ends
-        } else {
-            tdur as u64 * 1_000_000
-        };
         drop(c);
+        // fixed length: the media plus 250 ms (obs_transition_enable_fixed)
+        let (dur, point) = match &kind {
+            obsr_core::transition::TransitionKind::Stinger(s) => {
+                let i = crate::ffmpeg_in::probe(&s.path);
+                s.timing(i.duration_ms, i.frames())
+            }
+            _ => (tdur as u64 * 1_000_000, 0.5),
+        };
         *self.shared.transition.lock() = Some(Transition {
             from,
             to: scene.to_string(),
             start: now_ns(),
             duration: dur,
             kind,
+            id: now_ns(),
+            point,
         });
     }
 }
@@ -1302,7 +1311,10 @@ fn flatten(
 
 type TexT = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
-/// Luma wipe image: OBS' bundled file if OBS is installed, else procedural.
+use crate::luma_wipes::WIPES as WIPE_FILES;
+
+/// Luma wipe image: the files bundled with OBS (a custom name is looked up in
+/// an OBS installation).
 fn load_luma(dev: &Device, name: &str, canvas: (u32, u32)) -> Option<TexT> {
     for base in [
         std::env::var_os("ProgramFiles").map(PathBuf::from),
@@ -1311,6 +1323,9 @@ fn load_luma(dev: &Device, name: &str, canvas: (u32, u32)) -> Option<TexT> {
     .into_iter()
     .flatten()
     {
+        if WIPE_FILES.iter().any(|w| w.0 == name) {
+            break; // bundled
+        }
         let p = base
             .join("obs-studio/data/obs-plugins/obs-transitions/luma_wipes")
             .join(name);
@@ -1318,10 +1333,88 @@ fn load_luma(dev: &Device, name: &str, canvas: (u32, u32)) -> Option<TexT> {
             return Some(t);
         }
     }
+    if let Some((t, w, h)) = WIPE_FILES
+        .iter()
+        .find(|x| x.0 == name)
+        .and_then(|x| crate::image::decode_bytes(x.1).ok())
+    {
+        return crate::text::upload(dev, w, h, &t).ok();
+    }
     let (w, h) = ((canvas.0 / 4).max(16), (canvas.1 / 4).max(16));
     let gray = obsr_core::transition::luma_pattern(name, w, h);
     let bgra: Vec<u8> = gray.iter().flat_map(|&g| [g, g, g, 255]).collect();
     crate::text::upload(dev, w, h, &bgra).ok()
+}
+
+/// The media of a running stinger transition.
+struct StingerRun {
+    id: u64,
+    dec: crate::ffmpeg_in::FfmpegVideoIn,
+    /// what is drawn on top (None with the mask-only layout)
+    tex: Option<(TexT, u32, u32)>,
+    /// track matte as a gray texture
+    matte: Option<TexT>,
+    last: u64,
+}
+
+impl StingerRun {
+    /// Upload the newest frame, split into stinger and matte halves.
+    fn update(&mut self, dev: &Device, layout: Option<obsr_core::transition::Matte>) {
+        use obsr_core::transition::Matte;
+        let ser = self.dec.serial();
+        if ser == self.last {
+            return;
+        }
+        self.last = ser;
+        let (mut tex, mut matte) = (None, None);
+        self.dec.with_frame(|f| {
+            let (w, h) = (f.width, f.height);
+            let part = |x0: u32, y0: u32, pw: u32, ph: u32| -> Vec<u8> {
+                let mut v = Vec::with_capacity((pw * ph * 4) as usize);
+                for y in y0..y0 + ph {
+                    let o = ((y * w + x0) * 4) as usize;
+                    v.extend_from_slice(&f.bgra[o..o + (pw * 4) as usize]);
+                }
+                v
+            };
+            let gray = |mut v: Vec<u8>| {
+                for p in v.chunks_exact_mut(4) {
+                    let l = (p[2] as f32 * 0.2126 + p[1] as f32 * 0.7152 + p[0] as f32 * 0.0722).round() as u8;
+                    p[..3].fill(l);
+                    p[3] = 255;
+                }
+                v
+            };
+            let up = |pw: u32, ph: u32, v: &[u8]| crate::text::upload(dev, pw, ph, v).ok();
+            match layout {
+                None => tex = up(w, h, &f.bgra).map(|t| (t, w, h)),
+                Some(Matte::Mask) => matte = up(w, h, &gray(f.bgra.clone())),
+                Some(Matte::Horizontal) if w >= 2 => {
+                    tex = up(w / 2, h, &part(0, 0, w / 2, h)).map(|t| (t, w / 2, h));
+                    matte = up(w / 2, h, &gray(part(w / 2, 0, w / 2, h)));
+                }
+                Some(_) if h >= 2 => {
+                    tex = up(w, h / 2, &part(0, 0, w, h / 2)).map(|t| (t, w, h / 2));
+                    matte = up(w, h / 2, &gray(part(0, h / 2, w, h / 2)));
+                }
+                Some(_) => {}
+            }
+        });
+        self.tex = tex;
+        self.matte = matte;
+    }
+}
+
+/// ffmpeg input arguments of a stinger's media.
+fn stinger_args(s: &obsr_core::transition::Stinger) -> Vec<String> {
+    let mut a = vec!["-re".to_string()];
+    let d = crate::ffmpeg_in::probe(&s.path).decoder_args();
+    if d.is_empty() && s.hw_decode {
+        a.extend(["-hwaccel".into(), "auto".into()]);
+    }
+    a.extend(d);
+    a.extend(["-i".into(), s.path.clone()]);
+    a
 }
 
 fn to_items<'a>(
@@ -1512,14 +1605,10 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
         ),
     > = HashMap::new();
     let mut media_check = 0u32;
+    let mut media_scene = String::new();
     // luma wipe image (name, texture) and the running stinger video
     let mut luma_tex: Option<(String, Tex)> = None;
-    let mut stinger: Option<(
-        u64,
-        crate::ffmpeg_in::FfmpegVideoIn,
-        Option<(Tex, u32, u32)>,
-        u64,
-    )> = None;
+    let mut stinger: Option<StingerRun> = None;
     // browser sources (WebView2): name -> (settings, browser, texture, serial)
     let mut browsers: HashMap<
         String,
@@ -1610,8 +1699,9 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             let mut used = Vec::new();
             let dt = ((now_ns() - slide_tick) as f64 / 1e9) as f32;
             slide_tick = now_ns();
-            let shown = active_video_sources(&c);
-            let showing = showing_video_sources(&c);
+            let from = shared.transition.lock().as_ref().map(|t| t.from.clone());
+            let shown = active_video_sources(&c, from.as_deref());
+            let showing = showing_video_sources(&c, from.as_deref());
             slides.retain(|n, _| c.source(n).is_some_and(|s| s.id.starts_with("slideshow")));
             let mut slide_view: HashMap<String, (Option<PathBuf>, Option<(PathBuf, f32, u8)>)> =
                 HashMap::new();
@@ -1766,7 +1856,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             // not visible" ones only run while in the program scene
             browser_check += 1;
             if browser_check % 15 == 1 {
-                let active: Vec<String> = active_video_sources(&c);
+                let from = shared.transition.lock().as_ref().map(|t| t.from.clone());
+                let active: Vec<String> = active_video_sources(&c, from.as_deref());
                 browser_active = active.clone();
                 let wanted: Vec<(String, crate::browser::BrowserSettings)> = c
                     .sources
@@ -1929,6 +2020,12 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             }
             // ffmpeg-decoded inputs: only while shown (OBS "active")
             media_check += 1;
+            // a scene change starts its media right away
+            let scene_now = shared.collection.lock().current_program_scene.clone();
+            if scene_now != media_scene {
+                media_scene = scene_now;
+                media_check = 1;
+            }
             if media_check % 15 == 1 {
                 let out_interval = {
                     let p = shared.profile.lock();
@@ -1936,7 +2033,8 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                 };
                 let wanted: Vec<(String, Vec<String>)> = {
                     let c = shared.collection.lock();
-                    let mut list = active_audio_sources(&c);
+                    let from = shared.transition.lock().as_ref().map(|t| t.from.clone());
+                    let mut list = active_audio_sources(&c, from.as_deref());
                     // win-dshow keeps the device open while the source exists
                     // unless "Deactivate when not showing" is checked
                     for s in &c.sources {
@@ -2170,6 +2268,7 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
             };
             if done {
                 *tr = None;
+                stinger = None; // MEMORY: decoder and textures of the last stinger
                 flatten(
                     &mut c,
                     &program,
@@ -2201,34 +2300,34 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     luma_params = Some((*softness, *invert));
                 }
                 // stinger: play the media; cut at the transition point
-                if let TransitionKind::Stinger { path, point_ms } = &t.kind {
-                    if stinger.as_ref().map(|s| s.0 != t.start).unwrap_or(true) {
-                        let args: Vec<String> = vec!["-re".into(), "-i".into(), path.clone()];
-                        stinger = crate::ffmpeg_in::FfmpegVideoIn::start(&find_ffmpeg(), &args)
+                if let TransitionKind::Stinger(st) = &t.kind {
+                    if stinger.as_ref().map(|s| s.id != t.id).unwrap_or(true) {
+                        stinger = crate::ffmpeg_in::FfmpegVideoIn::start(&find_ffmpeg(), &stinger_args(st))
                             .ok()
-                            .map(|v| (t.start, v, None, 0));
+                            .map(|dec| StingerRun { id: t.id, dec, tex: None, matte: None, last: 0 });
                     }
-                    let el = (now - t.start) / 1_000_000;
-                    let ended = stinger.as_mut().map(|s| s.1.finished()).unwrap_or(true);
-                    p = if el < *point_ms { 0.25 } else { 0.75 };
-                    if (ended && el >= *point_ms) || el > 60_000 {
-                        t.duration = 0; // finish next frame
-                        stinger = None;
-                    }
-                    if let Some((_, dec, tex, last)) = stinger.as_mut() {
-                        let ser = dec.serial();
-                        if ser != *last {
-                            *last = ser;
-                            dec.with_frame(|f| {
-                                *tex = crate::text::upload(&dev, f.width, f.height, &f.bgra)
-                                    .ok()
-                                    .map(|x| (x, f.width, f.height));
-                            });
+                    if let Some(run) = stinger.as_mut() {
+                        run.update(&dev, st.matte);
+                        // the clock starts with the first decoded frame
+                        if run.last == 0 && now < t.id + 2_000_000_000 && !run.dec.finished() {
+                            t.start = now;
+                            p = 0.0;
                         }
+                    }
+                    p = if p < t.point { 0.25 } else { 0.75 };
+                    if let Some(run) = stinger.as_ref() {
+                        luma_params = Some((-1.0, st.invert_matte));
+                        luma_tex = run.matte.clone().map(|m| ("\u{1}matte".to_string(), m));
                     }
                 }
                 let (from, to) = (t.from.clone(), t.to.clone());
-                let fr = t.kind.frame(p.min(1.0), canvas.0 as f32, canvas.1 as f32);
+                let mut fr = t.kind.frame(p.min(1.0), canvas.0 as f32, canvas.1 as f32);
+                // track matte before its first frame: the old scene only
+                if matches!(&t.kind, TransitionKind::Stinger(s) if s.matte.is_some())
+                    && stinger.as_ref().map(|s| s.matte.is_none()).unwrap_or(true)
+                {
+                    fr.layers.truncate(1);
+                }
                 // each scene into its own texture, combined by the transition
                 for (k, (is_to, pl)) in fr.layers.into_iter().enumerate() {
                     let scene = if is_to { &to } else { &from };
@@ -2253,7 +2352,11 @@ fn graphics_thread(shared: &Arc<Shared>) -> windows::core::Result<()> {
                     };
                     layers.push((slot, pl.transform, pl.opacity, luma));
                 }
-                if let Some((_, _, Some((tx, w, h)), _)) = &stinger {
+                let stinger_tex = match &t.kind {
+                    TransitionKind::Stinger(_) => stinger.as_ref().and_then(|s| s.tex.as_ref()),
+                    _ => None,
+                };
+                if let Some((tx, w, h)) = stinger_tex {
                     image_frames.insert("\u{1}stinger".into(), (tx.clone(), *w, *h));
                     let sx = canvas.0 as f32 / *w as f32;
                     let sy = canvas.1 as f32 / *h as f32;
@@ -2885,8 +2988,9 @@ pub const HK_STOP: u8 = 103;
 pub const HK_NEXT: u8 = 104;
 pub const HK_PREVIOUS: u8 = 105;
 
-/// Sources visible in the program scene (recursing into nested scenes).
-fn active_video_sources(c: &SceneCollection) -> Vec<String> {
+/// Sources visible in the program scene (recursing into nested scenes), and
+/// in the scene a running transition comes from.
+fn active_video_sources(c: &SceneCollection, from: Option<&str>) -> Vec<String> {
     fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<String>) {
         if depth > 8 {
             return;
@@ -2899,12 +3003,15 @@ fn active_video_sources(c: &SceneCollection) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(c, &c.current_program_scene, 0, &mut out);
+    if let Some(f) = from {
+        walk(c, f, 0, &mut out);
+    }
     out
 }
 
 /// obs_source_showing: in the program or the (studio) preview scene.
-fn showing_video_sources(c: &SceneCollection) -> Vec<String> {
-    let mut out = active_video_sources(c);
+fn showing_video_sources(c: &SceneCollection, from: Option<&str>) -> Vec<String> {
+    let mut out = active_video_sources(c, from);
     fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<String>) {
         if depth > 8 {
             return;
@@ -2919,32 +3026,53 @@ fn showing_video_sources(c: &SceneCollection) -> Vec<String> {
     out
 }
 
-/// Audio sources that should be captured now: global devices always, scene
-/// sources when they are in the program scene (OBS: "active" sources).
-fn active_audio_sources(c: &SceneCollection) -> Vec<obsr_core::Source> {
-    let mut out: Vec<obsr_core::Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
-    fn walk(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<obsr_core::Source>) {
-        if depth > 8 {
-            return;
+fn walk_audio(c: &SceneCollection, scene: &str, depth: u32, out: &mut Vec<obsr_core::Source>) {
+    if depth > 8 {
+        return;
+    }
+    let Some(sc) = c.scene(scene) else { return };
+    for it in &sc.items {
+        if !it.visible {
+            continue;
         }
-        let Some(sc) = c.scene(scene) else { return };
-        for it in &sc.items {
-            if !it.visible {
-                continue;
-            }
-            let Some(s) = c.source(&it.source) else {
-                continue;
-            };
-            match s.kind {
-                SourceKind::Scene | SourceKind::Group => walk(c, &s.name, depth + 1, out),
-                _ if s.has_audio() && !out.iter().any(|o| o.name == s.name) => out.push(s.clone()),
-                _ => {}
-            }
+        let Some(s) = c.source(&it.source) else {
+            continue;
+        };
+        match s.kind {
+            SourceKind::Scene | SourceKind::Group => walk_audio(c, &s.name, depth + 1, out),
+            _ if s.has_audio() && !out.iter().any(|o| o.name == s.name) => out.push(s.clone()),
+            _ => {}
         }
     }
-    walk(c, &c.current_program_scene, 0, &mut out);
+}
+
+/// Audio sources that should be captured now: global devices always, scene
+/// sources when they are in the program scene (OBS: "active" sources).
+fn active_audio_sources(c: &SceneCollection, from: Option<&str>) -> Vec<obsr_core::Source> {
+    let mut out: Vec<obsr_core::Source> = c.global_audio.iter().map(|(_, s)| s.clone()).collect();
+    walk_audio(c, &c.current_program_scene, 0, &mut out);
+    if let Some(f) = from {
+        walk_audio(c, f, 0, &mut out);
+    }
     out
 }
+
+/// A running transition as the audio thread sees it: which sources belong to
+/// the old and the new scene.
+struct AudioTransition {
+    id: u64,
+    from: std::collections::HashSet<String>,
+    to: std::collections::HashSet<String>,
+    from_scene: String,
+    start: u64,
+    duration: u64,
+    point: f32,
+    kind: obsr_core::transition::TransitionKind,
+    /// the video side is done (T-bar released, or finished)
+    over: bool,
+}
+
+const STINGER_AUDIO: &str = "\u{1}stinger";
 
 /// Endpoint for a video capture device's audio (cached; enumeration is slow).
 fn dshow_endpoint(s: &obsr_core::Source) -> Option<String> {
@@ -2981,6 +3109,8 @@ fn audio_thread(shared: &Arc<Shared>) {
     // started on first monitored source, dropped when none (MEMORY)
     let mut monitor: Option<(String, crate::wasapi::WasapiMonitor)> = None;
     let mut ff_audio: HashMap<String, (String, Box<dyn Send>)> = HashMap::new();
+    let mut at: Option<AudioTransition> = None;
+    let mut stinger_audio: Option<(crate::ffmpeg_in::FfmpegAudioIn, bool)> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
         let buffering = shared
@@ -2993,9 +3123,101 @@ fn audio_thread(shared: &Arc<Shared>) {
         tick_end += tick;
 
         // every ~100 ms: sync capture set and per-source volume/mute/mixers
+        // scene transition: mix the audio of both scenes (obs-source-transition.c)
+        {
+            let next_ts = shared.mixer.lock().as_ref().map(|m| m.next_ts()).unwrap_or(0);
+            let c = shared.collection.lock();
+            let tr = shared.transition.lock();
+            match tr.as_ref() {
+                Some(t) if at.as_ref().map(|a| a.id != t.id).unwrap_or(true) => {
+                    let names = |scene: &str| {
+                        let mut v = Vec::new();
+                        walk_audio(&c, scene, 0, &mut v);
+                        v.into_iter().map(|s: obsr_core::Source| s.name).collect()
+                    };
+                    stinger_audio = None;
+                    if let obsr_core::transition::TransitionKind::Stinger(s) = &t.kind {
+                        if crate::ffmpeg_in::probe(&s.path).has_audio {
+                            let sh = shared.clone();
+                            stinger_audio = crate::ffmpeg_in::FfmpegAudioIn::start(
+                                &find_ffmpeg(),
+                                &["-re".to_string(), "-i".to_string(), s.path.clone()],
+                                rate,
+                                p.channels,
+                                Box::new(move |ts, planes| {
+                                    if let Some(src) = sh.mixer.lock().as_mut().and_then(|m| m.source_mut(STINGER_AUDIO)) {
+                                        src.push(rate, ts, planes);
+                                    }
+                                }),
+                            )
+                            .ok()
+                            .map(|a| (a, s.monitoring));
+                        }
+                    }
+                    at = Some(AudioTransition {
+                        id: t.id,
+                        from: names(&t.from),
+                        to: names(&t.to),
+                        from_scene: t.from.clone(),
+                        start: t.start,
+                        duration: t.duration,
+                        point: t.point,
+                        kind: t.kind.clone(),
+                        over: false,
+                    });
+                    sync_counter = 0; // start the new scene's captures now
+                }
+                Some(t) => {
+                    if let Some(a) = at.as_mut() {
+                        a.start = t.start;
+                        a.duration = t.duration;
+                    }
+                }
+                None => {
+                    if let Some(a) = at.as_mut() {
+                        a.over = true;
+                    }
+                }
+            }
+            let manual = *shared.tbar.lock();
+            // the mix lags behind the picture by the audio buffering
+            if at.as_ref().is_some_and(|a| {
+                a.over && (next_ts >= a.start + a.duration || a.kind.is_instant() || c.current_program_scene == a.from_scene)
+            }) {
+                at = None;
+                stinger_audio = None;
+                sync_counter = 0;
+            }
+            if let Some(m) = shared.mixer.lock().as_mut() {
+                let tick = m.tick_duration_ns();
+                for s in &mut m.sources {
+                    s.fade = match &at {
+                        Some(a) => {
+                            let g = |ts: u64| {
+                                let t = match manual {
+                                    Some(v) => v,
+                                    None => (ts.saturating_sub(a.start) as f64 / a.duration.max(1) as f64) as f32,
+                                };
+                                let (ga, gb) = a.kind.audio_mix(t, a.point);
+                                // in both scenes: untouched (audio_is_duplicated)
+                                match (a.from.contains(&s.name), a.to.contains(&s.name)) {
+                                    (true, false) => ga,
+                                    (false, true) => gb,
+                                    _ => 1.0,
+                                }
+                            };
+                            (g(next_ts), g(next_ts + tick))
+                        }
+                        None => (1.0, 1.0),
+                    };
+                }
+            }
+        }
+
         sync_counter += 1;
         if sync_counter % 5 == 1 {
-            let wanted = active_audio_sources(&shared.collection.lock());
+            let from = at.as_ref().map(|a| a.from_scene.clone());
+            let wanted = active_audio_sources(&shared.collection.lock(), from.as_deref());
             caps.retain(|name, _| wanted.iter().any(|s| &s.name == name));
             // media source / capture device audio through ffmpeg
             let ff_wanted: Vec<(String, Vec<String>)> = wanted
@@ -3071,8 +3293,24 @@ fn audio_thread(shared: &Arc<Shared>) {
             }
             let mut mguard = shared.mixer.lock();
             let m = mguard.as_mut().unwrap();
-            m.sources
-                .retain(|s| wanted.iter().any(|w| w.name == s.name));
+            m.sources.retain(|s| {
+                wanted.iter().any(|w| w.name == s.name) || (s.name == STINGER_AUDIO && stinger_audio.is_some())
+            });
+            if let Some((_, monitored)) = &stinger_audio {
+                if m.source_mut(STINGER_AUDIO).is_none() {
+                    m.sources.push(SourceAudio::new(STINGER_AUDIO, p.channels));
+                }
+                m.source_mut(STINGER_AUDIO).unwrap().monitoring = if *monitored { 2 } else { 0 };
+            }
+            // a desktop capture of the monitoring device already picks up the
+            // monitored sources (should_silence_monitored_source)
+            let mon_dev = shared.profile.lock().monitoring_device.clone();
+            let mon_dev = if mon_dev.is_empty() { "default".to_string() } else { mon_dev };
+            let dup: u32 = wanted
+                .iter()
+                .filter(|s| s.id == "wasapi_output_capture" && !s.muted && s.volume.abs() > 0.0001)
+                .filter(|s| s.setting_str("device_id").unwrap_or("default") == mon_dev)
+                .fold(0, |a, s| a | s.mixers);
             for s in &wanted {
                 let browser = s.id == "browser_source";
                 if browser && !s.setting_bool("reroute_audio").unwrap_or(false) {
@@ -3153,6 +3391,7 @@ fn audio_thread(shared: &Arc<Shared>) {
                 a.sync_offset = s.sync;
                 a.filters.sync(rate, &s.filters);
                 a.monitoring = s.monitoring_type;
+                a.silenced = if s.monitoring_type != 0 && s.id != "wasapi_output_capture" { dup } else { 0 };
                 a.push
                     .configure(&obsr_core::hotkey::PushToState::from_source_json(&s.extra));
             }

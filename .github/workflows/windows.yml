@@ -65,14 +65,33 @@ jobs:
           # bundle the real ffmpeg.exe (not the chocolatey shim); gyan.dev builds include NVENC/QSV/AMF
           $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item $ff.FullName dist
-      # run the real program on Mesa llvmpipe (runners have no OpenGL driver)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-rust-windows
+          path: dist
+
+  # runs the real program on Mesa llvmpipe (runners have no OpenGL driver) and
+  # captures every window
+  ui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ffmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: Build
+        run: cargo build -p obsr-app --release
       - name: Run the UI
         shell: pwsh
         timeout-minutes: 8
         run: |
+          New-Item -ItemType Directory -Force uirun | Out-Null
+          Copy-Item target/release/obs-rust.exe uirun
+          $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $ff.FullName uirun
           Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
           7z x mesa.7z -omesa x64 | Out-Null
-          Copy-Item -Recurse dist uirun
           Copy-Item mesa/x64/opengl32.dll, mesa/x64/libgallium_wgl.dll uirun
           $env:GALLIUM_DRIVER = 'llvmpipe'
           $env:APPDATA = "$pwd\uidata"; New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
@@ -94,7 +113,3 @@ jobs:
             uishots
             ui-err.txt
             uidata
-      - uses: actions/upload-artifact@v4
-        with:
-          name: obs-rust-windows
-          path: dist

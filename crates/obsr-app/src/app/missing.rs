@@ -186,7 +186,7 @@ impl App {
             let list = missing_files(&self.engine.shared.collection.lock());
             if list.is_empty() {
                 if self.missing.open {
-                    self.msg("見つからないファイルはありません");
+                    self.msg("見つからないファイルはありません。");
                 }
                 self.missing.open = false;
                 return;
@@ -206,10 +206,10 @@ impl App {
             .collapsible(false)
             .default_width(820.0)
             .show(ctx, |ui| {
-                ui.label("いくつかのファイルが見つかりません。見つからないファイルを置き換えるか、無視してください。");
+                ui.label("前回OBSを使用してから一部ファイルが見つかりません。");
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     egui::Grid::new("missing").striped(true).num_columns(4).show(ui, |ui| {
-                        for h in ["見つからないファイル", "新しいファイル", "元のソース", "状態"] {
+                        for h in ["見つからないファイル", "新規ファイル", "元のソース", "状態"] {
                             ui.strong(h);
                         }
                         ui.end_row();
@@ -236,16 +236,16 @@ impl App {
                             ui.label(match st {
                                 Status::Missing if new.is_empty() => "見つかりません",
                                 Status::Missing | Status::Found => "見つかりました",
-                                Status::Cleared => "クリア済み",
+                                Status::Cleared => "クリア",
                             });
                             ui.end_row();
                         }
                     });
                 });
                 let found = self.missing.rows.iter().filter(|r| !r.1.is_empty()).count();
-                ui.label(format!("{} 個中 {} 個のファイルが見つかりました", self.missing.rows.len(), found));
+                ui.label(format!("{} 個中 {} 個見つかりました", self.missing.rows.len(), found));
                 ui.horizontal(|ui| {
-                    if ui.button("検索…").clicked() {
+                    if ui.button("ディレクトリを検索...").clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             for (r, new, st) in &mut self.missing.rows {
                                 if new.is_empty() {

@@ -35,6 +35,84 @@ pub fn parse_size(line: &str) -> Option<(u32, u32)> {
     None
 }
 
+/// What `ffmpeg -i` says about a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaInfo {
+    pub duration_ms: u64,
+    pub fps: f64,
+    pub vcodec: String,
+    /// VP8/VP9 with an alpha side channel (alpha_mode)
+    pub alpha: bool,
+    pub has_audio: bool,
+}
+
+impl MediaInfo {
+    pub fn frames(&self) -> u64 {
+        (self.duration_ms as f64 * self.fps / 1000.0).round() as u64
+    }
+    /// Decoder arguments: ffmpeg's native VP8/VP9 decoders drop the alpha
+    /// plane (mp_decode_init picks libvpx for these files too).
+    pub fn decoder_args(&self) -> Vec<String> {
+        match (self.alpha, self.vcodec.as_str()) {
+            (true, "vp9") => vec!["-c:v".into(), "libvpx-vp9".into()],
+            (true, "vp8") => vec!["-c:v".into(), "libvpx".into()],
+            _ => Vec::new(),
+        }
+    }
+}
+
+pub fn parse_media_info(stderr: &str) -> MediaInfo {
+    let mut m = MediaInfo::default();
+    for l in stderr.lines() {
+        let t = l.trim();
+        if let Some(d) = t.strip_prefix("Duration:") {
+            let d = d.split(',').next().unwrap_or("").trim();
+            let p: Vec<f64> = d.split(':').filter_map(|x| x.parse().ok()).collect();
+            if let [h, mi, s] = p[..] {
+                m.duration_ms = ((h * 3600.0 + mi * 60.0 + s) * 1000.0).round() as u64;
+            }
+        } else if t.starts_with("Stream #") && t.contains("Video:") && m.vcodec.is_empty() {
+            let v = t.split("Video:").nth(1).unwrap_or("").trim();
+            m.vcodec = v.split([' ', ',']).next().unwrap_or("").to_string();
+            m.fps = v
+                .split(',')
+                .find_map(|x| x.trim().strip_suffix(" fps").and_then(|n| n.parse().ok()))
+                .unwrap_or(0.0);
+        } else if t.starts_with("Stream #") && t.contains("Audio:") {
+            m.has_audio = true;
+        } else if t.to_ascii_lowercase().starts_with("alpha_mode") && t.ends_with('1') {
+            m.alpha = true;
+        }
+    }
+    m
+}
+
+/// `parse_media_info` of a local file, cached until the file changes.
+pub fn probe(path: &str) -> MediaInfo {
+    use std::collections::HashMap;
+    type Key = (String, Option<std::time::SystemTime>);
+    static CACHE: parking_lot::Mutex<Option<HashMap<Key, MediaInfo>>> = parking_lot::Mutex::new(None);
+    let key = (path.to_string(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
+    if key.1.is_none() {
+        return MediaInfo::default();
+    }
+    if let Some(m) = CACHE.lock().as_ref().and_then(|c| c.get(&key)) {
+        return m.clone();
+    }
+    let mut cmd = Command::new(ffmpeg_path());
+    cmd.args(["-hide_banner", "-nostdin", "-i", path]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    no_window(&mut cmd);
+    let info = cmd.output().map(|o| parse_media_info(&String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+    CACHE.lock().get_or_insert_with(HashMap::new).insert(key, info.clone());
+    info
+}
+
+/// Local WebM / Matroska files may carry VP8/VP9 alpha.
+pub fn may_have_alpha(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".webm") || p.ends_with(".mkv")
+}
+
 /// Parse `ffmpeg -list_devices true -f dshow -i dummy` output.
 pub fn parse_dshow_devices(stderr: &str) -> (Vec<String>, Vec<String>) {
     let (mut video, mut audio) = (Vec::new(), Vec::new());
@@ -300,7 +378,10 @@ pub fn input_args(id: &str, s: &serde_json::Map<String, serde_json::Value>) -> O
                 // -re reads at native rate; speed is approximated with setpts below
                 a.extend(["-itsscale".into(), format!("{}", 100.0 / speed as f64)]);
             }
-            if b("hw_decode", false) {
+            let alpha = if local && may_have_alpha(&src) { probe(&src).decoder_args() } else { Vec::new() };
+            if !alpha.is_empty() {
+                a.extend(alpha);
+            } else if b("hw_decode", false) {
                 a.extend(["-hwaccel".into(), "auto".into()]);
             }
             if !local {

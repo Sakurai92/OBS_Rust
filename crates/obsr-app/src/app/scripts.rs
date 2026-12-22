@@ -644,12 +644,12 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.scripts.tab, 0, "スクリプト");
-                    ui.selectable_value(&mut self.scripts.tab, 1, "Python 設定");
+                    ui.selectable_value(&mut self.scripts.tab, 1, "Python設定");
                 });
                 ui.separator();
                 if self.scripts.tab == 1 {
                     let mut p = self.scripts.python.get_or_insert_with(python_path).clone();
-                    ui.label("Python インストールパス (64bit, python3XX.dll があるフォルダ)");
+                    ui.label("Pythonインストールパス (64bit)");
                     ui.horizontal(|ui| {
                         let mut ch = ui.text_edit_singleline(&mut p).changed();
                         if ui.button("参照").clicked() {

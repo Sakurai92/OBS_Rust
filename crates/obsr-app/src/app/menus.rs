@@ -57,12 +57,12 @@ impl App {
                 ui.close();
             }
         };
-        url(ui, "ヘルプポータル", "https://obsproject.com/help");
-        url(ui, "Web サイトにアクセス", "https://github.com/sakurai92/obs_rust");
-        url(ui, "Discord サーバーに参加", "https://obsproject.com/discord");
+        url(ui, "ヘルプポータル(P)", "https://obsproject.com/help");
+        url(ui, "ウェブサイト(W)", "https://github.com/sakurai92/obs_rust");
+        url(ui, "Discordサーバーに参加(D)", "https://obsproject.com/discord");
         ui.separator();
-        ui.menu_button("ログファイル", |ui| {
-            if ui.button("ログファイルを表示").clicked() {
+        ui.menu_button("ログファイル(L)", |ui| {
+            if ui.button("ログファイルを表示(S)").clicked() {
                 open_dir(&rust_root().join("logs"));
                 ui.close();
             }
@@ -72,8 +72,8 @@ impl App {
                 ui.close();
             }
         });
-        ui.menu_button("クラッシュレポート", |ui| {
-            if ui.button("クラッシュレポートを表示").clicked() {
+        ui.menu_button("クラッシュレポート(R)", |ui| {
+            if ui.button("クラッシュレポートを表示(S)").clicked() {
                 open_dir(&rust_root().join("crashes"));
                 ui.close();
             }
@@ -83,7 +83,7 @@ impl App {
             self.check_updates(true);
             ui.close();
         }
-        url(ui, "新機能", "https://github.com/sakurai92/obs_rust/releases");
+        url(ui, "新着情報", "https://github.com/sakurai92/obs_rust/releases");
         ui.separator();
         if safe_mode() {
             if ui.button("通常モードで再起動").clicked() {
@@ -155,7 +155,7 @@ impl App {
     }
 
     pub(super) fn file_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("録画を表示").clicked() {
+        if ui.button("録画を表示(R)").clicked() {
             let dir = self
                 .last_rec_path
                 .as_ref()
@@ -181,17 +181,17 @@ impl App {
             self.open_settings();
             ui.close();
         }
-        if ui.button("設定フォルダーを表示").clicked() {
+        if ui.button("設定フォルダを表示").clicked() {
             open_dir(&rust_root());
             ui.close();
         }
-        if ui.button("プロファイルフォルダーを表示").clicked() {
+        if ui.button("プロファイルフォルダを表示").clicked() {
             open_dir(&self.paths.profile_dir.clone());
             ui.close();
         }
         ui.separator();
         let mut top = self.always_on_top;
-        if ui.checkbox(&mut top, "常に手前に表示").clicked() {
+        if ui.checkbox(&mut top, "常に手前に表示(A)").clicked() {
             self.always_on_top = top;
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top {
@@ -211,9 +211,9 @@ impl App {
     pub(super) fn docks_top_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         changed |= ui
-            .checkbox(&mut self.view.docks_locked, "ドックをロック")
+            .checkbox(&mut self.view.docks_locked, "ドックをロック(L)")
             .changed();
-        if ui.button("ドックをリセット").clicked() {
+        if ui.button("ドックをリセット(R)").clicked() {
             let v = super::view::ViewPrefs::default();
             self.view.docks = v.docks;
             self.view.dock_height = v.dock_height;
@@ -264,7 +264,7 @@ impl App {
         if ui.button("インポート").clicked() {
             ui.close();
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("プロファイルのインポート")
+                .set_title("プロファイルをインポート")
                 .pick_folder()
             {
                 let name = dir
@@ -289,7 +289,7 @@ impl App {
         if ui.button("エクスポート").clicked() {
             ui.close();
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("プロファイルのエクスポート")
+                .set_title("プロファイルをエクスポート")
                 .pick_folder()
             {
                 let dst = dir.join(&cur);
@@ -334,7 +334,7 @@ impl App {
         if ui.button("インポート").clicked() {
             ui.close();
             if let Some(files) = rfd::FileDialog::new()
-                .set_title("シーンコレクションのインポート")
+                .set_title("シーンコレクションをインポート")
                 .set_directory(crate::paths::obs_root().join("basic").join("scenes"))
                 .add_filter("JSON", &["json"])
                 .pick_files()
@@ -385,7 +385,7 @@ impl App {
         if ui.button("エクスポート").clicked() {
             ui.close();
             if let Some(f) = rfd::FileDialog::new()
-                .set_title("シーンコレクションのエクスポート")
+                .set_title("シーンコレクションをエクスポート")
                 .set_file_name(format!("{cur}.json"))
                 .add_filter("JSON", &["json"])
                 .save_file()

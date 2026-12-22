@@ -1,5 +1,5 @@
 //! YouTube integration UI (OBSYoutubeActions / YoutubeAuth): account
-//! connection in Settings > Stream, the "配信を管理" dialog, and creating
+//! connection in Settings > Stream, the "配信の管理" dialog, and creating
 //! the broadcast before streaming starts.
 
 use super::App;
@@ -105,7 +105,7 @@ pub fn account_rows(ui: &mut egui::Ui) {
             }
         } else {
             ui.label(format!("接続済み: {}", s.auth.channel_title));
-            if ui.button("アカウントの接続を解除").clicked() {
+            if ui.button("アカウントを切断").clicked() {
                 s.auth.refresh_token.clear();
                 s.auth.access_token.clear();
                 s.auth.channel_title.clear();
@@ -141,14 +141,14 @@ impl App {
         true
     }
 
-    /// "配信を管理" button for the controls dock.
+    /// "配信の管理" button for the controls dock.
     pub(super) fn youtube_manage_button(&mut self, ui: &mut egui::Ui, w: f32) {
         if !self.yt_active() {
             return;
         }
         let streaming = self.engine.is_active(OutputKind::Streaming);
         if ui
-            .add_enabled(!streaming, egui::Button::new("配信を管理").min_size([w, 26.0].into()))
+            .add_enabled(!streaming, egui::Button::new("配信の管理").min_size([w, 26.0].into()))
             .clicked()
         {
             state().lock().dialog = true;
@@ -208,7 +208,7 @@ impl App {
             .show(ctx, |ui| {
                 let mut s = st.lock();
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut s.tab, 0, "新しい配信");
+                    ui.selectable_value(&mut s.tab, 0, "新しい配信を作成");
                     if ui.selectable_value(&mut s.tab, 1, "既存の配信を選択").clicked() {
                         refresh = true;
                     }
@@ -217,13 +217,13 @@ impl App {
                 if s.tab == 0 {
                     let b = &mut s.settings;
                     egui::Grid::new("yt").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                        ui.label("タイトル");
+                        ui.label("タイトル*");
                         ui.add(egui::TextEdit::singleline(&mut b.title).desired_width(360.0));
                         ui.end_row();
                         ui.label("説明");
                         ui.add(egui::TextEdit::multiline(&mut b.description).desired_rows(3).desired_width(360.0));
                         ui.end_row();
-                        ui.label("プライバシー");
+                        ui.label("プライバシー*");
                         egui::ComboBox::from_id_salt("ytpriv")
                             .selected_text(match b.privacy.as_str() {
                                 "public" => "公開",
@@ -258,15 +258,15 @@ impl App {
                         ui.label("");
                         ui.vertical(|ui| {
                             ui.checkbox(&mut b.dvr, "DVR を有効にする");
-                            ui.checkbox(&mut b.auto_start, "配信の自動開始を有効にする");
-                            ui.checkbox(&mut b.auto_stop, "配信の自動終了を有効にする");
+                            ui.checkbox(&mut b.auto_start, "自動スタートを有効にする");
+                            ui.checkbox(&mut b.auto_stop, "自動ストップを有効にする");
                         });
                         ui.end_row();
                     });
                 } else {
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                         if s.upcoming.is_empty() {
-                            ui.label(if s.busy { "読み込み中…" } else { "予定されている配信はありません" });
+                            ui.label(if s.busy { "イベントリストを読み込み中..." } else { "予定されている配信はありません" });
                         }
                         let list = s.upcoming.clone();
                         for (i, (_, t, _)) in list.iter().enumerate() {

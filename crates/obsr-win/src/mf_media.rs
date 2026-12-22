@@ -220,6 +220,10 @@ pub fn media_args(s: &serde_json::Map<String, serde_json::Value>) -> Option<(Str
     if path.is_empty() {
         return None;
     }
+    // Media Foundation drops the alpha plane of transparent WebM files
+    if local && crate::ffmpeg_in::may_have_alpha(path) && crate::ffmpeg_in::probe(path).alpha {
+        return None;
+    }
     Some((path.to_string(), looping && local, speed))
 }
 

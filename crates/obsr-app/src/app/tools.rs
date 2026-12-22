@@ -324,7 +324,7 @@ impl App {
         if self.tools.switcher_open {
             let mut open = true;
             let scenes = self.engine.shared.collection.lock().scene_order.clone();
-            egui::Window::new("自動シーン切替")
+            egui::Window::new("自動シーンスイッチャー")
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.checkbox(&mut self.tools.switcher_enabled, "有効");

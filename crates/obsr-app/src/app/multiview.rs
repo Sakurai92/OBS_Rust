@@ -167,7 +167,7 @@ impl App {
                             if studio { "プレビュー" } else { "" },
                             Color32::from_gray(90),
                         );
-                        let pg = draw(gr, program, "番組", Color32::from_gray(90));
+                        let pg = draw(gr, program, "プログラム", Color32::from_gray(90));
                         if areas {
                             for r in [pv, pg] {
                                 // action safe (90%) and title safe (80%) like OBS

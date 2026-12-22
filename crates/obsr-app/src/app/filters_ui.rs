@@ -1,35 +1,12 @@
 //! Filters window (frontend/dialogs/OBSBasicFilters.cpp) with property
 //! pages generated from the same keys/defaults as obs-filters' get_properties.
 
+use super::propview::P;
 use super::App;
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use obsr_core::source::Filter;
 use obsr_core::SceneCollection;
 use serde_json::{Map, Value};
-
-#[derive(Clone, Copy)]
-enum P {
-    /// key, label, min, max, default, step
-    Num(&'static str, &'static str, f64, f64, f64, f64),
-    Int(&'static str, &'static str, i64, i64, i64),
-    Bool(&'static str, &'static str, bool),
-    /// 0xAABBGGRR
-    Color(&'static str, &'static str, i64),
-    Choice(
-        &'static str,
-        &'static str,
-        &'static [(&'static str, &'static str)],
-        &'static str,
-    ),
-    /// key, label (image file path)
-    Path(&'static str, &'static str),
-    /// integer list: key, label, options, default
-    IChoice(&'static str, &'static str, &'static [(i64, &'static str)], i64),
-    /// editable list: key, label, suggestions, default
-    Combo(&'static str, &'static str, &'static [&'static str], &'static str),
-    /// OBS_TEXT_INFO
-    Info(&'static str),
-}
 
 pub struct Spec {
     pub id: &'static str,
@@ -150,8 +127,8 @@ pub const SPECS: &[Spec] = &[
                     ("speex", "Speex (CPU使用率低め、低品質)"),
                     ("rnnoise", "RNNoise (高品質、CPU使用率高め)"),
                     ("denoiser", "NVIDIA ノイズ除去"),
-                    ("dereverb", "NVIDIA 室内エコー除去"),
-                    ("dereverb_denoiser", "NVIDIA ノイズ除去 + 室内エコー除去"),
+                    ("dereverb", "NVIDIA ルームエコー除去"),
+                    ("dereverb_denoiser", "NVIDIA ノイズ除去 + NVIDIA ルームエコー除去"),
                 ],
                 "rnnoise",
             ),
@@ -379,14 +356,6 @@ fn filters_mut<'a>(c: &'a mut SceneCollection, name: &str) -> Option<&'a mut Vec
         .map(|(_, s)| &mut s.filters)
 }
 
-fn key_of(p: &P) -> &'static str {
-    match *p {
-        P::Num(k, ..) | P::Int(k, ..) | P::Bool(k, ..) | P::Color(k, ..) | P::Choice(k, ..) => k,
-        P::Path(k, _) | P::IChoice(k, ..) | P::Combo(k, ..) => k,
-        P::Info(_) => "",
-    }
-}
-
 /// The obs_property_set_modified_callback visibility rules of obs-filters.
 fn visible(id: &str, k: &str, s: &Map<String, Value>) -> bool {
     let b = |k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
@@ -416,114 +385,7 @@ fn visible(id: &str, k: &str, s: &Map<String, Value>) -> bool {
 }
 
 fn props_ui(ui: &mut egui::Ui, id: &str, props: &[P], s: &mut Map<String, Value>) {
-    for p in props {
-        if !visible(id, key_of(p), s) {
-            continue;
-        }
-        ui.horizontal(|ui| match *p {
-            P::Info(t) => {
-                ui.label(t);
-            }
-            P::IChoice(k, l, opts, d) => {
-                let cur = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
-                egui::ComboBox::from_label(l)
-                    .selected_text(opts.iter().find(|o| o.0 == cur).map(|o| o.1).unwrap_or(""))
-                    .show_ui(ui, |ui| {
-                        for (v, lab) in opts {
-                            if ui.selectable_label(cur == *v, *lab).clicked() {
-                                s.insert(k.to_string(), (*v).into());
-                            }
-                        }
-                    });
-            }
-            P::Combo(k, l, opts, d) => {
-                ui.label(l);
-                let mut v = s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
-                if ui.text_edit_singleline(&mut v).changed() {
-                    s.insert(k.to_string(), v.clone().into());
-                }
-                egui::ComboBox::from_id_salt(k).selected_text("").width(20.0).show_ui(ui, |ui| {
-                    for o in opts {
-                        if ui.selectable_label(v == *o, *o).clicked() {
-                            s.insert(k.to_string(), (*o).into());
-                        }
-                    }
-                });
-            }
-            P::Num(k, l, min, max, d, step) => {
-                ui.label(l);
-                let mut v = s.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
-                if ui
-                    .add(egui::Slider::new(&mut v, min..=max).step_by(step))
-                    .changed()
-                {
-                    s.insert(k.into(), v.into());
-                }
-            }
-            P::Int(k, l, min, max, d) => {
-                ui.label(l);
-                let mut v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
-                if ui.add(egui::Slider::new(&mut v, min..=max)).changed() {
-                    s.insert(k.into(), v.into());
-                }
-            }
-            P::Bool(k, l, d) => {
-                let mut v = s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-                if ui.checkbox(&mut v, l).changed() {
-                    s.insert(k.into(), v.into());
-                }
-            }
-            P::Color(k, l, d) => {
-                ui.label(l);
-                let v = s.get(k).and_then(|v| v.as_i64()).unwrap_or(d) as u32;
-                let mut c = Color32::from_rgb(
-                    (v & 0xff) as u8,
-                    (v >> 8 & 0xff) as u8,
-                    (v >> 16 & 0xff) as u8,
-                );
-                if ui.color_edit_button_srgba(&mut c).changed() {
-                    let [r, g, b, _] = c.to_srgba_unmultiplied();
-                    let packed = (v & 0xFF00_0000) | (b as u32) << 16 | (g as u32) << 8 | r as u32;
-                    s.insert(k.into(), (packed as i64).into());
-                }
-            }
-            P::Choice(k, l, opts, d) => {
-                let cur = s.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
-                let label = opts
-                    .iter()
-                    .find(|(v, _)| *v == cur)
-                    .map(|(_, l)| *l)
-                    .unwrap_or(&cur);
-                egui::ComboBox::from_label(l)
-                    .selected_text(label.to_string())
-                    .show_ui(ui, |ui| {
-                        for (v, lab) in opts {
-                            if ui.selectable_label(cur == *v, *lab).clicked() {
-                                s.insert(k.to_string(), (*v).into());
-                            }
-                        }
-                    });
-            }
-            P::Path(k, l) => {
-                let mut v = s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                ui.label(l);
-                if ui.text_edit_singleline(&mut v).changed() {
-                    s.insert(k.to_string(), v.clone().into());
-                }
-                if matches!(p, P::Path(..)) && ui.button("参照...").clicked() {
-                    if let Some(f) = rfd::FileDialog::new()
-                        .add_filter(
-                            "画像",
-                            &["png", "jpg", "jpeg", "bmp", "tga", "gif", "webp", "cube"],
-                        )
-                        .pick_file()
-                    {
-                        s.insert(k.to_string(), f.to_string_lossy().to_string().into());
-                    }
-                }
-            }
-        });
-    }
+    super::propview::page(ui, props, s, &|k, s| visible(id, k, s));
 }
 
 impl App {
@@ -689,7 +551,7 @@ impl App {
                                                 f.settings.remove("chunk_data");
                                             }
                                         }
-                                        if ui.button("プラグインのインターフェースを開く").clicked()
+                                        if ui.button("プラグインインターフェイスを開く").clicked()
                                             && !obsr_win::vst::open_editor(&cur)
                                         {
                                             vst_msg = Some("プラグインが読み込まれていないか、エディタがありません".to_string());
@@ -723,7 +585,7 @@ impl App {
                             }
                             None => {
                                 ui.colored_label(
-                                    Color32::YELLOW,
+                                    egui::Color32::YELLOW,
                                     format!("フィルタ '{}' は未対応のため効果はありません。設定値は編集・保持できます。", f.id),
                                 );
                                 let mut k = String::new();

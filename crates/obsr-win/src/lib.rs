@@ -26,6 +26,8 @@ pub mod d3d;
 #[cfg(windows)]
 pub mod engine;
 #[cfg(windows)]
+pub mod luma_wipes;
+#[cfg(windows)]
 pub mod multitrack;
 #[cfg(windows)]
 pub mod game_capture;

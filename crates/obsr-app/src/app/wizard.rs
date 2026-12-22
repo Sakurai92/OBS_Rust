@@ -142,11 +142,11 @@ impl App {
             .default_width(460.0)
             .show(ctx, |ui| match w.page {
                 0 => {
-                    ui.heading("使用目的");
+                    ui.heading("使用情報");
                     ui.radio_value(
                         &mut w.usage,
                         Usage::Streaming,
-                        "配信のために最適化し、録画は二次的とする",
+                        "配信のために最適化し、録画は二次的なものとする",
                     );
                     ui.radio_value(
                         &mut w.usage,
@@ -174,12 +174,12 @@ impl App {
                     ui.radio_value(
                         &mut w.fps,
                         FpsPref::PreferHigh,
-                        "60 または 30 (可能なら 60 を優先)",
+                        "60または30のいずれか、可能なら60を優先",
                     );
                     ui.radio_value(
                         &mut w.fps,
                         FpsPref::PreferRes,
-                        "60 または 30 (高解像度を優先)",
+                        "60または30のいずれか、高解像度を優先",
                     );
                     ui.radio_value(&mut w.fps, FpsPref::Fixed(60), "60");
                     ui.radio_value(&mut w.fps, FpsPref::Fixed(30), "30");

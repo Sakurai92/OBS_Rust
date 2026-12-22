@@ -130,7 +130,7 @@ impl App {
         let fs = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
         let mut f = fs;
         if ui
-            .add(egui::Checkbox::new(&mut f, "全画面インターフェース"))
+            .add(egui::Checkbox::new(&mut f, "全画面インターフェイス"))
             .clicked()
         {
             ui.ctx()
@@ -140,19 +140,19 @@ impl App {
         ui.label(egui::RichText::new("F11").weak().small());
         ui.separator();
         let mut changed = false;
-        ui.menu_button("ツールバー", |ui| {
+        ui.menu_button("ツールバー(T)", |ui| {
             changed |= ui
-                .checkbox(&mut self.view.listbox_toolbars, "リストボックス")
+                .checkbox(&mut self.view.listbox_toolbars, "ドック ツールバー")
                 .changed();
             changed |= ui
-                .checkbox(&mut self.view.source_toolbar, "ソースツールバー")
+                .checkbox(&mut self.view.source_toolbar, "ソース ツールバー")
                 .changed();
         });
         changed |= ui
-            .checkbox(&mut self.view.source_icons, "ソースアイコン")
+            .checkbox(&mut self.view.source_icons, "ソース アイコン(I)")
             .changed();
         changed |= ui
-            .checkbox(&mut self.view.status_bar, "ステータスバー")
+            .checkbox(&mut self.view.status_bar, "ステータスバー(S)")
             .changed();
         ui.separator();
         if let Some(m) = monitor_menu(ui, "マルチビュー (全画面)") {
@@ -285,7 +285,7 @@ impl App {
                         let f = st("file");
                         ui.add(
                             egui::Label::new(if f.is_empty() {
-                                "（なし）".to_string()
+                                "(なし)".to_string()
                             } else {
                                 f
                             })
@@ -437,7 +437,7 @@ impl App {
                     "browser_source" => {
                         if ui
                             .button("更新")
-                            .on_hover_text("ページのキャッシュを更新")
+                            .on_hover_text("現在のページのキャッシュを更新")
                             .clicked()
                         {
                             self.engine

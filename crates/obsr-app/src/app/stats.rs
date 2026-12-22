@@ -78,7 +78,7 @@ impl App {
                     .num_columns(4)
                     .striped(true)
                     .show(ui, |ui| {
-                        ui.label("CPU 使用率");
+                        ui.label("CPU使用率");
                         ui.label(format!("{:.1}%", self.stats.cpu));
                         ui.label("ディスク空き容量");
                         ui.label(
@@ -92,9 +92,9 @@ impl App {
                         ui.label("FPS");
                         ui.label(format!("{:.2}", st.fps));
                         ui.end_row();
-                        ui.label("平均フレームレンダリング時間");
+                        ui.label("フレームのレンダリングにかかる平均時間");
                         ui.label(format!("{:.1} ms", st.render_ms));
-                        ui.label("描画ラグによりスキップされたフレーム");
+                        ui.label("レンダリングラグにより逃したフレーム");
                         let pct = if total > 0 {
                             skipped as f64 / total as f64 * 100.0
                         } else {
@@ -112,7 +112,7 @@ impl App {
                             "出力",
                             "状態",
                             "エンコードでドロップ",
-                            "送信/書込データ",
+                            "出力データの合計",
                             "ビットレート",
                         ] {
                             ui.strong(h);

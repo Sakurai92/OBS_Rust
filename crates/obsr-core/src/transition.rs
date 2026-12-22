@@ -35,6 +35,43 @@ impl Direction {
     }
 }
 
+/// Where the track matte is in the stinger file (enum matte_layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matte {
+    Horizontal,
+    Vertical,
+    /// the whole file is the matte, nothing drawn on top
+    Mask,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stinger {
+    pub path: String,
+    /// transition_point: ms, or a frame number with `point_is_frame`
+    pub point: u64,
+    pub point_is_frame: bool,
+    pub hw_decode: bool,
+    pub preload: bool,
+    pub matte: Option<Matte>,
+    pub invert_matte: bool,
+    pub monitoring: bool,
+    /// FADE_STYLE_CROSS_FADE instead of fade out / fade in
+    pub cross_fade: bool,
+}
+
+impl Stinger {
+    /// stinger_transition_start: (duration ns, transition point 0..1).
+    pub fn timing(&self, media_ms: u64, media_frames: u64) -> (u64, f32) {
+        let dur = media_ms * 1_000_000 + 250_000_000;
+        let p = if self.point_is_frame {
+            self.point as f64 / media_frames.max(1) as f64
+        } else {
+            self.point as f64 * 1e6 / dur as f64
+        };
+        (dur, (p as f32).clamp(0.001, 0.999))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransitionKind {
     Cut,
@@ -56,11 +93,9 @@ pub enum TransitionKind {
         invert: bool,
         softness: f32,
     },
-    /// transition-stinger.c: media played on top, scenes cut at `point_ms`.
-    Stinger {
-        path: String,
-        point_ms: u64,
-    },
+    /// transition-stinger.c: media played on top, scenes cut at the
+    /// transition point (or mixed by the track matte).
+    Stinger(Stinger),
     /// Unknown transition id: falls back to fade.
     Unsupported(String),
 }
@@ -112,13 +147,25 @@ impl TransitionKind {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.03) as f32,
             },
-            "obs_stinger_transition" => TransitionKind::Stinger {
-                path: st("path", ""),
-                point_ms: s
-                    .get("transition_point")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-            },
+            "obs_stinger_transition" => {
+                let b = |k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                let i = |k: &str| s.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+                TransitionKind::Stinger(Stinger {
+                    path: st("path", ""),
+                    point: i("transition_point").max(0) as u64,
+                    point_is_frame: i("tp_type") == 1,
+                    hw_decode: b("hw_decode", true),
+                    preload: b("preload", false),
+                    matte: b("track_matte_enabled", false).then(|| match i("track_matte_layout") {
+                        1 => Matte::Vertical,
+                        3 => Matte::Mask,
+                        _ => Matte::Horizontal,
+                    }),
+                    invert_matte: b("invert_matte", false),
+                    monitoring: b("enable_monitoring", false),
+                    cross_fade: i("audio_fade_style") == 1,
+                })
+            }
             other => TransitionKind::Unsupported(other.to_string()),
         }
     }
@@ -179,7 +226,33 @@ fn place(x: f32, y: f32, opacity: f32) -> Placement {
     }
 }
 
+/// smoothstep() from the transition plugins.
+pub fn smoothstep(min: f32, max: f32, x: f32) -> f32 {
+    let x = ((x - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 impl TransitionKind {
+    /// Audio gain of the old and the new scene at `t` (mix_a / mix_b of each
+    /// transition); `point` = the stinger's transition point.
+    pub fn audio_mix(&self, t: f32, point: f32) -> (f32, f32) {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            TransitionKind::Swipe { .. } | TransitionKind::Slide { .. } => {
+                let e = cubic_ease_in_out(t);
+                (1.0 - e, e)
+            }
+            TransitionKind::FadeToColor { switch_point: sp, .. } => {
+                ((1.0 - t) * (1.0 - smoothstep(0.0, *sp, t)), t * smoothstep(*sp, 1.0, t))
+            }
+            TransitionKind::Stinger(s) if !s.cross_fade => (
+                1.0 - (t / point).min(1.0),
+                1.0 - ((1.0 - t) / (1.0 - point)).min(1.0),
+            ),
+            _ => (1.0 - t, t),
+        }
+    }
+
     pub fn is_instant(&self) -> bool {
         matches!(self, TransitionKind::Cut)
     }
@@ -200,7 +273,16 @@ impl TransitionKind {
                     overlay: None,
                 }
             }
-            TransitionKind::Stinger { .. } => TransitionFrame {
+            // track matte: B over A with the matte as its alpha
+            TransitionKind::Stinger(Stinger { matte: Some(_), .. }) => {
+                let mut to = place(0.0, 0.0, 1.0);
+                to.luma = Some(0.0);
+                TransitionFrame {
+                    layers: vec![(false, place(0.0, 0.0, 1.0)), (true, to)],
+                    overlay: None,
+                }
+            }
+            TransitionKind::Stinger(_) => TransitionFrame {
                 // the engine maps time so that 0.5 is the transition point
                 layers: vec![(t >= 0.5, place(0.0, 0.0, 1.0))],
                 overlay: None,
@@ -253,11 +335,10 @@ impl TransitionKind {
                 // transition-fade-to-color.c: alpha rises to 1 at the switch
                 // point, then falls; the visible scene swaps at the switch point.
                 let (to_side, a) = if t < sp {
-                    (false, t / sp)
+                    (false, smoothstep(0.0, sp, t))
                 } else {
-                    (true, 1.0 - (t - sp) / (1.0 - sp))
+                    (true, 1.0 - smoothstep(sp, 1.0, t))
                 };
-                let a = cubic_ease_in_out(a);
                 let mut c = *color;
                 c[3] = a;
                 TransitionFrame {
@@ -315,6 +396,22 @@ pub fn luma_pattern(name: &str, w: u32, h: u32) -> Vec<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stinger_and_audio() {
+        let k = TransitionKind::from_obs(
+            "obs_stinger_transition",
+            json!({"path": "a.webm", "tp_type": 1, "transition_point": 30, "track_matte_enabled": true}).as_object().unwrap(),
+        );
+        let TransitionKind::Stinger(s) = &k else { panic!() };
+        assert_eq!(s.matte, Some(Matte::Horizontal));
+        assert_eq!(s.timing(1000, 60), (1_250_000_000, 0.5));
+        assert_eq!(k.audio_mix(0.0, 0.5), (1.0, 0.0));
+        assert_eq!(k.audio_mix(0.5, 0.5), (0.0, 0.0));
+        assert_eq!(k.audio_mix(1.0, 0.5), (0.0, 1.0));
+        assert_eq!(TransitionKind::Fade.audio_mix(0.25, 0.0), (0.75, 0.25));
+        assert_eq!(k.frame(0.3, 10.0, 10.0).layers.len(), 2);
+    }
 
     #[test]
     fn slide_endpoints() {
