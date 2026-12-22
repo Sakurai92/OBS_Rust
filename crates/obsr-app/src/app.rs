@@ -14,6 +14,7 @@ mod multiview;
 mod scripts;
 mod stats;
 mod tools;
+mod uitest;
 mod view;
 mod wizard;
 use eframe::egui::{
@@ -228,6 +229,7 @@ struct App {
     interact: interact::Interact,
     docks: docks::Docks,
     generic_new_key: String,
+    uitest: Option<uitest::UiTest>,
 }
 
 impl App {
@@ -315,6 +317,7 @@ impl App {
             interact: Default::default(),
             docks: Default::default(),
             generic_new_key: String::new(),
+            uitest: uitest::UiTest::from_env(),
         };
         app.scripts_load();
         app.tools
@@ -5915,6 +5918,7 @@ fn move_in(v: &mut Vec<String>, name: &str, delta: i32) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.uitest_tick(&ctx);
         self.handle_hotkeys();
         self.sync_frontend();
         self.auto_split_tick();

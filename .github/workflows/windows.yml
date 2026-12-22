@@ -65,6 +65,35 @@ jobs:
           # bundle the real ffmpeg.exe (not the chocolatey shim); gyan.dev builds include NVENC/QSV/AMF
           $ff = Get-ChildItem C:/ProgramData/chocolatey/lib/ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item $ff.FullName dist
+      # run the real program on Mesa llvmpipe (runners have no OpenGL driver)
+      - name: Run the UI
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
+          7z x mesa.7z -omesa x64 | Out-Null
+          Copy-Item -Recurse dist uirun
+          Copy-Item mesa/x64/opengl32.dll, mesa/x64/libgallium_wgl.dll uirun
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $env:APPDATA = "$pwd\uidata"; New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $env:OBSR_UI_TEST = "$pwd\uishots"
+          $env:RUST_BACKTRACE = '1'
+          $p = Start-Process uirun/obs-rust.exe -PassThru -RedirectStandardError ui-err.txt
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); "TIMEOUT" }
+          "exit code: $($p.ExitCode)"
+          Get-Content uishots/report.txt -Encoding utf8
+          "---- stderr"; Get-Content ui-err.txt -Encoding utf8 | Select-Object -Last 120
+          Get-ChildItem uidata -Recurse -Filter *.txt | Where-Object FullName -match 'crash' | ForEach-Object { Get-Content $_ }
+          Get-ChildItem uishots/rec -File | ForEach-Object { $_.Name; & uirun/ffmpeg.exe -hide_banner -i $_.FullName -f null - 2>&1 | Select-Object -Last 12 }
+          if (-not (Select-String -Path uishots/report.txt -Pattern '^DONE')) { throw 'the UI run did not finish' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-screenshots
+          path: |
+            uishots
+            ui-err.txt
+            uidata
       - uses: actions/upload-artifact@v4
         with:
           name: obs-rust-windows
